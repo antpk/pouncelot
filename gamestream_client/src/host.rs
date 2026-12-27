@@ -544,37 +544,31 @@ mod tests {
 <root status_code="401" status_message="The client is not authorized. Certificate verification failed."/>"#;
 
     #[test]
-    fn parses_paired_serverinfo() -> TestResult {
-        assert_eq!(
-            ServerInfo::parse(&paired())?,
-            ServerInfo {
-                hostname: "sunshine-box".into(),
-                appversion: "7.1.431.-1".into(),
-                gfe_version: Some("3.23.0.74".into()),
-                uniqueid: Some("0F1E2D3C-AAAA-BBBB-CCCC-123456789ABC".into()),
-                https_port: Some(47984),
-                external_port: Some(47989),
-                pair_status: true,
-                currentgame: Some(0),
-                state: Some("SUNSHINE_SERVER_FREE".into()),
-                codec_mode_support: Some(3843),
-                max_luma_pixels_hevc: Some(1_869_449_984),
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn parses_unpaired_serverinfo() -> TestResult {
-        assert!(!ServerInfo::parse(UNPAIRED)?.pair_status);
-        Ok(())
-    }
-
-    #[test]
-    fn parses_running_game() -> TestResult {
-        let info = ServerInfo::parse(&running())?;
-        assert_eq!(info.currentgame, Some(881_448_767));
-        assert_eq!(info.state.as_deref(), Some("SUNSHINE_SERVER_BUSY"));
+    fn parses_serverinfo_fixtures() -> TestResult {
+        // The paired fixture in full; unpaired and running differ from it only
+        // in the fields their struct-update sets.
+        let paired_info = ServerInfo {
+            hostname: "sunshine-box".into(),
+            appversion: "7.1.431.-1".into(),
+            gfe_version: Some("3.23.0.74".into()),
+            uniqueid: Some("0F1E2D3C-AAAA-BBBB-CCCC-123456789ABC".into()),
+            https_port: Some(47984),
+            external_port: Some(47989),
+            pair_status: true,
+            currentgame: Some(0),
+            state: Some("SUNSHINE_SERVER_FREE".into()),
+            codec_mode_support: Some(3843),
+            max_luma_pixels_hevc: Some(1_869_449_984),
+        };
+        // (fixture name, fixture XML, full expected struct)
+        let rows: [(&str, String, ServerInfo); 3] = [
+            ("paired", paired(), paired_info.clone()),
+            ("unpaired", UNPAIRED.to_string(), ServerInfo { pair_status: false, ..paired_info.clone() }),
+            ("running", running(), ServerInfo { currentgame: Some(881_448_767), state: Some("SUNSHINE_SERVER_BUSY".into()), ..paired_info }),
+        ];
+        for (name, xml, expected) in &rows {
+            assert_eq!(ServerInfo::parse(xml)?, *expected, "{name}");
+        }
         Ok(())
     }
 
@@ -825,36 +819,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_session_url_extracts_url() {
-        const XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<root status_code="200"><sessionUrl0>rtsp://127.0.0.1:47989/fY3xQ/</sessionUrl0></root>"#;
-        let url = parse_session_url(XML).expect("should parse");
-        assert_eq!(url, "rtsp://127.0.0.1:47989/fY3xQ/");
-    }
-
-    #[test]
-    fn parse_session_url_missing_field_is_error() {
-        const XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<root status_code="200"><somethingelse/></root>"#;
-        let result = parse_session_url(XML);
-        assert!(
-            matches!(result, Err(crate::error::SessionError::MissingSessionUrl)),
-            "expected MissingSessionUrl, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn parse_session_url_non_200_is_error() {
-        const XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<root status_code="404" status_message="not found"/>"#;
-        let result = parse_session_url(XML);
-        assert!(
-            matches!(
-                result,
-                Err(crate::error::SessionError::LaunchFailed { code: 404, .. })
-            ),
-            "expected LaunchFailed(404), got {result:?}"
-        );
+    fn parse_session_url_table() {
+        // (name, XML fixture, expected outcome)
+        let rows: [(&str, &str, Result<&str, &str>); 3] = [
+            ("extracts url", r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="200"><sessionUrl0>rtsp://127.0.0.1:47989/fY3xQ/</sessionUrl0></root>"#,
+             Ok("rtsp://127.0.0.1:47989/fY3xQ/")),
+            ("missing field is an error", r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="200"><somethingelse/></root>"#, Err("MissingSessionUrl")),
+            ("non-200 is an error", r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="404" status_message="not found"/>"#, Err("LaunchFailed(404)")),
+        ];
+        for (name, xml, expected) in rows {
+            match (parse_session_url(xml), expected) {
+                (Ok(url), Ok(want)) => assert_eq!(url, want, "{name}"),
+                (Err(crate::error::SessionError::MissingSessionUrl), Err("MissingSessionUrl")) => {}
+                (Err(crate::error::SessionError::LaunchFailed { code: 404, .. }), Err("LaunchFailed(404)")) => {}
+                (got, want) => panic!("{name}: expected {want:?}, got {got:?}"),
+            }
+        }
     }
     #[test]
     fn probe_unpaired_host_is_not_paired_without_apps() -> TestResult {

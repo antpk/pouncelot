@@ -353,15 +353,11 @@ mod tests {
     }
 
     #[test]
-    fn release_keys_with_no_held_keys_is_ok() {
+    fn release_from_clean_state_returns_ok() {
+        // A fresh sink's release_keys() and release_all() both return Ok(true).
         let mut sink = GameStreamSink::new();
-        assert_eq!(sink.release_keys(), Ok(true));
-    }
-
-    #[test]
-    fn release_all_with_clean_state_is_ok() {
-        let mut sink = GameStreamSink::new();
-        assert_eq!(sink.release_all(), Ok(true));
+        assert_eq!(sink.release_keys(), Ok(true), "release_keys");
+        assert_eq!(sink.release_all(), Ok(true), "release_all");
     }
 
     #[test]
@@ -403,27 +399,5 @@ mod tests {
         // exercises the debug-log path without a live session.
         let sink = GameStreamSink::new();
         assert!(!sink.send_key(KeyCode::NumpadComma, 3, 0));
-    }
-
-    #[test]
-    fn translate_actions_use_protocol_constants() {
-        // Sanity: the constants the sink relies on match the pure helpers.
-        use gamestream_client::input::MASK_ALL_BUTTONS as MASK;
-        assert_eq!(MASK, 0x07);
-        let actions = translate_mouse_report(0x00, 0x01, 0, 0, 0, false);
-        assert_eq!(actions.len(), 1);
-        assert!(matches!(actions[0], MouseAction::ButtonPress(_)));
-    }
-
-    #[test]
-    fn unused_button_action_aliases_exist() {
-        // Compile-time guard that the re-exported constants are wired.
-        assert_eq!(BUTTON_ACTION_PRESS, 7);
-        assert_eq!(BUTTON_ACTION_RELEASE, 8);
-    }
-
-    #[test]
-    fn wheel_helper_is_consistent() {
-        assert_eq!(wheel_to_protocol(4), 120);
     }
 }

@@ -448,79 +448,45 @@ impl std::error::Error for BenchmarkError {
 mod tests {
     use super::*;
 
+    /// compute_stats over the latency list; each row pins every statistic.
     #[test]
-    fn test_compute_stats_empty() {
-        let stats = compute_stats(&[]);
-        assert_eq!(stats.sample_count, 0);
-        assert_eq!(stats.min, f64::MAX);
+    fn test_compute_stats_table() {
+        // Each case: (name, latencies, sample_count, min, max, mean, p50, p95, p99).
+        let mut outliers = vec![10.0; 99];
+        outliers.push(100.0); // Outlier
+        let cases: Vec<(&str, Vec<f64>, usize, f64, f64, f64, f64, f64, f64)> = vec![
+            ("empty", vec![], 0, f64::MAX, f64::MIN, 0.0, 0.0, 0.0, 0.0),
+            ("single value", vec![10.0], 1, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0),
+            ("multiple values", vec![5.0, 10.0, 15.0, 20.0, 25.0], 5, 5.0, 25.0, 15.0, 15.0, 25.0, 25.0),
+            ("with outliers", outliers, 100, 10.0, 100.0, 10.9, 10.0, 10.0, 100.0),
+        ];
+
+        for (name, latencies, count, min, max, mean, p50, p95, p99) in cases {
+            let stats = compute_stats(&latencies);
+            assert_eq!(stats.sample_count, count, "{name}: sample_count");
+            assert_eq!(stats.min, min, "{name}: min");
+            assert_eq!(stats.max, max, "{name}: max");
+            assert_eq!(stats.mean, mean, "{name}: mean");
+            assert_eq!(stats.p50, p50, "{name}: p50");
+            assert_eq!(stats.p95, p95, "{name}: p95");
+            assert_eq!(stats.p99, p99, "{name}: p99");
+        }
     }
 
+    /// validate_target passes when p99 is at or below the 15 ms target.
     #[test]
-    fn test_compute_stats_single_value() {
-        let latencies = vec![10.0];
-        let stats = compute_stats(&latencies);
+    fn test_validate_target_table() {
+        // Each case: (name, p99 latency, expected verdict).
+        let cases: Vec<(&str, f64, bool)> = vec![
+            ("pass", 14.0, true),
+            ("fail", 20.0, false),
+            ("boundary", 15.0, true),
+        ];
 
-        assert_eq!(stats.sample_count, 1);
-        assert_eq!(stats.min, 10.0);
-        assert_eq!(stats.max, 10.0);
-        assert_eq!(stats.mean, 10.0);
-        assert_eq!(stats.p50, 10.0);
-        assert_eq!(stats.p95, 10.0);
-        assert_eq!(stats.p99, 10.0);
-    }
-
-    #[test]
-    fn test_compute_stats_multiple_values() {
-        let latencies = vec![5.0, 10.0, 15.0, 20.0, 25.0];
-        let stats = compute_stats(&latencies);
-
-        assert_eq!(stats.sample_count, 5);
-        assert_eq!(stats.min, 5.0);
-        assert_eq!(stats.max, 25.0);
-        assert_eq!(stats.mean, 15.0);
-        assert_eq!(stats.p50, 15.0);
-    }
-
-    #[test]
-    fn test_validate_target_pass() {
-        let stats = LatencyStats {
-            min: 5.0,
-            max: 14.0,
-            mean: 10.0,
-            p50: 10.0,
-            p95: 13.0,
-            p99: 14.0,
-            sample_count: 1000,
-        };
-        assert!(validate_target(&stats));
-    }
-
-    #[test]
-    fn test_validate_target_fail() {
-        let stats = LatencyStats {
-            min: 5.0,
-            max: 20.0,
-            mean: 12.0,
-            p50: 12.0,
-            p95: 18.0,
-            p99: 20.0,
-            sample_count: 1000,
-        };
-        assert!(!validate_target(&stats));
-    }
-
-    #[test]
-    fn test_validate_target_boundary() {
-        let stats = LatencyStats {
-            min: 5.0,
-            max: 15.0,
-            mean: 10.0,
-            p50: 10.0,
-            p95: 14.0,
-            p99: 15.0,
-            sample_count: 1000,
-        };
-        assert!(validate_target(&stats));
+        for (name, p99, expected) in cases {
+            let stats = LatencyStats { p99, ..LatencyStats::default() };
+            assert_eq!(validate_target(&stats), expected, "{name}: p99 {p99}");
+        }
     }
 
     #[test]
@@ -529,6 +495,9 @@ mod tests {
         assert_eq!(stats.min, f64::MAX);
         assert_eq!(stats.max, f64::MIN);
         assert_eq!(stats.mean, 0.0);
+        assert_eq!(stats.p50, 0.0);
+        assert_eq!(stats.p95, 0.0);
+        assert_eq!(stats.p99, 0.0);
         assert_eq!(stats.sample_count, 0);
     }
 
@@ -538,18 +507,6 @@ mod tests {
         assert_eq!(percentile(&[10.0], 50.0), 10.0);
         assert_eq!(percentile(&[10.0, 20.0, 30.0], 0.0), 10.0);
         assert_eq!(percentile(&[10.0, 20.0, 30.0], 100.0), 30.0);
-    }
-
-    #[test]
-    fn test_compute_stats_with_outliers() {
-        let mut latencies = vec![10.0; 99];
-        latencies.push(100.0); // Outlier
-        let stats = compute_stats(&latencies);
-
-        assert_eq!(stats.sample_count, 100);
-        assert_eq!(stats.min, 10.0);
-        assert_eq!(stats.max, 100.0);
-        assert_eq!(stats.p99, 100.0);
     }
 
     #[test]

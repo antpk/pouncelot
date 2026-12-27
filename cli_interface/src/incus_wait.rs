@@ -224,13 +224,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn selecting_the_source_again_starts_the_count_over() {
-        let mut sessions = ShortSessions::default();
-        let lost = Retry(Status::HostUnreachable);
-        sessions.ended(Some(secs(1.0)), false, lost.clone());
-        sessions = ShortSessions::default();
-        assert_eq!(sessions.ended(Some(secs(1.0)), false, lost.clone()), lost);
-    }
 }

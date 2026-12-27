@@ -162,31 +162,25 @@ fn is_fingerprint(text: &str) -> bool {
 }
 
 #[test]
-fn an_unknown_certificate_ends_it_before_anything_is_sent() {
-    let server = Server::start(USE_CREDSSP);
-    let error = error_of(target(server.port, None));
-    assert!(
-        matches!(&error, RdpError::UnknownCertificate { fingerprint } if is_fingerprint(fingerprint)),
-        "{error:?}"
-    );
-    let seen = server.seen();
-    assert!(seen.encrypted.is_empty());
-    assert!(!String::from_utf8_lossy(&seen.clear).contains("somebody"));
-}
-
-#[test]
-fn a_changed_certificate_ends_it_before_anything_is_sent() {
-    let server = Server::start(USE_CREDSSP);
+fn a_certificate_problem_ends_it_before_anything_is_sent() {
+    // Rows: (name, saved certificate, the check the error must satisfy).
     let saved = format!("sha256:{}", "0".repeat(64));
-    let error = error_of(target(server.port, Some(saved.clone())));
-    assert!(
-        matches!(&error, RdpError::CertificateChanged { fingerprint }
-            if is_fingerprint(fingerprint) && *fingerprint != saved),
-        "{error:?}"
-    );
-    let seen = server.seen();
-    assert!(seen.encrypted.is_empty());
-    assert!(!String::from_utf8_lossy(&seen.clear).contains("somebody"));
+    let rows: [(&str, Option<String>, fn(&RdpError, &str) -> bool); 2] = [
+        ("no saved certificate is unknown", None, |error, _| {
+            matches!(error, RdpError::UnknownCertificate { fingerprint } if is_fingerprint(fingerprint))
+        }),
+        ("a wrong saved certificate is reported changed", Some(saved.clone()), |error, saved| {
+            matches!(error, RdpError::CertificateChanged { fingerprint } if is_fingerprint(fingerprint) && *fingerprint != saved)
+        }),
+    ];
+    for (name, saved, check) in rows {
+        let server = Server::start(USE_CREDSSP);
+        let error = error_of(target(server.port, saved.clone()));
+        assert!(check(&error, saved.as_deref().unwrap_or("")), "{name}: {error:?}");
+        let seen = server.seen();
+        assert!(seen.encrypted.is_empty(), "{name}");
+        assert!(!String::from_utf8_lossy(&seen.clear).contains("somebody"), "{name}");
+    }
 }
 
 #[test]

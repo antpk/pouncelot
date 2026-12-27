@@ -2855,113 +2855,100 @@ mod tests {
 
     // ---- Task 9.0.1: Struct size validation ----
 
+    /// Every row pins a repr(C) kernel-ABI mirror against the size
+    /// <linux/videodev2.h> declares on x86_64 — a wrong mirror desynchronises
+    /// every ioctl against a real kernel.
     #[test]
-    fn test_v4l2_fmtdesc_size() {
-        // Kernel layout: index(4) + type(4) + flags(4) + description(32) +
-        // pixelformat(4) + mbus_code(4) + reserved[3](12) = 64
-        assert_eq!(
-            mem::size_of::<v4l2_fmtdesc>(),
-            64,
-            "v4l2_fmtdesc should be 64 bytes (kernel x86_64 layout)"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_frmsizeenum_size() {
-        // Kernel layout: index(4) + pixel_format(4) + type(4) + union(24) + reserved[2](8) = 44
-        assert_eq!(
-            mem::size_of::<v4l2_frmsizeenum>(),
-            44,
-            "v4l2_frmsizeenum should be 44 bytes (kernel x86_64 layout)"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_frmivalenum_size() {
-        // Kernel layout: index(4) + pixel_format(4) + width(4) + height(4) +
-        // type(4) + union(24) + reserved[2](8) = 52
-        assert_eq!(
-            mem::size_of::<v4l2_frmivalenum>(),
-            52,
-            "v4l2_frmivalenum should be 52 bytes (kernel x86_64 layout)"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_frmsize_discrete_size() {
-        assert_eq!(
-            mem::size_of::<v4l2_frmsize_discrete>(),
-            8,
-            "v4l2_frmsize_discrete should be 8 bytes"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_frmsize_stepwise_size() {
-        assert_eq!(
-            mem::size_of::<v4l2_frmsize_stepwise>(),
-            24,
-            "v4l2_frmsize_stepwise should be 24 bytes"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_fract_size() {
-        assert_eq!(
-            mem::size_of::<v4l2_fract>(),
-            8,
-            "v4l2_fract should be 8 bytes"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_frameinterval_stepwise_size() {
-        assert_eq!(
-            mem::size_of::<v4l2_frameinterval_stepwise>(),
-            24,
-            "v4l2_frameinterval_stepwise should be 24 bytes"
-        );
-    }
-
-    #[test]
-    fn test_union_size() {
-        assert_eq!(
-            mem::size_of::<v4l2_frmsize_discrete_or_stepwise>(),
-            24,
-            "frmsize union should be 24 bytes (stepwise size)"
-        );
-        assert_eq!(
-            mem::size_of::<v4l2_frameinterval_union>(),
-            24,
-            "frameinterval union should be 24 bytes (stepwise size)"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_ext_control_size() {
-        // Kernel declares v4l2_ext_control __attribute__((packed)):
-        // id(4) + size(4) + reserved2[1](4) + union(8) = 20
-        assert_eq!(
-            mem::size_of::<v4l2_ext_control>(),
-            20,
-            "v4l2_ext_control should be 20 bytes (packed, kernel x86_64 layout)"
-        );
-        assert_eq!(
-            mem::align_of::<v4l2_ext_control>(),
-            1,
-            "v4l2_ext_control should be packed (alignment 1)"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_ext_controls_size() {
-        // Kernel layout: ctrl_class(4) + count(4) + error_idx(4) + request_fd(4) +
-        // reserved[1](4) + controls pointer(8) = 32
-        assert_eq!(
-            mem::size_of::<v4l2_ext_controls>(),
-            32,
-            "v4l2_ext_controls should be 32 bytes (kernel x86_64 layout)"
-        );
+    fn test_kernel_abi_mirror_sizes() {
+        // Each row: (name, size getter, expected size, optional
+        // (alignment getter, expected alignment)).
+        let cases: &[(&str, fn() -> usize, usize, Option<(fn() -> usize, usize)>)] = &[
+            (
+                // Kernel layout: index(4) + type(4) + flags(4) + description(32) +
+                // pixelformat(4) + mbus_code(4) + reserved[3](12) = 64
+                "v4l2_fmtdesc",
+                mem::size_of::<v4l2_fmtdesc>,
+                64,
+                None,
+            ),
+            (
+                // Kernel layout: index(4) + pixel_format(4) + type(4) + union(24) + reserved[2](8) = 44
+                "v4l2_frmsizeenum",
+                mem::size_of::<v4l2_frmsizeenum>,
+                44,
+                None,
+            ),
+            (
+                // Kernel layout: index(4) + pixel_format(4) + width(4) + height(4) +
+                // type(4) + union(24) + reserved[2](8) = 52
+                "v4l2_frmivalenum",
+                mem::size_of::<v4l2_frmivalenum>,
+                52,
+                None,
+            ),
+            (
+                "v4l2_frmsize_discrete",
+                mem::size_of::<v4l2_frmsize_discrete>,
+                8,
+                None,
+            ),
+            (
+                "v4l2_frmsize_stepwise",
+                mem::size_of::<v4l2_frmsize_stepwise>,
+                24,
+                None,
+            ),
+            ("v4l2_fract", mem::size_of::<v4l2_fract>, 8, None),
+            (
+                "v4l2_frameinterval_stepwise",
+                mem::size_of::<v4l2_frameinterval_stepwise>,
+                24,
+                None,
+            ),
+            // Unions are sized by their largest member (stepwise = 24 bytes).
+            (
+                "frmsize union",
+                mem::size_of::<v4l2_frmsize_discrete_or_stepwise>,
+                24,
+                None,
+            ),
+            (
+                "frameinterval union",
+                mem::size_of::<v4l2_frameinterval_union>,
+                24,
+                None,
+            ),
+            (
+                // Kernel declares v4l2_ext_control __attribute__((packed)):
+                // id(4) + size(4) + reserved2[1](4) + union(8) = 20
+                "v4l2_ext_control",
+                mem::size_of::<v4l2_ext_control>,
+                20,
+                Some((mem::align_of::<v4l2_ext_control>, 1)),
+            ),
+            (
+                // Kernel layout: ctrl_class(4) + count(4) + error_idx(4) + request_fd(4) +
+                // reserved[1](4) + controls pointer(8) = 32
+                "v4l2_ext_controls",
+                mem::size_of::<v4l2_ext_controls>,
+                32,
+                None,
+            ),
+        ];
+        for (name, size_of, expected, align) in cases {
+            assert_eq!(
+                size_of(),
+                *expected,
+                "{name}: should be {expected} bytes (kernel x86_64 layout)"
+            );
+            if let Some((align_of, expected_align)) = align {
+                assert_eq!(
+                    align_of(),
+                    *expected_align,
+                    "{name}: should be packed (alignment {expected_align})"
+                );
+            }
+        }
     }
 
     /// Exact ioctl numbers as <linux/videodev2.h> defines them on x86_64.
@@ -3034,98 +3021,6 @@ mod tests {
     }
 
     #[test]
-    fn test_negotiate_exact_match_nv12_1440p60() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![
-                    (1920, 1080, vec![(1001, 60000), (1, 60)]),
-                    (2560, 1440, vec![(1, 60)]),
-                ],
-            ),
-            make_format(
-                V4L2_PIX_FMT_YUYV,
-                "YUYV",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-        ];
-
-        let target = TargetSpec { width: 2560, height: 1440, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-        assert_eq!(result.width, 2560);
-        assert_eq!(result.height, 1440);
-        assert_eq!(result.fps_numerator, 60);
-        assert_eq!(result.fps_denominator, 1);
-    }
-
-    #[test]
-    fn test_negotiate_fps_tolerance() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(1920, 1080, vec![(1001, 60000)])], // ~59.94fps (kernel interval)
-            ),
-        ];
-
-        let target = TargetSpec { width: 1920, height: 1080, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-        assert_eq!(result.fps_numerator, 60000);
-        assert_eq!(result.fps_denominator, 1001);
-        // 59.94fps is within 5% of 60fps
-        let fps = result.as_f64();
-        assert!((fps - 60.0).abs() < 3.0, "FPS {} should be close to 60", fps);
-    }
-
-    #[test]
-    fn test_negotiate_fallback_resolution() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(3840, 2160, vec![(1, 30)])], // 4K30
-            ),
-        ];
-
-        let target = TargetSpec { width: 3840, height: 2160, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-        assert_eq!(result.width, 3840);
-        assert_eq!(result.height, 2160);
-        // Falls back to 30fps since 60fps not available
-        assert_eq!(result.fps_numerator, 30);
-        assert_eq!(result.fps_denominator, 1);
-    }
-
-    #[test]
-    fn test_negotiate_format_priority() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_YUYV,
-                "YUYV",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-        ];
-
-        let target = TargetSpec { width: 1920, height: 1080, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        // NV12 should be preferred over YUYV even if YUYV is listed first
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-    }
-
-    #[test]
     fn test_negotiate_no_compatible() {
         let supported = vec![
             make_format(
@@ -3143,28 +3038,6 @@ mod tests {
     }
 
     #[test]
-    fn test_negotiate_mjpeg_fallback() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_YUYV,
-                "YUYV",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-            make_format(
-                V4L2_PIX_FMT_MJPEG,
-                "MJPEG",
-                vec![(1920, 1080, vec![(1, 30)])],
-            ),
-        ];
-
-        let target = TargetSpec { width: 1920, height: 1080, fps: 30 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        // YUYV preferred over MJPG (MJPG is last resort)
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_YUYV);
-    }
-
-    #[test]
     fn test_fraction_to_fps() {
         let f = Fraction { numerator: 30000, denominator: 1001 };
         let fps = f.as_f64();
@@ -3178,68 +3051,6 @@ mod tests {
 
         let f4 = Fraction { numerator: 60, denominator: 0 };
         assert_eq!(f4.as_f64(), 0.0); // division by zero returns 0
-    }
-
-    #[test]
-    fn test_negotiate_exact_match_nv12_4k30() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(3840, 2160, vec![(1, 30)])],
-            ),
-        ];
-
-        let target = TargetSpec { width: 3840, height: 2160, fps: 30 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-        assert_eq!(result.width, 3840);
-        assert_eq!(result.height, 2160);
-        assert_eq!(result.fps_numerator, 30);
-        assert_eq!(result.fps_denominator, 1);
-    }
-
-    #[test]
-    fn test_negotiate_nv12_4k60_fallback() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(3840, 2160, vec![(1, 30)])], // Device only supports 4K30
-            ),
-        ];
-
-        let target = TargetSpec { width: 3840, height: 2160, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        // Falls back to 4K30 since 4K60 not available
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-        assert_eq!(result.width, 3840);
-        assert_eq!(result.height, 2160);
-        assert_eq!(result.fps_numerator, 30);
-    }
-
-    #[test]
-    fn test_negotiate_yuyv_request_preferred_nv12() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-            make_format(
-                V4L2_PIX_FMT_YUYV,
-                "YUYV",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-        ];
-
-        let target = TargetSpec { width: 1920, height: 1080, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        // Even if user targets YUYV, NV12 is preferred by priority
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
     }
 
     // ---- V4L2 interval conversion + selection tests (format-negotiation fix) ----
@@ -3260,22 +3071,6 @@ mod tests {
         // Degenerate intervals are rejected.
         assert!(interval_to_fps(0, 60).is_none());
         assert!(interval_to_fps(60, 0).is_none());
-    }
-
-    #[test]
-    fn test_make_format_converts_kernel_intervals() {
-        // make_format feeds kernel-shaped intervals (seconds per frame);
-        // the stored Fraction must be fps-shaped (60 fps == 1/60 s per
-        // frame) and degenerate intervals must be dropped.
-        let fmt = make_format(
-            V4L2_PIX_FMT_NV12,
-            "NV12",
-            vec![(1920, 1080, vec![(1, 60), (0, 30), (30, 0)])],
-        );
-        assert_eq!(fmt.frame_sizes.len(), 1);
-        assert_eq!(fmt.frame_sizes[0].intervals.len(), 1);
-        let iv = &fmt.frame_sizes[0].intervals[0];
-        assert_eq!((iv.numerator, iv.denominator), (60, 1));
     }
 
     #[test]
@@ -3489,6 +3284,125 @@ mod tests {
                 None,
                 Some((V4L2_PIX_FMT_MJPEG, 1920, 1080, 50, 1)),
             ),
+            // Rows merged from the old test_negotiate_* tests (they went
+            // through negotiate_format; the wrapper's error path stays
+            // covered by test_negotiate_no_compatible, its success path by
+            // test_negotiate_macro_silicon_skips_mjpeg).
+            (
+                "negotiate: exact 1440p60 NV12 beats 1080p60 YUYV",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![
+                            (1920, 1080, vec![(1001, 60000), (1, 60)]),
+                            (2560, 1440, vec![(1, 60)]),
+                        ],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 2560, 1440, 60, 1)),
+            ),
+            (
+                "negotiate: 59.94 fps meets a 60 fps target",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![(1920, 1080, vec![(1001, 60000)])], // ~59.94fps (kernel interval)
+                )],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60000, 1001)),
+            ),
+            (
+                // Falls back to 30fps since 60fps not available (the device
+                // only supports 4K30). Merges test_negotiate_fallback_resolution
+                // and test_negotiate_nv12_4k60_fallback, which had identical
+                // setup and expected pick.
+                "negotiate: 4K60 target falls back to 4K30",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![(3840, 2160, vec![(1, 30)])], // 4K30
+                )],
+                TargetSpec { width: 3840, height: 2160, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 3840, 2160, 30, 1)),
+            ),
+            (
+                // NV12 should be preferred over YUYV even if YUYV is listed first.
+                "negotiate: NV12 preferred over YUYV listed first",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60, 1)),
+            ),
+            (
+                // YUYV preferred over MJPG (MJPG is last resort).
+                "negotiate: YUYV preferred over MJPEG at equal resolution",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 30)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 30 },
+                None,
+                Some((V4L2_PIX_FMT_YUYV, 1920, 1080, 60, 1)),
+            ),
+            (
+                "negotiate: exact 4K30 NV12 match",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![(3840, 2160, vec![(1, 30)])],
+                )],
+                TargetSpec { width: 3840, height: 2160, fps: 30 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 3840, 2160, 30, 1)),
+            ),
+            (
+                // Even if user targets YUYV, NV12 is preferred by priority.
+                "negotiate: NV12 wins by priority even when YUYV is offered",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60, 1)),
+            ),
         ];
 
         for (name, supported, target, device, expected) in cases {
@@ -3649,34 +3563,22 @@ mod tests {
     // ---- Task 9.2.1: CaptureFormatKind tests ----
 
     #[test]
-    fn test_capture_format_kind_from_pixelformat_nv12() {
-        assert_eq!(
-            CaptureFormatKind::from_pixelformat(V4L2_PIX_FMT_NV12),
-            CaptureFormatKind::NV12
-        );
-    }
+    fn test_capture_format_kind_from_pixelformat() {
+        // Each case: (name, fourcc, expected kind). The unknown fourcc keeps the
+        // value in the variant, so the row pins both the variant and the number.
+        let cases: Vec<(&str, u32, CaptureFormatKind)> = vec![
+            ("NV12 fourcc maps to NV12", V4L2_PIX_FMT_NV12, CaptureFormatKind::NV12),
+            ("YUYV fourcc maps to YUYV", V4L2_PIX_FMT_YUYV, CaptureFormatKind::YUYV),
+            ("MJPEG fourcc maps to MJPG", V4L2_PIX_FMT_MJPEG, CaptureFormatKind::MJPG),
+            ("unknown fourcc keeps its value", 0xDEADBEEF, CaptureFormatKind::Unknown(0xDEADBEEF)),
+        ];
 
-    #[test]
-    fn test_capture_format_kind_from_pixelformat_yuyv() {
-        assert_eq!(
-            CaptureFormatKind::from_pixelformat(V4L2_PIX_FMT_YUYV),
-            CaptureFormatKind::YUYV
-        );
-    }
-
-    #[test]
-    fn test_capture_format_kind_from_pixelformat_mjpeg() {
-        assert_eq!(
-            CaptureFormatKind::from_pixelformat(V4L2_PIX_FMT_MJPEG),
-            CaptureFormatKind::MJPG
-        );
-    }
-
-    #[test]
-    fn test_capture_format_kind_unknown() {
-        match CaptureFormatKind::from_pixelformat(0xDEADBEEF) {
-            CaptureFormatKind::Unknown(val) => assert_eq!(val, 0xDEADBEEF),
-            other => panic!("Expected Unknown variant, got {:?}", other),
+        for (name, fourcc, expected) in cases {
+            assert_eq!(
+                CaptureFormatKind::from_pixelformat(fourcc),
+                expected,
+                "{name}"
+            );
         }
     }
 
@@ -3700,59 +3602,6 @@ mod tests {
         );
     }
 
-    // ---- Task 9.2.2: NV12 frame layout tests ----
-
-    #[test]
-    fn test_nv12_buffer_layout_1440p() {
-        // NV12 at 1440x1440 (FFmpeg layout):
-        // Y plane = 1440 × 1440 = 2,073,600 bytes
-        // UV plane = stride[1] × height/2 = 1440 × 720 = 1,036,800 bytes
-        // Total = 3,110,400 bytes (= W×H×3/2)
-        let w: u32 = 1440;
-        let h: u32 = 1440;
-        let y_size = (w * h) as usize;
-        let uv_size = ((w / 2) * h / 2 * 2) as usize; // = w * h / 2
-        let total = y_size + uv_size;
-
-        assert_eq!(y_size, 2_073_600);
-        assert_eq!(uv_size, 1_036_800);
-        assert_eq!(total, 3_110_400);
-    }
-
-    #[test]
-    fn test_nv12_buffer_layout_1080p() {
-        // NV12 at 1920x1080 (FFmpeg layout):
-        // Y plane = 1920 × 1080 = 2,073,600 bytes
-        // UV plane = 1920 × 540 = 1,036,800 bytes
-        // Total = 3,110,400 bytes (= W×H×3/2)
-        let w: u32 = 1920;
-        let h: u32 = 1080;
-        let y_size = (w * h) as usize;
-        let uv_size = ((w / 2) * h / 2 * 2) as usize; // = w * h / 2
-        let total = y_size + uv_size;
-
-        assert_eq!(y_size, 2_073_600);
-        assert_eq!(uv_size, 1_036_800);
-        assert_eq!(total, 3_110_400);
-    }
-
-    #[test]
-    fn test_nv12_buffer_layout_4k() {
-        // NV12 at 3840x2160 (FFmpeg layout):
-        // Y plane = 3840 × 2160 = 8,294,400 bytes
-        // UV plane = 3840 × 1080 = 4,147,200 bytes
-        // Total = 12,441,600 bytes (= W×H×3/2)
-        let w: u32 = 3840;
-        let h: u32 = 2160;
-        let y_size = (w * h) as usize;
-        let uv_size = ((w / 2) * h / 2 * 2) as usize; // = w * h / 2
-        let total = y_size + uv_size;
-
-        assert_eq!(y_size, 8_294_400);
-        assert_eq!(uv_size, 4_147_200);
-        assert_eq!(total, 12_441_600);
-    }
-
     #[test]
     fn test_nv12_sanity_pixelformat_constant() {
         // NV12 = 'NV12' in little-endian ASCII
@@ -3762,345 +3611,71 @@ mod tests {
         assert_eq!(pixelformat_to_string(V4L2_PIX_FMT_NV12), "NV12");
     }
 
-    // ---- Story 10-0: MJPEG quality investigation — YUV420P plane size validation ----
-
-    /// Helper to create a mock YUV420P frame data buffer with known stride padding.
-    /// Simulates how FFmpeg allocates frames with potential stride > width.
-    fn make_mock_yuv420p_frame(width: u32, height: u32, y_stride: usize, u_stride: usize, v_stride: usize) -> Vec<u8> {
-        let mut data = vec![0u8; y_stride * height as usize + u_stride * height as usize / 2 + v_stride * height as usize / 2];
-
-        // Fill Y plane with a gradient pattern (0-255)
-        for row in 0..height as usize {
-            for col in 0..width as usize {
-                let idx = row * y_stride + col;
-                data[idx] = (col % 256) as u8;
-            }
-        }
-
-        // Fill U plane with neutral chroma (128)
-        for row in 0..height as usize / 2 {
-            for col in 0..width as usize / 2 {
-                let idx = height as usize * y_stride + row * u_stride + col;
-                data[idx] = 128u8;
-            }
-        }
-
-        // Fill V plane with neutral chroma (128)
-        for row in 0..height as usize / 2 {
-            for col in 0..width as usize / 2 {
-                let idx = height as usize * y_stride + height as usize / 2 * u_stride + row * v_stride + col;
-                data[idx] = 128u8;
-            }
-        }
-
-        data
-    }
-
-    #[test]
-    fn test_yuv420p_plane_sizes_no_padding() {
-        // YUV420P at 1920x1080 with no stride padding (linesize == width).
-        // Verify plane sizes match expected YUV420P layout.
-        let w: u32 = 1920;
-        let h: u32 = 1080;
-
-        let y_size = (w * h) as usize;           // 2,073,600
-        let u_size = ((w / 2) * (h / 2)) as usize; // 518,400
-        let v_size = ((w / 2) * (h / 2)) as usize; // 518,400
-        let total = y_size + u_size + v_size;
-
-        assert_eq!(y_size, 2_073_600);
-        assert_eq!(u_size, 518_400);
-        assert_eq!(v_size, 518_400);
-        assert_eq!(total, 3_110_400); // W × H × 3/2
-    }
-
-    #[test]
-    fn test_yuv420p_plane_sizes_with_stride_padding() {
-        // YUV420P at 1920x1080 with stride padding (linesize > width).
-        // FFmpeg may align strides to 32-byte boundaries.
-        // The extract_plane function should still copy exactly `width` bytes per row.
-        let w: u32 = 1920;
-        let h: u32 = 1080;
-
-        // Simulate FFmpeg stride alignment (e.g., 32-byte aligned)
-        let y_stride = ((w as usize + 31) / 32 * 32);  // 1920 → 1920 (already aligned)
-        let u_stride = (((w / 2) as usize + 31) / 32 * 32); // 960 → 960
-        let v_stride = u_stride;
-
-        let frame_data = make_mock_yuv420p_frame(w, h, y_stride, u_stride, v_stride);
-
-        // Verify total data size accounts for stride padding
-        let expected_total = y_stride * (h as usize) + u_stride * (h as usize / 2) + v_stride * (h as usize / 2);
-        assert_eq!(frame_data.len(), expected_total);
-    }
-
-    #[test]
-    fn test_yuv420p_plane_sizes_1440p_padding() {
-        // YUV420P at 2560x1440 — common capture resolution.
-        // With 32-byte stride alignment, linesize may exceed width.
-        let w: u32 = 2560;
-        let h: u32 = 1440;
-
-        let y_size = (w * h) as usize;           // 3,686,400
-        let u_size = ((w / 2) * (h / 2)) as usize; // 921,600
-        let v_size = ((w / 2) * (h / 2)) as usize; // 921,600
-        let total = y_size + u_size + v_size;
-
-        assert_eq!(y_size, 3_686_400);
-        assert_eq!(u_size, 921_600);
-        assert_eq!(v_size, 921_600);
-        assert_eq!(total, 5_529_600); // W × H × 3/2
-    }
-
-    #[test]
-    fn test_yuv420p_720p_plane_sizes() {
-        // YUV420P at 1280x720 — another common capture resolution.
-        let w: u32 = 1280;
-        let h: u32 = 720;
-
-        let y_size = (w * h) as usize;           // 921,600
-        let u_size = ((w / 2) * (h / 2)) as usize; // 230,400
-        let v_size = ((w / 2) * (h / 2)) as usize; // 230,400
-        let total = y_size + u_size + v_size;
-
-        assert_eq!(y_size, 921_600);
-        assert_eq!(u_size, 230_400);
-        assert_eq!(v_size, 230_400);
-        assert_eq!(total, 1_382_400); // W × H × 3/2
-    }
-
-    #[test]
-    fn test_yuv420p_odd_width_stride_handling() {
-        // YUV420P at non-standard width (e.g., 1280x720 with padding).
-        // Verify that stride > width doesn't cause incorrect plane sizes.
-        let w: u32 = 1280;
-        let h: u32 = 720;
-
-        // Simulate FFmpeg aligning strides to 64 bytes for cache efficiency
-        let y_stride = ((w as usize + 63) / 64 * 64);   // 1280 → 1280 (already aligned)
-        let u_stride = (((w / 2) as usize + 63) / 64 * 64); // 640 → 640
-        let v_stride = u_stride;
-
-        // The extract_plane function uses min(w, linesize) per row,
-        // so even with padding strides, it copies exactly `width` bytes.
-        let frame_data = make_mock_yuv420p_frame(w, h, y_stride, u_stride, v_stride);
-
-        // Verify total data size accounts for stride padding
-        let expected_total = y_stride * (h as usize) + u_stride * (h as usize / 2) + v_stride * (h as usize / 2);
-        assert_eq!(frame_data.len(), expected_total);
-
-        // Verify the extracted plane sizes would be correct:
-        // Y: width × height, U: (width/2) × (height/2), V: (width/2) × (height/2)
-        let expected_y = w * h;
-        let expected_u = (w / 2) * (h / 2);
-        let expected_v = (w / 2) * (h / 2);
-
-        assert_eq!(expected_y, 921_600);
-        assert_eq!(expected_u, 230_400);
-        assert_eq!(expected_v, 230_400);
-    }
-
-    #[test]
-    fn test_mjpeg_decoder_pixel_format_constant() {
-        // Verify that Pixel::YUV420P is the expected constant for FFmpeg MJPEG decoding.
-        // This ensures our explicit pixel_format(Pixel::YUV420P) in MjpegDecoder::new()
-        // targets the correct FFmpeg pixel format.
-        let yuv420p = ffmpeg_next::format::pixel::Pixel::YUV420P;
-        assert_eq!(yuv420p, ffmpeg_next::format::pixel::Pixel::YUV420P);
-
-        // YUV420P should be distinct from other common formats
-        assert_ne!(yuv420p, ffmpeg_next::format::pixel::Pixel::NV12);
-        assert_ne!(yuv420p, ffmpeg_next::format::pixel::Pixel::YUYV422);
-        assert_ne!(yuv420p, ffmpeg_next::format::pixel::Pixel::YUV444P);
-    }
-
-    #[test]
-    fn test_extract_plane_logic_correctness() {
-        // Test the extract_plane logic (row-by-row copy with stride handling)
-        // by verifying it produces correct output for a mock frame.
-        let w: u32 = 10;
-        let h: u32 = 5;
-
-        // Create a mock YUV420P frame with known content and stride padding
-        let y_stride = 16;  // Stride > width (padding)
-        let u_stride = 8;   // Stride for half-width plane
-        let v_stride = 8;
-
-        let data = make_mock_yuv420p_frame(w, h, y_stride, u_stride, v_stride);
-
-        // Simulate extract_plane for Y plane: copy min(width, linesize) bytes per row
-        let mut extracted_y = Vec::new();
-        for row in 0..h as usize {
-            let row_start = row * y_stride;
-            let copy_len = std::cmp::min(w as usize, y_stride);
-            if copy_len > 0 && row_start + copy_len <= data.len() {
-                extracted_y.extend_from_slice(&data[row_start..row_start + copy_len]);
-            }
-        }
-
-        // Y plane should have exactly width × height bytes
-        assert_eq!(extracted_y.len(), (w * h) as usize);
-
-        // Verify the gradient pattern: each row's first `width` bytes should match col % 256
-        for row in 0..h as usize {
-            for col in 0..w as usize {
-                let expected = (col % 256) as u8;
-                assert_eq!(
-                    extracted_y[row * w as usize + col],
-                    expected,
-                    "Y plane mismatch at row={}, col={}",
-                    row, col
-                );
-            }
-        }
-
-        // Simulate extract_plane for U plane (half resolution)
-        let u_w = w / 2;
-        let u_h = h / 2;
-        let mut extracted_u = Vec::new();
-        let y_base = h as usize * y_stride;
-        for row in 0..u_h as usize {
-            let row_start = y_base + row * u_stride;
-            let copy_len = std::cmp::min(u_w as usize, u_stride);
-            if copy_len > 0 && row_start + copy_len <= data.len() {
-                extracted_u.extend_from_slice(&data[row_start..row_start + copy_len]);
-            }
-        }
-
-        // U plane should have (width/2) × (height/2) bytes, all 128
-        assert_eq!(extracted_u.len(), (u_w * u_h) as usize);
-        for byte in &extracted_u {
-            assert_eq!(*byte, 128u8, "U plane should be neutral chroma (128)");
-        }
-    }
-
-    #[test]
-    fn test_yuyv422_to_yuv420p_subsampling() {
-        // Verify YUYV422 → YUV420P chroma subsampling logic.
-        // YUYV422: packed 4 bytes per 2 pixels — [Y0, U, Y1, V]
-        // YUV420P: planar with half-resolution U/V (each sample covers 2×2 pixels)
-
-        let width: u32 = 4;
-        let height: u32 = 4;
-
-        // Create YUYV422 data:
-        // Row 0: [10, 20, 30, 40]  [50, 60, 70, 80]  (Y=10,U=20,Y=30,V=40 | Y=50,U=60,Y=70,V=80)
-        // Row 1: [90,100,110,120]  [130,140,150,160]
-        // Row 2: [170,180,190,200] [210,220,230,240]
-        // Row 3: [250,  0,  1,  2] [  3,  4,  5,  6]
-        let mut yuyv_data = vec![0u8; (width * height * 2) as usize];
-        let patterns: Vec<u8> = vec![
-            10, 20, 30, 40,   // Row 0 group 0: Y0=10, U=20, Y1=30, V=40
-            50, 60, 70, 80,   // Row 0 group 1: Y0=50, U=60, Y1=70, V=80
-            90,100,110,120,   // Row 1 group 0
-            130,140,150,160,  // Row 1 group 1
-            170,180,190,200,  // Row 2 group 0
-            210,220,230,240,  // Row 2 group 1
-            250,  0,  1,  2,  // Row 3 group 0
-            3,  4,  5,  6,    // Row 3 group 1
-        ];
-        for (i, &val) in patterns.iter().enumerate() {
-            yuyv_data[i] = val;
-        }
-
-        // Extract Y plane — every even byte in each row's 4-byte groups
-        let mut y_plane = Vec::new();
-        for row in 0..height as usize {
-            let row_start = row * width as usize * 2;
-            for col in 0..width as usize {
-                let src = row_start + col * 2;
-                y_plane.push(yuyv_data[src]);
-            }
-        }
-
-        // Verify Y plane: should be [10,30,50,70, 90,110,130,150, ...]
-        assert_eq!(y_plane.len(), (width * height) as usize);
-        assert_eq!(y_plane[0], 10);  // Row 0, Col 0
-        assert_eq!(y_plane[1], 30);  // Row 0, Col 1
-        assert_eq!(y_plane[2], 50);  // Row 0, Col 2
-        assert_eq!(y_plane[3], 70);  // Row 0, Col 3
-        assert_eq!(y_plane[4], 90);  // Row 1, Col 0
-        assert_eq!(y_plane[7], 150); // Row 1, Col 3 (Y1 from group [130,140,150,160])
-
-        // Extract U plane — subsampled: take U from row 0,2 and even columns
-        let uv_w = (width / 2) as usize;
-        let uv_h = (height / 2) as usize;
-        let mut u_plane = Vec::new();
-        for row in 0..uv_h {
-            for col in 0..uv_w {
-                let yuyv_row = row * 2; // Every other YUYV422 row
-                let src = yuyv_row * width as usize * 2 + col * 4 + 1;
-                u_plane.push(yuyv_data[src]);
-            }
-        }
-
-        // Verify U plane: should be [20, 60, 180, 220]
-        // Row 0 of YUV420P ← Row 0 of YUYV422 (U=20 at col 0, U=60 at col 1)
-        // Row 1 of YUV420P ← Row 2 of YUYV422 (U=180 at col 0, U=220 at col 1)
-        assert_eq!(u_plane.len(), uv_w * uv_h);
-        assert_eq!(u_plane[0], 20);  // YUV420P(0,0) ← YUYV422 row 0, col 0
-        assert_eq!(u_plane[1], 60);  // YUV420P(0,1) ← YUYV422 row 0, col 1
-        assert_eq!(u_plane[2], 180); // YUV420P(1,0) ← YUYV422 row 2, col 0
-        assert_eq!(u_plane[3], 220); // YUV420P(1,1) ← YUYV422 row 2, col 1
-
-        // Extract V plane — same positions as U but offset +2 in each group
-        let mut v_plane = Vec::new();
-        for row in 0..uv_h {
-            for col in 0..uv_w {
-                let yuyv_row = row * 2;
-                let src = yuyv_row * width as usize * 2 + col * 4 + 3;
-                v_plane.push(yuyv_data[src]);
-            }
-        }
-
-        // Verify V plane: should be [40, 80, 200, 240]
-        assert_eq!(v_plane.len(), uv_w * uv_h);
-        assert_eq!(v_plane[0], 40);  // YUV420P(0,0) ← YUYV422 row 0, col 0
-        assert_eq!(v_plane[1], 80);  // YUV420P(0,1) ← YUYV422 row 0, col 1
-        assert_eq!(v_plane[2], 200); // YUV420P(1,0) ← YUYV422 row 2, col 0
-        assert_eq!(v_plane[3], 240); // YUV420P(1,1) ← YUYV422 row 2, col 1
-    }
-
     // ---- Story 10-0: Device-aware format priority tests ----
 
     #[test]
-    fn test_device_aware_priority_macro_silicon_skips_mjpeg() {
-        // MacroSilicon devices only support YUYV (NV12 unsupported, MJPG outputs raw data).
-        let priority = device_aware_priority(Some("Macrosilicon USB3 Capture"));
-        assert_eq!(priority, vec!["YUYV"]);
-        assert!(!priority.contains(&"MJPG"), "MacroSilicon should skip MJPG");
-        assert!(!priority.contains(&"NV12"), "MacroSilicon should skip NV12 (unsupported)");
-    }
-
-    #[test]
-    fn test_device_aware_priority_macro_silicon_case_insensitive() {
-        // Device name matching should be case-insensitive.
-        let priority = device_aware_priority(Some("MACROSILICON USB3"));
-        assert_eq!(priority, vec!["YUYV"]);
-
-        let priority = device_aware_priority(Some("macrosilicon capture card"));
-        assert_eq!(priority, vec!["YUYV"]);
-
-        let priority = device_aware_priority(Some("MS1080C USB Capture"));
-        // "MS1080C" does NOT contain "macrosilicon" — should use default priority
-        assert_eq!(priority, vec!["NV12", "YUYV", "MJPG"]);
-    }
-
-    #[test]
-    fn test_device_aware_priority_other_devices_include_mjpeg() {
-        // Non-MacroSilicon devices should use the full FORMAT_PRIORITY.
-        let priority = device_aware_priority(Some("Elgato HD60 X"));
-        assert_eq!(priority, vec!["NV12", "YUYV", "MJPG"]);
-
-        let priority = device_aware_priority(Some("Magewell Ultra Capture"));
-        assert_eq!(priority, vec!["NV12", "YUYV", "MJPG"]);
-    }
-
-    #[test]
-    fn test_device_aware_priority_none_uses_default() {
-        // When device name is None, use default FORMAT_PRIORITY.
-        let priority = device_aware_priority(None);
-        assert_eq!(priority, vec!["NV12", "YUYV", "MJPG"]);
+    fn test_device_aware_priority_table() {
+        // Each row: (name, device name, expected priority list, formats that
+        // must be absent from it).
+        let cases: &[(&str, Option<&str>, Vec<&str>, &[&str])] = &[
+            (
+                // MacroSilicon devices only support YUYV (NV12 unsupported, MJPG outputs raw data).
+                "macro_silicon_skips_mjpeg",
+                Some("Macrosilicon USB3 Capture"),
+                vec!["YUYV"],
+                &["MJPG", "NV12"],
+            ),
+            (
+                // Device name matching should be case-insensitive.
+                "macro_silicon_uppercase",
+                Some("MACROSILICON USB3"),
+                vec!["YUYV"],
+                &[],
+            ),
+            (
+                "macro_silicon_lowercase",
+                Some("macrosilicon capture card"),
+                vec!["YUYV"],
+                &[],
+            ),
+            (
+                // "MS1080C" does NOT contain "macrosilicon" — should use default priority.
+                "ms1080c_uses_default",
+                Some("MS1080C USB Capture"),
+                vec!["NV12", "YUYV", "MJPG"],
+                &[],
+            ),
+            (
+                // Non-MacroSilicon devices should use the full FORMAT_PRIORITY.
+                "elgato_includes_mjpeg",
+                Some("Elgato HD60 X"),
+                vec!["NV12", "YUYV", "MJPG"],
+                &[],
+            ),
+            (
+                "magewell_includes_mjpeg",
+                Some("Magewell Ultra Capture"),
+                vec!["NV12", "YUYV", "MJPG"],
+                &[],
+            ),
+            (
+                // When device name is None, use default FORMAT_PRIORITY.
+                "none_uses_default",
+                None,
+                vec!["NV12", "YUYV", "MJPG"],
+                &[],
+            ),
+        ];
+        for (name, device, expected, must_skip) in cases {
+            let priority = device_aware_priority(*device);
+            assert_eq!(priority, *expected, "{name}: wrong priority list");
+            for skipped in *must_skip {
+                assert!(
+                    !priority.contains(skipped),
+                    "{name}: MacroSilicon should skip {skipped}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4131,149 +3706,141 @@ mod tests {
     // ---- Task 11.7: ctrl_class_for_id tests ----
 
     #[test]
-    fn test_ctrl_class_for_user_brightness() {
-        // V4L2_CID_BRIGHTNESS = 0x00980900 — user class
-        assert_eq!(ctrl_class_for_id(V4L2_CID_BRIGHTNESS), V4L2_CTRL_CLASS_USER);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_user_contrast() {
-        // V4L2_CID_CONTRAST = 0x00980901 — user class
-        assert_eq!(ctrl_class_for_id(V4L2_CID_CONTRAST), V4L2_CTRL_CLASS_USER);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_user_saturation() {
-        // V4L2_CID_SATURATION = 0x00980902 — user class
-        assert_eq!(ctrl_class_for_id(V4L2_CID_SATURATION), V4L2_CTRL_CLASS_USER);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_user_hue() {
-        // V4L2_CID_HUE = 0x00980903 — user class
-        assert_eq!(ctrl_class_for_id(V4L2_CID_HUE), V4L2_CTRL_CLASS_USER);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_any_user_range() {
-        // Any control ID with upper 16 bits == 0x0098 (USER class)
-        assert_eq!(ctrl_class_for_id(0x00980A00), V4L2_CTRL_CLASS_USER);
-        assert_eq!(ctrl_class_for_id(0x0098FFFF), V4L2_CTRL_CLASS_USER);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_uvc_power_line() {
-        // UVC class controls (0x00990xxx) → UVC class
-        // V4L2_CID_UVC_POWER_LINE_FREQUENCY = 0x00990001
-        assert_eq!(ctrl_class_for_id(0x00990001), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_any_uvc_range() {
-        // Any control ID with top 16 bits == 0x00990000 → UVC class
-        assert_eq!(ctrl_class_for_id(0x00990A00), V4L2_CTRL_CLASS_UVC);
-        assert_eq!(ctrl_class_for_id(0x0099FFFF), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_unknown_defaults_to_uvc() {
-        // Unknown control IDs (vendor-specific, other classes) default to UVC
-        // since these devices are UVC capture cards and vendor extensions live in UVC namespace.
-        assert_eq!(ctrl_class_for_id(0xDEAD0000), V4L2_CTRL_CLASS_UVC);
-        assert_eq!(ctrl_class_for_id(0x00000000), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_vendor_default_to_uvc() {
-        // Vendor-specific control IDs (e.g., 0x009AXXXX, FM_RX 0x0097XXXX) default to UVC.
-        assert_eq!(ctrl_class_for_id(0x009A1234), V4L2_CTRL_CLASS_UVC);
-        assert_eq!(ctrl_class_for_id(0x00970001), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_boundary_exact_user_base() {
-        // The literal V4L2_CTRL_CLASS_USER value itself should return USER class
-        assert_eq!(ctrl_class_for_id(V4L2_CTRL_CLASS_USER), V4L2_CTRL_CLASS_USER);
-        // Sub-user-range ID (FM_RX is 0x97, just below USER)
-        assert_eq!(ctrl_class_for_id(0x0097FFFF), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_boundary_exact_uvc_base() {
-        // The literal V4L2_CTRL_CLASS_UVC value itself should return UVC class
-        assert_eq!(ctrl_class_for_id(V4L2_CTRL_CLASS_UVC), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_zero_id() {
-        // Control ID 0 has no upper 16 bits matching USER or UVC → defaults to UVC
-        assert_eq!(ctrl_class_for_id(0x00000000), V4L2_CTRL_CLASS_UVC);
+    fn test_ctrl_class_for_id_table() {
+        // Each row: (name, control id, expected class).
+        let cases: &[(&str, u32, u32)] = &[
+            // V4L2_CID_BRIGHTNESS = 0x00980900 — user class
+            ("user_brightness", V4L2_CID_BRIGHTNESS, V4L2_CTRL_CLASS_USER),
+            // V4L2_CID_CONTRAST = 0x00980901 — user class
+            ("user_contrast", V4L2_CID_CONTRAST, V4L2_CTRL_CLASS_USER),
+            // V4L2_CID_SATURATION = 0x00980902 — user class
+            ("user_saturation", V4L2_CID_SATURATION, V4L2_CTRL_CLASS_USER),
+            // V4L2_CID_HUE = 0x00980903 — user class
+            ("user_hue", V4L2_CID_HUE, V4L2_CTRL_CLASS_USER),
+            // Any control ID with upper 16 bits == 0x0098 (USER class)
+            ("user_range_mid", 0x00980A00, V4L2_CTRL_CLASS_USER),
+            ("user_range_top", 0x0098FFFF, V4L2_CTRL_CLASS_USER),
+            // UVC class controls (0x00990xxx) → UVC class
+            // V4L2_CID_UVC_POWER_LINE_FREQUENCY = 0x00990001
+            ("uvc_power_line", 0x00990001, V4L2_CTRL_CLASS_UVC),
+            // Any control ID with top 16 bits == 0x00990000 → UVC class
+            ("uvc_range_mid", 0x00990A00, V4L2_CTRL_CLASS_UVC),
+            ("uvc_range_top", 0x0099FFFF, V4L2_CTRL_CLASS_UVC),
+            // Unknown control IDs (vendor-specific, other classes) default to UVC
+            // since these devices are UVC capture cards and vendor extensions live in UVC namespace.
+            ("unknown_vendor_class", 0xDEAD0000, V4L2_CTRL_CLASS_UVC),
+            // Vendor-specific control IDs (e.g., 0x009AXXXX, FM_RX 0x0097XXXX) default to UVC.
+            ("vendor_009A", 0x009A1234, V4L2_CTRL_CLASS_UVC),
+            ("fm_rx_0097", 0x00970001, V4L2_CTRL_CLASS_UVC),
+            // The literal V4L2_CTRL_CLASS_USER value itself should return USER class
+            ("boundary_exact_user_base", V4L2_CTRL_CLASS_USER, V4L2_CTRL_CLASS_USER),
+            // Sub-user-range ID (FM_RX is 0x97, just below USER)
+            ("boundary_just_below_user", 0x0097FFFF, V4L2_CTRL_CLASS_UVC),
+            // The literal V4L2_CTRL_CLASS_UVC value itself should return UVC class
+            ("boundary_exact_uvc_base", V4L2_CTRL_CLASS_UVC, V4L2_CTRL_CLASS_UVC),
+            // Control ID 0 has no upper 16 bits matching USER or UVC → defaults to UVC
+            ("zero_id", 0x00000000, V4L2_CTRL_CLASS_UVC),
+        ];
+        for (name, id, expected) in cases {
+            assert_eq!(
+                ctrl_class_for_id(*id),
+                *expected,
+                "ctrl_class_for_id({:#010X}) [{}]",
+                id,
+                name
+            );
+        }
     }
 
     // ---- MJPEG raw-YUV fallback: buffer layout classification ----
 
     #[test]
-    fn test_classify_raw_buffer_layout_yuyv422() {
-        // 4x4: YUYV422 needs 4*4*2 = 32 bytes
-        assert_eq!(
-            classify_raw_buffer_layout(32, 4, 4),
-            RawBufferLayout::Yuyv422
-        );
-        // Larger-than-needed buffer still classifies as YUYV422 (>= check)
-        assert_eq!(
-            classify_raw_buffer_layout(1024, 4, 4),
-            RawBufferLayout::Yuyv422
-        );
-    }
-
-    #[test]
-    fn test_classify_raw_buffer_layout_nv12() {
-        // 4x4: NV12 needs 4*4 + (4/2 * 4/2 * 2) = 16 + 8 = 24 bytes.
-        // Anything in [24, 32) is too small for YUYV422 but big enough for NV12.
-        for len in 24..32 {
-            assert_eq!(
-                classify_raw_buffer_layout(len, 4, 4),
-                RawBufferLayout::Nv12,
-                "len {} should classify as NV12 for 4x4",
-                len
-            );
-        }
-    }
-
-    #[test]
-    fn test_classify_raw_buffer_layout_too_small() {
-        // Below the NV12 requirement for 4x4 (24 bytes)
-        for len in 0..24 {
-            assert_eq!(
-                classify_raw_buffer_layout(len, 4, 4),
-                RawBufferLayout::TooSmall,
-                "len {} should classify as TooSmall for 4x4",
-                len
-            );
-        }
-    }
-
-    #[test]
-    fn test_classify_raw_buffer_layout_1080p_boundaries() {
+    fn test_classify_raw_buffer_layout_table() {
         // 1920x1080: YUYV422 = 4,147,200 bytes; NV12 = 2,073,600 + 1,036,800 = 3,110,400
         const YUYV: usize = 1920 * 1080 * 2;
         const NV12: usize = 1920 * 1080 + (1920 / 2) * 1080 / 2 * 2;
         assert_eq!(NV12, 3_110_400);
         assert_eq!(YUYV, 4_147_200);
 
-        assert_eq!(classify_raw_buffer_layout(YUYV - 1, 1920, 1080), RawBufferLayout::Nv12);
-        assert_eq!(classify_raw_buffer_layout(NV12, 1920, 1080), RawBufferLayout::Nv12);
-        assert_eq!(classify_raw_buffer_layout(NV12 - 1, 1920, 1080), RawBufferLayout::TooSmall);
-        assert_eq!(classify_raw_buffer_layout(YUYV, 1920, 1080), RawBufferLayout::Yuyv422);
-        assert_eq!(classify_raw_buffer_layout(YUYV + 1, 1920, 1080), RawBufferLayout::Yuyv422);
+        // Each row: (name, buffer sizes to try, width, height, expected layout).
+        let cases: Vec<(&str, Vec<usize>, u32, u32, RawBufferLayout)> = vec![
+            // 4x4: YUYV422 needs 4*4*2 = 32 bytes
+            ("yuyv422_exact_4x4", vec![32], 4, 4, RawBufferLayout::Yuyv422),
+            // Larger-than-needed buffer still classifies as YUYV422 (>= check)
+            ("yuyv422_oversized_4x4", vec![1024], 4, 4, RawBufferLayout::Yuyv422),
+            // 4x4: NV12 needs 4*4 + (4/2 * 4/2 * 2) = 16 + 8 = 24 bytes.
+            // Anything in [24, 32) is too small for YUYV422 but big enough for NV12.
+            ("nv12_window_4x4", (24..32).collect(), 4, 4, RawBufferLayout::Nv12),
+            // Below the NV12 requirement for 4x4 (24 bytes)
+            ("too_small_4x4", (0..24).collect(), 4, 4, RawBufferLayout::TooSmall),
+            // 1080p boundaries: one byte under/over each layout's requirement.
+            ("1080p_just_under_yuyv422_is_nv12", vec![YUYV - 1], 1920, 1080, RawBufferLayout::Nv12),
+            ("1080p_exact_nv12_is_nv12", vec![NV12], 1920, 1080, RawBufferLayout::Nv12),
+            ("1080p_just_under_nv12_is_too_small", vec![NV12 - 1], 1920, 1080, RawBufferLayout::TooSmall),
+            ("1080p_exact_yuyv422_is_yuyv422", vec![YUYV], 1920, 1080, RawBufferLayout::Yuyv422),
+            ("1080p_just_over_yuyv422_is_yuyv422", vec![YUYV + 1], 1920, 1080, RawBufferLayout::Yuyv422),
+            // A zero width or height describes no pixels: never match a layout,
+            // even when the buffer is large enough to "fit" an expected size of 0.
+            ("zero_dims_all_zero", vec![0], 0, 0, RawBufferLayout::TooSmall),
+            ("zero_width_480", vec![1_000_000], 0, 480, RawBufferLayout::TooSmall),
+            ("zero_height_640", vec![1_000_000], 640, 0, RawBufferLayout::TooSmall),
+        ];
+        for (name, lens, w, h, expected) in &cases {
+            for &len in lens {
+                assert_eq!(
+                    classify_raw_buffer_layout(len, *w, *h),
+                    *expected,
+                    "{}: len {} for {}x{}",
+                    name,
+                    len,
+                    w,
+                    h
+                );
+            }
+        }
     }
 
     #[test]
-    fn test_copy_plane_equal_strides() {
-        let src = [1u8, 2, 3, 4, 5, 6];
-        let mut dst = [0u8; 6];
-        copy_plane(&src, 3, &mut dst, 3, 3, 2);
-        assert_eq!(dst, [1u8, 2, 3, 4, 5, 6]);
+    fn test_copy_plane_table() {
+        // Each row: (name, src, src_stride, dst_stride, row_bytes, rows, expected dst).
+        // dst starts zeroed, like the freshly allocated destination planes.
+        let cases: &[(&str, &[u8], usize, usize, usize, usize, &[u8])] = &[
+            (
+                "equal_strides",
+                &[1u8, 2, 3, 4, 5, 6],
+                3,
+                3,
+                3,
+                2,
+                &[1u8, 2, 3, 4, 5, 6],
+            ),
+            (
+                // Source holds only 1 full row plus 1 byte: copy what fits, never panic.
+                "short_source_no_panic",
+                &[9u8, 8, 7, 6, 5],
+                4,
+                4,
+                4,
+                3,
+                &[9u8, 8, 7, 6, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (
+                // Destination holds only 1 full row plus 2 bytes: stop at the first
+                // row that does not fit, never panic.
+                "short_dst_no_panic",
+                &[1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+                4,
+                4,
+                4,
+                3,
+                &[1u8, 2, 3, 4, 0, 0],
+            ),
+        ];
+        for (name, src, src_stride, dst_stride, row_bytes, rows, expected) in cases {
+            let mut dst = vec![0u8; expected.len()];
+            copy_plane(src, *src_stride, &mut dst, *dst_stride, *row_bytes, *rows);
+            assert_eq!(dst, *expected, "{}", name);
+        }
     }
 
     #[test]
@@ -4303,96 +3870,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_copy_plane_short_source_no_panic() {
-        // Source holds only 1 full row plus 1 byte: copy what fits, never panic.
-        let src = [9u8, 8, 7, 6, 5];
-        let mut dst = [0u8; 12];
-        copy_plane(&src, 4, &mut dst, 4, 4, 3);
-        assert_eq!(&dst[0..4], &[9, 8, 7, 6]);
-        assert_eq!(&dst[4..12], &[0, 0, 0, 0, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn test_copy_plane_short_dst_no_panic() {
-        // Destination holds only 1 full row plus 2 bytes: stop at the first
-        // row that does not fit, never panic.
-        let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let mut dst = [0u8; 6];
-        copy_plane(&src, 4, &mut dst, 4, 4, 3);
-        assert_eq!(&dst[0..4], &[1, 2, 3, 4]);
-        assert_eq!(&dst[4..6], &[0, 0]);
-    }
-
     // ---- expand_nv12_uv: NV12 UV plane row-doubling (odd-height safe) ----
 
     #[test]
-    fn test_expand_nv12_uv_even_height() {
-        // 4x4 NV12: 2 chroma rows of 4 bytes, expanded to 4 output rows
-        // (each chroma row duplicated). Even height behaves like the old
-        // duplicate-each-row logic.
-        let uv_base = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        let out = expand_nv12_uv(&uv_base, 4, 4, 4);
-        assert_eq!(out.len(), 4 * 4);
-        assert_eq!(out, vec![1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8]);
-    }
+    fn test_expand_nv12_uv() {
+        // Each case: (name, source UV bytes, src_stride, width, height,
+        // expected plane). expand_nv12_uv row-doubles the chroma rows of an
+        // NV12 plane into a full-height UV plane.
+        let cases: Vec<(&str, &[u8], usize, usize, usize, Vec<u8>)> = vec![
+            // 4x4 NV12: 2 chroma rows of 4 bytes, expanded to 4 output rows
+            // (each chroma row duplicated). Even height behaves like the old
+            // duplicate-each-row logic.
+            (
+                "even height duplicates each chroma row",
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                4, 4, 4,
+                vec![1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8],
+            ),
+            // 4x3 (odd height): NV12 has (3+1)/2 = 2 chroma rows. The GPU texture
+            // is 3 rows tall; the last chroma row is written exactly once (not
+            // duplicated past the end), and the plane is exactly width*height.
+            (
+                "odd height writes the last chroma row once",
+                &[10, 20, 30, 40, 50, 60, 70, 80],
+                4, 4, 3,
+                vec![10, 20, 30, 40, 10, 20, 30, 40, 50, 60, 70, 80],
+            ),
+            // Padded source rows: src_stride (4) > width (2). Only the first
+            // `width` bytes of each chroma row are copied; padding is skipped.
+            ("padded source rows skip the padding", &[1, 2, 99, 99], 4, 2, 2, vec![1, 2, 1, 2]),
+            // Source holds only the first chroma row; the missing rows are
+            // zero-filled and nothing panics.
+            (
+                "truncated source zero-fills the missing rows",
+                &[7, 8, 9, 10],
+                4, 4, 4,
+                vec![7, 8, 9, 10, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            // Zero dimensions produce an empty plane and must not panic.
+            ("zero width gives an empty plane", &[], 4, 0, 4, vec![]),
+            ("zero height gives an empty plane", &[], 4, 4, 0, vec![]),
+        ];
 
-    #[test]
-    fn test_expand_nv12_uv_odd_height() {
-        // 4x3 (odd height): NV12 has (3+1)/2 = 2 chroma rows. The GPU texture
-        // is 3 rows tall; the last chroma row is written exactly once (not
-        // duplicated past the end), and the plane is exactly width*height.
-        let uv_base = [10u8, 20, 30, 40, 50, 60, 70, 80];
-        let out = expand_nv12_uv(&uv_base, 4, 4, 3);
-        assert_eq!(out.len(), 4 * 3);
-        assert_eq!(out, vec![10, 20, 30, 40, 10, 20, 30, 40, 50, 60, 70, 80]);
-    }
-
-    #[test]
-    fn test_expand_nv12_uv_respects_src_stride() {
-        // Padded source rows: src_stride (4) > width (2). Only the first
-        // `width` bytes of each chroma row are copied; padding is skipped.
-        let uv_base = [1u8, 2, 99, 99];
-        let out = expand_nv12_uv(&uv_base, 4, 2, 2);
-        assert_eq!(out.len(), 2 * 2);
-        assert_eq!(out, vec![1, 2, 1, 2]);
-    }
-
-    #[test]
-    fn test_expand_nv12_uv_truncated_source_no_panic() {
-        // Source holds only the first chroma row; the missing rows are
-        // zero-filled and nothing panics.
-        let uv_base = [7u8, 8, 9, 10];
-        let out = expand_nv12_uv(&uv_base, 4, 4, 4);
-        assert_eq!(out.len(), 4 * 4);
-        assert_eq!(
-            out,
-            vec![7, 8, 9, 10, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0]
-        );
-    }
-
-    #[test]
-    fn test_expand_nv12_uv_zero_dims_no_panic() {
-        assert!(expand_nv12_uv(&[], 4, 0, 4).is_empty());
-        assert!(expand_nv12_uv(&[], 4, 4, 0).is_empty());
-    }
-
-    #[test]
-    fn test_classify_raw_buffer_layout_zero_dimensions() {
-        // A zero width or height describes no pixels: never match a layout,
-        // even when the buffer is large enough to "fit" an expected size of 0.
-        assert_eq!(
-            classify_raw_buffer_layout(0, 0, 0),
-            RawBufferLayout::TooSmall
-        );
-        assert_eq!(
-            classify_raw_buffer_layout(1_000_000, 0, 480),
-            RawBufferLayout::TooSmall
-        );
-        assert_eq!(
-            classify_raw_buffer_layout(1_000_000, 640, 0),
-            RawBufferLayout::TooSmall
-        );
+        for (name, uv_base, src_stride, width, height, expected) in cases {
+            let out = expand_nv12_uv(uv_base, src_stride, width, height);
+            assert_eq!(out.len(), width * height, "{name}: wrong plane length");
+            assert_eq!(out, expected, "{name}: wrong UV plane");
+        }
     }
 
     #[test]

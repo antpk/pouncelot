@@ -391,43 +391,27 @@ mod tests {
         assert!(parse_key_name("Hyper+F2").is_none());
     }
 
+    // process_mouse_motion(x, y, 1920, 1080) lights exactly the edge zones
+    // the pointer sits in.
     #[test]
-    fn test_edge_detection_top_edge() {
-        let mut mgr = InputManager::new(InputConfig::default());
-        mgr.process_mouse_motion(100.0, 15.0, 1920.0, 1080.0);
-        assert!(mgr.active_edges().contains(&Edge::Top));
-        assert_eq!(mgr.active_edges().len(), 1);
-    }
-
-    #[test]
-    fn test_edge_detection_bottom_edge() {
-        let mut mgr = InputManager::new(InputConfig::default());
-        mgr.process_mouse_motion(100.0, 1065.0, 1920.0, 1080.0);
-        assert!(mgr.active_edges().contains(&Edge::Bottom));
-        assert_eq!(mgr.active_edges().len(), 1);
-    }
-
-    #[test]
-    fn test_edge_detection_left_edge() {
-        let mut mgr = InputManager::new(InputConfig::default());
-        mgr.process_mouse_motion(15.0, 540.0, 1920.0, 1080.0);
-        assert!(mgr.active_edges().contains(&Edge::Left));
-        assert_eq!(mgr.active_edges().len(), 1);
-    }
-
-    #[test]
-    fn test_edge_detection_right_edge() {
-        let mut mgr = InputManager::new(InputConfig::default());
-        mgr.process_mouse_motion(1905.0, 540.0, 1920.0, 1080.0);
-        assert!(mgr.active_edges().contains(&Edge::Right));
-        assert_eq!(mgr.active_edges().len(), 1);
-    }
-
-    #[test]
-    fn test_edge_detection_no_edge() {
-        let mut mgr = InputManager::new(InputConfig::default());
-        mgr.process_mouse_motion(960.0, 540.0, 1920.0, 1080.0);
-        assert!(mgr.active_edges().is_empty());
+    fn test_edge_detection_table() {
+        // (name, x, y, expected edges)
+        let rows: &[(&str, f64, f64, &[Edge])] = &[
+            ("top edge", 100.0, 15.0, &[Edge::Top]),
+            ("bottom edge", 100.0, 1065.0, &[Edge::Bottom]),
+            ("left edge", 15.0, 540.0, &[Edge::Left]),
+            ("right edge", 1905.0, 540.0, &[Edge::Right]),
+            ("no edge", 960.0, 540.0, &[]),
+        ];
+        for (name, x, y, expected) in rows {
+            let mut mgr = InputManager::new(InputConfig::default());
+            mgr.process_mouse_motion(*x, *y, 1920.0, 1080.0);
+            let edges = mgr.active_edges();
+            for edge in *expected {
+                assert!(edges.contains(edge), "{name}: {edge:?} is active");
+            }
+            assert_eq!(edges.len(), expected.len(), "{name}: only the expected edges are active");
+        }
     }
 
     #[test]

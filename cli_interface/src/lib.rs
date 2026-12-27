@@ -97,14 +97,3 @@ pub fn main() {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[cfg(feature = "telemetry")]
-    fn test_benchmark_run() {
-        run_benchmark(1, 10);
-    }
-}

@@ -780,68 +780,56 @@ mod tests {
         assert!(errors.is_empty(), "welcome output must validate: {errors:?}");
     }
 
-    /// C1: kind VNC, host typed, Add → a `vnc` block that passes
-    /// `validate_all`; a blank host is refused and the buffer is kept.
+    /// C1/F4: kind VNC or SPICE, host typed, Add → the matching block that
+    /// passes `validate_all`; a blank host is refused and the buffer is kept.
+    /// F4 (story 10, task 3d): the SPICE block carries the 5900 default port.
     #[test]
-    fn add_vnc_remote_builds_a_vnc_block_that_validates() {
-        let mut screen = WelcomeScreen::default();
-        screen.set_remote_kind(WelcomeRemoteKind::Vnc);
+    fn add_remote_builds_the_matching_block_that_validates() {
+        // (name, kind, host, default port)
+        let rows: &[(&str, WelcomeRemoteKind, &str, u16)] = &[
+            ("VNC", WelcomeRemoteKind::Vnc, "vnc.local", DEFAULT_VNC_PORT),
+            ("SPICE", WelcomeRemoteKind::Spice, "spice.local", DEFAULT_SPICE_PORT),
+        ];
+        for (name, kind, host, default_port) in rows {
+            let mut screen = WelcomeScreen::default();
+            screen.set_remote_kind(*kind);
 
-        // A blank host is refused and the buffer is kept (C1 error path).
-        screen.host_buf = "   ".to_string();
-        assert!(!screen.add_remote());
-        assert!(screen.remotes.is_empty());
-        assert_eq!(screen.host_buf, "   ");
+            // A blank host is refused and the buffer is kept (C1 error path).
+            screen.host_buf = "   ".to_string();
+            assert!(!screen.add_remote(), "{name}: a blank host is refused");
+            assert!(screen.remotes.is_empty(), "{name}: nothing was added");
+            assert_eq!(screen.host_buf, "   ", "{name}: the buffer is kept");
 
-        screen.host_buf = "vnc.local".to_string();
-        assert!(screen.add_remote());
-        assert_eq!(screen.remotes.len(), 1);
-        assert_eq!(screen.remotes[0].kind, WelcomeRemoteKind::Vnc);
-        assert_eq!(screen.remotes[0].host, "vnc.local");
-        // The VNC default port followed the kind.
-        assert_eq!(screen.remotes[0].port, DEFAULT_VNC_PORT);
+            screen.host_buf = host.to_string();
+            assert!(screen.add_remote(), "{name}: the host is added");
+            assert_eq!(screen.remotes.len(), 1, "{name}: one remote");
+            assert_eq!(screen.remotes[0].kind, *kind, "{name}: the kind is recorded");
+            assert_eq!(screen.remotes[0].host, *host, "{name}: the host is recorded");
+            // The default port followed the kind.
+            assert_eq!(screen.remotes[0].port, *default_port, "{name}: the default port followed the kind");
 
-        let config = screen.build_config(&AppConfig::default());
-        assert_eq!(config.devices.len(), 1);
-        assert!(config.devices[0].gamestream.is_none());
-        let vnc = config.devices[0].vnc.as_ref().expect("vnc block");
-        assert_eq!(vnc.host, "vnc.local");
-        assert_eq!(vnc.port, DEFAULT_VNC_PORT);
-        let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
-        assert!(errors.is_empty(), "welcome VNC output must validate: {errors:?}");
-    }
-
-    /// F4 (story 10, task 3d): kind SPICE, host typed, Add → a `spice`
-    /// block that passes `validate_all`, with the 5900 default port.
-    #[test]
-    fn add_spice_remote_builds_a_spice_block_that_validates() {
-        let mut screen = WelcomeScreen::default();
-        screen.set_remote_kind(WelcomeRemoteKind::Spice);
-
-        // A blank host is refused and the buffer is kept.
-        screen.host_buf = "   ".to_string();
-        assert!(!screen.add_remote());
-        assert!(screen.remotes.is_empty());
-        assert_eq!(screen.host_buf, "   ");
-
-        screen.host_buf = "spice.local".to_string();
-        assert!(screen.add_remote());
-        assert_eq!(screen.remotes.len(), 1);
-        assert_eq!(screen.remotes[0].kind, WelcomeRemoteKind::Spice);
-        assert_eq!(screen.remotes[0].host, "spice.local");
-        // The SPICE default port followed the kind.
-        assert_eq!(screen.remotes[0].port, DEFAULT_SPICE_PORT);
-
-        let config = screen.build_config(&AppConfig::default());
-        assert_eq!(config.devices.len(), 1);
-        assert!(config.devices[0].gamestream.is_none());
-        assert!(config.devices[0].vnc.is_none());
-        let spice = config.devices[0].spice.as_ref().expect("spice block");
-        assert_eq!(spice.host, "spice.local");
-        assert_eq!(spice.port, Some(DEFAULT_SPICE_PORT));
-
-        let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
-        assert!(errors.is_empty(), "welcome SPICE output must validate: {errors:?}");
+            let config = screen.build_config(&AppConfig::default());
+            assert_eq!(config.devices.len(), 1, "{name}: one device");
+            let device = &config.devices[0];
+            assert!(device.gamestream.is_none(), "{name}: no gamestream block");
+            match kind {
+                WelcomeRemoteKind::Vnc => {
+                    let vnc = device.vnc.as_ref().expect("vnc block");
+                    assert_eq!(vnc.host, *host, "{name}: the vnc block carries the host");
+                    assert_eq!(vnc.port, *default_port, "{name}: the vnc block carries the default port");
+                    assert!(device.spice.is_none(), "{name}: no spice block");
+                }
+                WelcomeRemoteKind::Spice => {
+                    let spice = device.spice.as_ref().expect("spice block");
+                    assert_eq!(spice.host, *host, "{name}: the spice block carries the host");
+                    assert_eq!(spice.port, Some(*default_port), "{name}: the spice block carries the default port");
+                    assert!(device.vnc.is_none(), "{name}: no vnc block");
+                }
+                _ => unreachable!("the table only lists VNC and SPICE"),
+            }
+            let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
+            assert!(errors.is_empty(), "{name}: welcome output must validate: {errors:?}");
+        }
     }
 
     /// C2: the port follows the kind while it is still the old kind's

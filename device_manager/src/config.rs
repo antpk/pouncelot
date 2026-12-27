@@ -1165,5 +1165,149 @@ mod tests {
             "a content edit with untouched mtime must still be detected"
         );
     }
+
+    // === Moved from cli_interface/src/main.rs: these test load_config ===
+
+    #[test]
+    fn test_load_config_file_not_found() {
+        let result = load_config("/nonexistent/path/config.yaml");
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            ConfigError::FileNotFound(_) => {}
+            other => panic!("Expected FileNotFound, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_load_config_parse_error() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let mut file = std::fs::File::create(&config_path).unwrap();
+        writeln!(file, "invalid: yaml: {{broken}}").unwrap();
+        drop(file);
+
+        let result = load_config(config_path.to_str().unwrap());
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            ConfigError::ParseError(_) => {}
+            other => panic!("Expected ParseError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_load_config_validation_error() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let mut file = std::fs::File::create(&config_path).unwrap();
+        writeln!(file, "devices: []").unwrap();
+        writeln!(file, "pipeline:").unwrap();
+        writeln!(file, "  fps: 0").unwrap();
+        writeln!(file, "  buffer_count: 100").unwrap();
+        writeln!(file, "  latency_target_ms: 200").unwrap();
+        drop(file);
+
+        let result = load_config(config_path.to_str().unwrap());
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            ConfigError::ValidationError(errors) => {
+                assert!(!errors.is_empty());
+            }
+            other => panic!("Expected ValidationError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_load_config_success_with_empty_devices() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let mut file = std::fs::File::create(&config_path).unwrap();
+        writeln!(file, "devices: []").unwrap();
+        writeln!(file, "pipeline:").unwrap();
+        writeln!(file, "  fps: 30").unwrap();
+        drop(file);
+
+        let result = load_config(config_path.to_str().unwrap());
+        assert!(result.is_ok());
+        let config = result.unwrap();
+        assert_eq!(config.pipeline.fps, 30);
+        assert!(config.devices.is_empty());
+    }
+
+    #[test]
+    fn test_load_config_with_device() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let mut file = std::fs::File::create(&config_path).unwrap();
+        writeln!(file, "devices:").unwrap();
+        writeln!(file, "  - name: \"Test Camera\"").unwrap();
+        writeln!(file, "    by_id: \"/dev/v4l/by-id/usb-Test_12345678-video-if00\"").unwrap();
+        writeln!(file, "    video_node: \"/dev/video0\"").unwrap();
+        writeln!(file, "window:").unwrap();
+        writeln!(file, "  width: 1280").unwrap();
+        writeln!(file, "  height: 720").unwrap();
+        writeln!(file, "pipeline:").unwrap();
+        writeln!(file, "  fps: 60").unwrap();
+        drop(file);
+
+        let result = load_config(config_path.to_str().unwrap());
+        assert!(result.is_ok());
+        let config = result.unwrap();
+        assert_eq!(config.devices.len(), 1);
+        assert_eq!(config.devices[0].name, "Test Camera");
+        assert_eq!(config.window.width, 1280);
+        assert_eq!(config.window.height, 720);
+    }
+
+    #[test]
+    fn test_load_config_partial_uses_defaults() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let mut file = std::fs::File::create(&config_path).unwrap();
+        writeln!(file, "pipeline:").unwrap();
+        writeln!(file, "  fps: 30").unwrap();
+        drop(file);
+
+        let config = load_config(config_path.to_str().unwrap()).unwrap();
+        assert_eq!(config.pipeline.fps, 30);
+        assert_eq!(config.pipeline.buffer_count, 4);
+        assert_eq!(config.window.width, 1920);
+        assert!(config.devices.is_empty());
+    }
+
+    #[test]
+    fn test_load_config_rejects_unknown_fields() {
+        use tempfile::TempDir;
+        use std::io::Write;
+
+        let temp = TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let mut file = std::fs::File::create(&config_path).unwrap();
+        writeln!(file, "devices: []").unwrap();
+        writeln!(file, "windwow:").unwrap();
+        writeln!(file, "  width: 1920").unwrap();
+        drop(file);
+
+        let result = load_config(config_path.to_str().unwrap());
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            ConfigError::ParseError(_) => {}
+            other => panic!("Expected ParseError for unknown field, got {:?}", other),
+        }
+    }
 }
 

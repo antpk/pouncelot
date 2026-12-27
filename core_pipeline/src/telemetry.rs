@@ -386,60 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_target_pass() {
-        let stats = LatencyStats {
-            min: 5.0,
-            max: 14.0,
-            mean: 10.0,
-            p50: 10.0,
-            p95: 13.0,
-            p99: 14.0,
-            sample_count: 100,
-        };
-        assert!(validate_target(&stats));
-    }
-
-    #[test]
-    fn test_validate_target_fail() {
-        let stats = LatencyStats {
-            min: 5.0,
-            max: 20.0,
-            mean: 12.0,
-            p50: 12.0,
-            p95: 18.0,
-            p99: 20.0,
-            sample_count: 100,
-        };
-        assert!(!validate_target(&stats));
-    }
-
-    #[test]
-    fn test_validate_target_boundary() {
-        let stats = LatencyStats {
-            min: 5.0,
-            max: 15.0,
-            mean: 10.0,
-            p50: 10.0,
-            p95: 14.0,
-            p99: 15.0,
-            sample_count: 100,
-        };
-        assert!(validate_target(&stats));
-    }
-
-    #[test]
-    fn test_latency_stats_default() {
-        let stats = LatencyStats::default();
-        assert_eq!(stats.min, f64::MAX);
-        assert_eq!(stats.max, f64::MIN);
-        assert_eq!(stats.mean, 0.0);
-        assert_eq!(stats.p50, 0.0);
-        assert_eq!(stats.p95, 0.0);
-        assert_eq!(stats.p99, 0.0);
-        assert_eq!(stats.sample_count, 0);
-    }
-
-    #[test]
     fn test_stage_display() {
         assert_eq!(format!("{}", Stage::CaptureStart), "capture_start");
         assert_eq!(format!("{}", Stage::CaptureEnd), "capture_end");

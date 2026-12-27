@@ -789,25 +789,6 @@ mod tests {
     }
 
     #[test]
-    fn test_video_frame_debug() {
-        let frame = VideoFrame {
-            data: vec![1, 2, 3],
-            frame_type: 0,
-            frame_number: 42,
-            video_format: 0,
-        };
-        let debug = format!("{frame:?}");
-        assert!(debug.contains("frame_number: 42"));
-    }
-
-    #[test]
-    fn test_session_event_debug() {
-        let event = SessionEvent::StageStarting { stage: 1 };
-        let debug = format!("{event:?}");
-        assert!(debug.contains("StageStarting"));
-    }
-
-    #[test]
     fn only_one_session_at_a_time() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 

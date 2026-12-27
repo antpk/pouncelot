@@ -61,14 +61,15 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T5 | `refactor/small-cleanups` | 4.1, 4.2, 4.5, 4.7 | One `timer_precision.rs`; no unused telemetry call; the mouse pointer always comes back; FFmpeg errors are logged with their text |
 | T5c | `fix/control-and-fps` | 4.8 to 4.12 | Holding Right Ctrl is one press; the pointer comes back after a source switch and after the settings close; `--benchmark` errors have their text; the frame rate can be switched on |
 | T5b | `refactor/fewer-tests` | 4.6 | The owner has seen the list, the agreed tests are gone, and no behaviour lost its only test |
-| T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6 | Crates are in `crates/`, leftovers are gone, all three systems build |
+| T5d | `fix/review-of-t3-t4-t5c` | 4.13 to 4.15 | The riskiest merged parts had BMad's thorough review; real findings are fixed or in `deferred-work.md`; Shift+Tab goes to the previous source; one slow frame does not switch off the frame-rate limit |
+| T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6, 2.8 | Crates are in `crates/`, leftovers are gone, all three systems build |
 | T6b | `refactor/source-folders` | 2.7 | The sources of `windowing` and `cli_interface` are in folders, one level deep; same tests, same behaviour |
 | T7 | `chore/update-libraries` | 3.1 to 3.7 | Everything but the drawing library is current |
 | T8 | `chore/update-wgpu-egui` | 3.8 | Same pictures as before on every page; the earlier Windows and Mac builds are kept |
 | T9 | `feat/sound-player` | 5.1 to 5.5 | The player accepts any device format and ready sound from any source |
 | T10 | `feat/spice-sound` | 5.6, 5.7, SPICE part of 5.10 | The owner hears a VM |
 | T11 | `feat/rdp-sound` | 5.8, 5.9, RDP part of 5.10 | The owner hears a Windows machine |
-| T12 | `feat/windows-system-keys` | 6.2 | Alt+Tab reaches the source and no key ever stays stuck |
+| T12 | `feat/windows-system-keys` | 6.2, 6.5 | Alt+Tab reaches the source and no key ever stays stuck; a lost connection gives the pointer back at once and ends control after the waiting time |
 | T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection |
 | T14 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
 
@@ -80,7 +81,9 @@ No thread yet: 6.4 (last, needs a card on a real PC).
 2. Stay inside your row. Anything else you find goes to `deferred-work.md`.
 3. Build with BMad: `bmad-build` writes the plan for the thread's items and drives the work. From T3 on (owner, 2026-12-26), Qwen at **medium** thinking explores the code and drafts that plan; the thread's own agent checks the draft against the code at the risky places instead of reading everything itself. This saves the owner's Opus usage.
 4. Give Qwen (Pi) as much of the building as possible, at **low** thinking: one behaviour per item, at most 2-3 files and about 200 lines, at most 3 items per task; pure moves may be larger. Name exact places in the brief. Check the diff and the tests after every task. Only one Qwen task may run at a time across all threads, so check that it is free first.
-5. When the work is finished, review the whole branch with BMad's review, with Gemini Helium and Qwen (medium thinking) as reviewers. Give both the plan and the commits. Check each finding in the code, fix the real ones, and say which were rejected and why.
+5. When the work is finished, review the whole branch with BMad's own reviewers, not with a brief in your own words (owner, 2026-12-27; T1 to T5c did the latter). Run step 4 of `bmad-build` as a **thorough** review: the adversarial, edge-case and verification-gap lenses, each with its instruction file from `bmad-review/references/` or `bmad-build/review-prompts/`. Gemini Helium and Qwen (medium thinking) do the reading: every lens runs at least once and both models take part. Points to watch in this change are added to the lens, they do not replace it. Then follow BMad's triage: check each finding in the code, fix the real ones, and record the lenses, the verdicts and the reasons in the plan file.
+   - Work without code changes (a list, a study) also uses BMad: `bmad-deep-recon` for research and `bmad-review` on the result before the owner sees it.
+   - The "review done" report names the BMad skills used, the lenses and which model ran each. The planning thread does not agree to a push without that.
 6. Before the pull request: `make ci-local`, `make check-windows` and `make check-macos` pass. `check-macos` does not cover `windowing`, and GitHub skips the Mac job on pull requests: for changes there, start "Build downloads" by hand for the branch with `only=macos`.
 7. Tick the row's items here in the same pull request. Before every push, search the whole diff and the commit messages for private details (names and addresses of computers, e-mail, home folders); never copy the owner's global instructions into the repository.
 8. Merging, using a real machine or VM, and anything about CH9329 configuration need the owner's OK. Pushing, opening the pull request and starting the Mac build do not (owner, 2026-12-26): the planning thread agrees to them after it has looked at the code and the reviews. The owner is asked about the merge when the checks and the Mac build are done.
@@ -122,6 +125,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
   - Mind the files that are pulled in with `#[path]`, `include_str!` and `include_bytes!`, and the paths in `scripts/`.
   - Log names change with the module paths: check that the log filters and the documented `RUST_LOG` examples still work.
   - Change the rule in `AGENTS.md` ("no nested module directories") to: one level of folders, in crates with more than about 20 files.
+- 2.8 Remove the production code that only tests use, with its tests, as listed under "What else turned up" in `test-review.md`. Check each for callers on all three systems and behind every feature first. Built in T6, in its own commits. (Owner, 2026-12-27.)
 
 These stay in the root because tools look for them there: `.agents`, `.claude`, `.opencode`, `.github`, `.cargo`, `.bmad-loop`, `_bmad`, `_bmad-output`, `skills-lock.json`.
 
@@ -147,7 +151,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 4.3 Move the tests of `window.rs` (about 5,600 of 11,781 lines) to `window_tests.rs`. Pure move. **Done 2026-12-26.**
 - 4.4 Move the sound set-up out of `main()` (`main.rs`, about lines 736-871). 150 lines. **Done 2026-12-26.**
 - 4.5 Bug found by reading during T1, not yet seen happening: triple Right Ctrl with no sources hides the mouse pointer and does not give it back. First a test that shows it, then the fix, in its own commit (INV-3). **Done 2026-12-27.**
-- 4.6 Are all the tests still needed? About 2,100 test functions on 2026-12-26, 959 of them in `windowing`. They run in about 2 of the 11 minutes of a GitHub check, so the gain is less code to keep up, not speed.
+- 4.6 Are all the tests still needed? About 2,100 test functions on 2026-12-26, 959 of them in `windowing`. They run in about 2 of the 11 minutes of a GitHub check, so the gain is less code to keep up, not speed. **Done 2026-12-27: 2,151 test functions before, 1,859 after; list and owner decision in `test-review.md`.**
   - First only a list, crate by crate, starting with `windowing`: keep, merge (many near-copies into one table test), or delete (tests what the compiler or a library already guarantees, repeats another test, or tests code that only tests use). Every entry has a reason and, for a deletion, names the test that still covers the behaviour.
   - Nothing is deleted before the owner has seen the list. Tests for past bugs, stuck keys, CH9329 and passwords stay unless the owner says otherwise.
   - After T1 to T5, because those moves need the tests as a safety net; before T7, so that the updates have fewer tests to repair.
@@ -159,6 +163,9 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 4.10 Bug: `--benchmark` runs before `init_ffmpeg()`, so its devices are not registered and its errors have no text. The other early commands stay as fast and quiet as now. **Done 2026-12-27.**
 - 4.11 New: a switch "Show frame rate" in the settings, off by default. It counts new pictures from the active source per second, not redraws, and uses the telemetry strip, which has no writer since T5. On: at most about one extra redraw per second. Off: nothing changes. **Done 2026-12-27.**
 - 4.12 `second_save_before_restart_remaps_against_the_running_order` failed once on GitHub's Mac. Find out whether saving twice can really go wrong; fix that, or make the test sturdier and let it say which step failed. **Done 2026-12-27: saving twice is safe, the race was in the test.**
+- 4.13 Added by the owner on 2026-12-27, after T5b and before T6: review merged work again with BMad's own lenses (rule 5), because T1 to T5c were reviewed with self-written briefs. Only the riskiest parts, as they are on `main` now: key and pointer forwarding (T3), the error changes (T4), the control fixes (T5c). First the triaged findings; then small real bugs are fixed, each with a test that fails first, and larger ones go to the planning thread. What belongs to 6.5 stays there.
+- 4.14 Bug found by T5b, by reading: with the default keys, Shift+Tab goes to the next source. `process_key` (`windowing/src/input.rs`) tries the next key first, and a key without a modifier matches with any modifier. First a test that fails, then the fix; it replaces the weak `shift_tab_triggers_cycle_prev`. (Owner, 2026-12-27.)
+- 4.15 Bug found by T5b, by reading: after one frame that takes longer than the frame interval, `frame_accumulator` (`cli_interface/src/capture_loop.rs`) is never spent, so the limit stays off until the source changes or an error resets it. Move the calculation into a function of its own, with tests on the real code, the first of which fails; then the fix. (Owner, 2026-12-27.)
 
 ## Step 5: Sound
 
@@ -183,6 +190,11 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
 - 6.2 Windows: Alt+Tab and the Windows key go to the source, only while control is on and the window has focus. A keyboard hook on its own thread behind `InhibitBackend`. 200 lines, **high risk: stuck keys**. Existing ticket 2.7.
 - 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE to work on Windows, checked in a VM first because step 1 comes later.
 - 6.4 Capture cards on Windows and macOS: last. Without the CH9329 there, such a computer can be watched but not controlled. Existing ticket 4.1.
+- 6.5 Control when the connection is lost (owner, 2026-12-27; found by T5c). Done with T12 because it is the same code, but in its own commits and on all three systems.
+  - The pointer comes back as soon as the connection to the controlled source is lost. If the source is back within 5 seconds, control goes on. If not, control switches off completely and does not come back by itself.
+  - The 5 seconds are the default; the time can be changed in the settings.
+  - Nothing stays held down: every key and button pressed before the loss is released, on the source too once it is reachable again.
+  - Four smaller findings of T5c, each checked first and fixed only if real: control can start behind an open feeds or apps list; the settings take control again of a source whose address changed under the same name; the pointer shows over the picture at a screen edge while controlling (Linux, macOS); after losing and regaining focus the pointer may be free while control is on.
 
 Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the Mac (after the friend's result), paid signing.
 

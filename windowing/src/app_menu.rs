@@ -81,43 +81,27 @@ mod tests {
         apps.iter().map(|a| a.title.as_str()).collect()
     }
 
-    // R6-01: given filter -> filtered + ordered.
+    // R6-01/02/03: the config `apps` filter/order over a fetched host list.
     #[test]
-    fn filter_orders_by_filter_list() {
-        let host = vec![app(1, "Steam"), app(2, "Desktop"), app(3, "Big Picture")];
-        let filter: Vec<String> = ["Big Picture", "Steam"].iter().map(|s| s.to_string()).collect();
-        let (kept, skipped) = filter_and_order(&host, &filter);
-        assert_eq!(titles(&kept), vec!["Big Picture", "Steam"]);
-        assert!(skipped.is_empty());
-    }
-
-    // R6-01: matching is case-insensitive.
-    #[test]
-    fn filter_matching_is_case_insensitive() {
-        let host = vec![app(1, "Steam")];
-        let filter: Vec<String> = ["steam"].iter().map(|s| s.to_string()).collect();
-        let (kept, skipped) = filter_and_order(&host, &filter);
-        assert_eq!(titles(&kept), vec!["Steam"]);
-        assert!(skipped.is_empty());
-    }
-
-    // R6-02: empty filter -> all in fetched order.
-    #[test]
-    fn empty_filter_keeps_fetched_order() {
-        let host = vec![app(1, "Zelda"), app(2, "Mario"), app(3, "Doom")];
-        let (kept, skipped) = filter_and_order(&host, &[]);
-        assert_eq!(titles(&kept), vec!["Zelda", "Mario", "Doom"]);
-        assert!(skipped.is_empty());
-    }
-
-    // R6-03: unknown names skipped, reported for logging.
-    #[test]
-    fn unknown_names_skipped_and_reported() {
-        let host = vec![app(1, "Steam"), app(2, "Desktop")];
-        let filter: Vec<String> = ["Desktop", "Zz", "Nope"].iter().map(|s| s.to_string()).collect();
-        let (kept, skipped) = filter_and_order(&host, &filter);
-        assert_eq!(titles(&kept), vec!["Desktop"]);
-        assert_eq!(skipped, vec!["Zz".to_string(), "Nope".to_string()]);
+    fn filter_and_order_table() {
+        // (row, host apps, filter, expected kept titles, expected skipped)
+        let rows: &[(&str, Vec<(u32, &str)>, &[&str], &[&str], &[&str])] = &[
+            // R6-01: given filter -> kept, in filter order.
+            ("orders by the filter list", vec![(1, "Steam"), (2, "Desktop"), (3, "Big Picture")], &["Big Picture", "Steam"], &["Big Picture", "Steam"], &[]),
+            // R6-01: matching is case-insensitive.
+            ("matches case-insensitively", vec![(1, "Steam")], &["steam"], &["Steam"], &[]),
+            // R6-02: empty filter -> all in fetched order.
+            ("empty filter keeps fetched order", vec![(1, "Zelda"), (2, "Mario"), (3, "Doom")], &[], &["Zelda", "Mario", "Doom"], &[]),
+            // R6-03: unknown names skipped, reported for logging.
+            ("skips and reports unknown names", vec![(1, "Steam"), (2, "Desktop")], &["Desktop", "Zz", "Nope"], &["Desktop"], &["Zz", "Nope"]),
+        ];
+        for (name, host, filter, kept, skipped) in rows {
+            let host: Vec<AppMenuItem> = host.iter().map(|(id, title)| app(*id, title)).collect();
+            let filter: Vec<String> = filter.iter().map(|s| s.to_string()).collect();
+            let (kept_got, skipped_got) = filter_and_order(&host, &filter);
+            assert_eq!(titles(&kept_got), kept.iter().map(|s| *s).collect::<Vec<&str>>(), "{name}: kept titles");
+            assert_eq!(skipped_got, skipped.iter().map(|s| s.to_string()).collect::<Vec<String>>(), "{name}: skipped");
+        }
     }
 
     // Losing the feed (set_list(false, ...)) clears the list.

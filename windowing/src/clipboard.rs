@@ -1883,58 +1883,48 @@ mod tests {
         );
     }
 
+    // L1d: a failed set_text is retried once and the second result wins —
+    // fails_left=1: the reply is Ok and the text is written; always failing:
+    // the reply is Err after exactly two attempts and the text never lands.
     #[test]
-    fn a_failed_write_is_retried_once_and_the_second_result_wins() {
-        // L1d: set_text fails once, then works — the reply is Ok and the
-        // text is written; set_text ran twice.
-        let fake = FakeClipboard::new(None, None);
-        let backend = FailFirstSetBackend {
-            fails_left: Arc::new(AtomicUsize::new(1)),
-            calls: Arc::new(AtomicUsize::new(0)),
-            target: fake.clone(),
-        };
-        let calls = backend.calls.clone();
-        let factory: BackendFactory = {
-            let backend = backend.clone();
-            Arc::new(move || Ok(Box::new(backend.clone())))
-        };
-        let mut worker = ClipboardWorker::new(factory);
-        worker.prewarm_copy();
-        wait_copy_opened(&worker);
-        assert!(worker.request_set_text(ClipboardText::new("landed".to_string()), token(1)));
-        match poll_until(&mut worker, 200) {
-            Some(ClipboardReply::Set { result, .. }) => assert!(result.is_ok()),
-            other => panic!("expected an Ok set reply, got {other:?}"),
+    fn a_failed_set_is_retried_once_and_the_second_result_wins() {
+        // (name, fails_left, text, expected landed text)
+        let rows: &[(&str, usize, &str, Option<&str>)] = &[
+            ("retried once, second result wins", 1, "landed", Some("landed")),
+            ("always failing, Err after two attempts", usize::MAX, "lost", None),
+        ];
+        for (name, fails_left, text, landed) in rows {
+            let fake = FakeClipboard::new(None, None);
+            let backend = FailFirstSetBackend {
+                fails_left: Arc::new(AtomicUsize::new(*fails_left)),
+                calls: Arc::new(AtomicUsize::new(0)),
+                target: fake.clone(),
+            };
+            let calls = backend.calls.clone();
+            let factory: BackendFactory = {
+                let backend = backend.clone();
+                Arc::new(move || Ok(Box::new(backend.clone())))
+            };
+            let mut worker = ClipboardWorker::new(factory);
+            worker.prewarm_copy();
+            wait_copy_opened(&worker);
+            assert!(
+                worker.request_set_text(ClipboardText::new(text.to_string()), token(1)),
+                "{name}: the request is accepted"
+            );
+            match poll_until(&mut worker, 200) {
+                Some(ClipboardReply::Set { result, .. }) => {
+                    assert_eq!(result.is_ok(), landed.is_some(), "{name}: the second result wins");
+                }
+                other => panic!("{name}: expected a set reply, got {other:?}"),
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{name}: set_text ran twice");
+            assert_eq!(
+                fake.state().lock().unwrap().contents.as_deref(),
+                *landed,
+                "{name}: the text lands only when the retry succeeds"
+            );
         }
-        assert_eq!(fake.state().lock().unwrap().contents.as_deref(), Some("landed"));
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "set_text ran twice: fail, then write");
-    }
-
-    #[test]
-    fn an_always_failing_write_reports_err_after_exactly_two_attempts() {
-        // L1d: a set_text that always fails reports Err after exactly two
-        // calls; the text never lands.
-        let fake = FakeClipboard::new(None, None);
-        let backend = FailFirstSetBackend {
-            fails_left: Arc::new(AtomicUsize::new(usize::MAX)),
-            calls: Arc::new(AtomicUsize::new(0)),
-            target: fake.clone(),
-        };
-        let calls = backend.calls.clone();
-        let factory: BackendFactory = {
-            let backend = backend.clone();
-            Arc::new(move || Ok(Box::new(backend.clone())))
-        };
-        let mut worker = ClipboardWorker::new(factory);
-        worker.prewarm_copy();
-        wait_copy_opened(&worker);
-        assert!(worker.request_set_text(ClipboardText::new("lost".to_string()), token(1)));
-        match poll_until(&mut worker, 200) {
-            Some(ClipboardReply::Set { result: Err(_), .. }) => {}
-            other => panic!("expected an Err set reply, got {other:?}"),
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "exactly two attempts");
-        assert!(fake.state().lock().unwrap().contents.is_none(), "the text never landed");
     }
 
     #[test]

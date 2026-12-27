@@ -589,58 +589,55 @@ mod tests {
     }
 
     #[test]
-    fn pair_https_request_pins_the_unverified_cert() -> TestResult {
-        let (_dir, identity) = support::identity()?;
-        let client = HttpClient::new(&identity)?;
-        let server_cert = TestCert::generate()?;
-        let server = support::tls_server(&server_cert, &identity, &TLS13, "<ok/>")?;
-        let req = PairRequest {
-            path: "/servercertificate",
-            query: Some("uniqueid=abc"),
-            use_https: true,
-            unverified_cert_pem: Some(server_cert.pem.as_bytes()),
-            timeout: TIMEOUT,
-            post: None,
-        };
-        let body = client.send_pair_request("127.0.0.1", 1, server.port, &req)?;
-        assert_eq!(body, b"<ok/>");
-        Ok(())
-    }
-
-    #[test]
-    fn pair_https_with_a_different_cert_is_a_pin_mismatch() -> TestResult {
+    fn pair_https_pins_the_unverified_cert() -> TestResult {
         let (_dir, identity) = support::identity()?;
         let client = HttpClient::new(&identity)?;
         let server_cert = TestCert::generate()?;
         let other = TestCert::generate()?;
+        // One shared TLS server serves every row; the None row never connects.
         let server = support::tls_server(&server_cert, &identity, &TLS13, "<ok/>")?;
-        let req = PairRequest {
-            path: "/servercertificate",
-            query: None,
-            use_https: true,
-            unverified_cert_pem: Some(other.pem.as_bytes()),
-            timeout: TIMEOUT,
-            post: None,
-        };
-        let result = client.send_pair_request("127.0.0.1", 1, server.port, &req);
-        assert!(matches!(result, Err(Error::PinMismatch { .. })), "{result:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn pair_https_without_a_cert_is_an_invalid_pin() -> TestResult {
-        let (_dir, identity) = support::identity()?;
-        let client = HttpClient::new(&identity)?;
-        let req = PairRequest {
-            path: "/servercertificate",
-            query: None,
-            use_https: true,
-            unverified_cert_pem: None,
-            timeout: TIMEOUT,
-            post: None,
-        };
-        let result = client.send_pair_request("127.0.0.1", 1, 1, &req);
-        assert!(matches!(result, Err(Error::InvalidPin(_))), "{result:?}");
+        // (name, pin given to the client, https port, expected outcome)
+        let rows: [(&str, Option<Vec<u8>>, u16, &str); 3] = [
+            (
+                "matching cert returns the body",
+                Some(server_cert.pem.as_bytes().to_vec()),
+                server.port,
+                "Ok",
+            ),
+            (
+                "different cert is a pin mismatch",
+                Some(other.pem.as_bytes().to_vec()),
+                server.port,
+                "PinMismatch",
+            ),
+            (
+                "no cert is an invalid pin, before connecting",
+                None,
+                1,
+                "InvalidPin",
+            ),
+        ];
+        for (name, pin, port, want) in rows {
+            let req = PairRequest {
+                path: "/servercertificate",
+                // Only the accepted request carries a query.
+                query: (want == "Ok").then_some("uniqueid=abc"),
+                use_https: true,
+                unverified_cert_pem: pin.as_deref(),
+                timeout: TIMEOUT,
+                post: None,
+            };
+            let outcome = match client.send_pair_request("127.0.0.1", 1, port, &req) {
+                Ok(body) => {
+                    assert_eq!(body, b"<ok/>", "{name}");
+                    "Ok"
+                }
+                Err(Error::PinMismatch { .. }) => "PinMismatch",
+                Err(Error::InvalidPin(_)) => "InvalidPin",
+                Err(e) => panic!("{name}: unexpected error {e:?}"),
+            };
+            assert_eq!(outcome, want, "{name}");
+        }
         Ok(())
     }
 

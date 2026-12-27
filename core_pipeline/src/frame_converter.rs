@@ -952,94 +952,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_conversion_rejects_too_small_input() {
-        // Verify that conversion fails gracefully with insufficient data.
+    fn test_conversions_reject_invalid_input() {
+        // Every convert entry point must return None on input too small for the
+        // stated dimensions, or on zero dimensions, without panicking or leaking.
+        // Each case: (name, convert function, data length, width, height).
+        type Convert = fn(&mut VideoConverter, &[u8], u32, u32) -> Option<Vec<u8>>;
+        let cases: Vec<(&str, Convert, usize, u32, u32)> = vec![
+            // Way too small for any frame.
+            ("rgb24: 100 bytes for 100x100", VideoConverter::convert_yuv420_to_rgb24, 100, 100, 100),
+            ("rgb24: zero dimensions", VideoConverter::convert_yuv420_to_rgb24, 4, 0, 0),
+            // RGBA conversion also rejects insufficient data.
+            ("rgba8: 100 bytes for 100x100", VideoConverter::convert_yuv420_to_rgba8, 100, 100, 100),
+            ("rgb24: 10 bytes for 1080p", VideoConverter::convert_yuv420_to_rgb24, 10, 1920, 1080),
+            ("rgb24: zero width with 1080p height", VideoConverter::convert_yuv420_to_rgb24, 10, 0, 1080),
+            ("yuyv422: 10 bytes for 1080p", VideoConverter::convert_yuyv422_to_yuv420p, 10, 1920, 1080),
+            ("yuyv422: zero width with 1080p height", VideoConverter::convert_yuyv422_to_yuv420p, 10, 0, 1080),
+            ("rgba8: 1 byte for 1080p", VideoConverter::convert_yuv420_to_rgba8, 1, 1920, 1080),
+            ("rgba8: zero dimensions", VideoConverter::convert_yuv420_to_rgba8, 1, 0, 0),
+        ];
+
+        // One converter for every row, so each call also shows that the
+        // converter is still usable after the rejected one before it.
         let mut converter = VideoConverter::new();
-        let yuv_data: Vec<u8> = vec![0; 100]; // Way too small for any frame
-        let result = converter.convert_yuv420_to_rgb24(&yuv_data, 100, 100);
-        assert!(result.is_none());
+        for (name, convert, data_len, width, height) in cases {
+            let data = vec![0u8; data_len];
+            let result = convert(&mut converter, &data, width, height);
+            assert!(result.is_none(), "{name}: expected None for {data_len} bytes at {width}x{height}");
+        }
     }
 
     #[test]
-    fn test_conversion_rejects_zero_dimensions() {
-        // Verify that zero dimensions are rejected.
-        let mut converter = VideoConverter::new();
-        let yuv_data: Vec<u8> = vec![0; 4];
-        let result = converter.convert_yuv420_to_rgb24(&yuv_data, 0, 0);
-        assert!(result.is_none());
-    }
+    fn test_ensure_frames() {
+        // ensure_frames allocates on the first call, is a no-op for identical
+        // parameters, and drops/reallocates when dimensions or the destination
+        // format change. Each case: (name, first call (w, h, dst fmt), second
+        // call, expected src dimensions afterwards).
+        let cases: Vec<(&str, (u32, u32, Pixel), (u32, u32, Pixel), (u32, u32))> = vec![
+            // Second call with the same params must not reallocate.
+            ("same parameters twice", (1920, 1080, Pixel::RGB24), (1920, 1080, Pixel::RGB24), (1920, 1080)),
+            ("dimensions change", (640, 480, Pixel::RGB24), (1280, 720, Pixel::RGB24), (1280, 720)),
+            // Destination format change must reallocate dst_frame.
+            ("destination format change", (1920, 1080, Pixel::RGB24), (1920, 1080, Pixel::RGBA), (1920, 1080)),
+            // The normal reallocation path: old frames dropped, new ones allocated.
+            ("small dimension change", (4, 4, Pixel::RGB24), (8, 8, Pixel::RGB24), (8, 8)),
+        ];
 
-    #[test]
-    fn test_rgba_conversion_rejects_too_small_input() {
-        // Verify RGBA conversion also rejects insufficient data.
-        let mut converter = VideoConverter::new();
-        let yuv_data: Vec<u8> = vec![0; 100];
-        let result = converter.convert_yuv420_to_rgba8(&yuv_data, 100, 100);
-        assert!(result.is_none());
-    }
+        for (name, first, second, expected) in cases {
+            let mut converter = VideoConverter::new();
+            converter.ensure_frames(Pixel::YUV420P, first.0, first.1, first.2, first.0, first.1);
+            assert!(converter.src_frame.is_some(), "{name}: first call must allocate src_frame");
+            assert_eq!(
+                (converter.src_width, converter.src_height),
+                (first.0, first.1),
+                "{name}: wrong source dimensions after the first call"
+            );
 
-    #[test]
-    fn test_output_size_rgb24() {
-        // Verify the expected output size for RGB24 conversion.
-        let width = 1920;
-        let height = 1080;
-        let expected_rgb_size = (width * height * 3) as usize;
-        assert_eq!(expected_rgb_size, 1920 * 1080 * 3); // 6,220,800 bytes
-    }
+            converter.ensure_frames(Pixel::YUV420P, second.0, second.1, second.2, second.0, second.1);
 
-    #[test]
-    fn test_output_size_rgba8() {
-        // Verify the expected output size for RGBA8 conversion.
-        let width = 1920;
-        let height = 1080;
-        let expected_rgba_size = (width * height * 4) as usize;
-        assert_eq!(expected_rgba_size, 1920 * 1080 * 4); // 8,294,400 bytes
-    }
-
-    #[test]
-    fn test_ensure_frames_no_panic() {
-        // Verify that ensure_frames can be called without panicking.
-        let mut converter = VideoConverter::new();
-        // First call — should allocate frames
-        converter.ensure_frames(
-            Pixel::YUV420P, 1920, 1080,
-            Pixel::RGB24, 1920, 1080,
-        );
-        // Second call with same params — should NOT reallocate (no-op)
-        converter.ensure_frames(
-            Pixel::YUV420P, 1920, 1080,
-            Pixel::RGB24, 1920, 1080,
-        );
-    }
-
-    #[test]
-    fn test_ensure_frames_realloc_on_dimension_change() {
-        // Verify that ensure_frames reallocates when dimensions change.
-        let mut converter = VideoConverter::new();
-        converter.ensure_frames(
-            Pixel::YUV420P, 640, 480,
-            Pixel::RGB24, 640, 480,
-        );
-        // Change dimensions — should reallocate
-        converter.ensure_frames(
-            Pixel::YUV420P, 1280, 720,
-            Pixel::RGB24, 1280, 720,
-        );
-    }
-
-    #[test]
-    fn test_ensure_frames_realloc_on_format_change() {
-        // Verify that ensure_frames reallocates when destination format changes.
-        let mut converter = VideoConverter::new();
-        converter.ensure_frames(
-            Pixel::YUV420P, 1920, 1080,
-            Pixel::RGB24, 1920, 1080,
-        );
-        // Change destination format — should reallocate dst_frame
-        converter.ensure_frames(
-            Pixel::YUV420P, 1920, 1080,
-            Pixel::RGBA, 1920, 1080,
-        );
+            assert!(converter.src_frame.is_some(), "{name}: src_frame must be allocated");
+            assert!(converter.dst_frame.is_some(), "{name}: dst_frame must be allocated");
+            assert_eq!(
+                (converter.src_width, converter.src_height),
+                expected,
+                "{name}: wrong source dimensions after the second call"
+            );
+        }
     }
 
     #[test]
@@ -1076,89 +1053,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // Requires swscale to be properly linked; skip in CI without hardware video device
-    fn test_benchmark_720p_runs() {
-        // Verify benchmark function runs without panicking at 720p.
-        let avg_ms = benchmark_yuv420_to_rgb24(1280, 720, 10);
-        match avg_ms {
-            Some(ms) => {
-                debug!("720p benchmark: {:.3} ms", ms);
-                assert!(ms > 0.0, "Benchmark should return positive time");
-                assert!(ms < 100.0, "Benchmark should complete in reasonable time");
-            }
-            None => log::warn!("Benchmark not available (swscale missing)"),
-        }
-    }
-
-    #[test]
-    #[ignore] // Requires swscale to be properly linked; skip in CI without hardware video device
-    fn test_benchmark_1080p_runs() {
-        // Verify benchmark function runs without panicking at 1080p.
-        let avg_ms = benchmark_yuv420_to_rgb24(1920, 1080, 10);
-        match avg_ms {
-            Some(ms) => {
-                debug!("1080p benchmark: {:.3} ms", ms);
-                assert!(ms > 0.0, "Benchmark should return positive time");
-                assert!(ms < 100.0, "Benchmark should complete in reasonable time");
-            }
-            None => log::warn!("Benchmark not available (swscale missing)"),
-        }
-    }
-
-    #[test]
-    fn test_rgba_output_size_1920x1080() {
-        // Verify RGBA output size for standard 1080p resolution.
-        let width = 1920;
-        let height = 1080;
-        let expected_rgba_size = (width * height * 4) as usize;
-        assert_eq!(expected_rgba_size, 1920 * 1080 * 4); // 8,294,400 bytes
-    }
-
-    #[test]
-    fn test_rgba_output_size_1280x720() {
-        // Verify RGBA output size for 720p resolution.
-        let width = 1280;
-        let height = 720;
-        let expected_rgba_size = (width * height * 4) as usize;
-        assert_eq!(expected_rgba_size, 1280 * 720 * 4); // 3,686,400 bytes
-    }
-
-    #[test]
-    fn test_rgba_output_size_odd_width() {
-        // Verify RGBA output size for non-standard width (960px).
-        // swscale may add stride padding for such widths.
-        let width = 960;
-        let height = 540;
-        let expected_rgba_size = (width * height * 4) as usize;
-        assert_eq!(expected_rgba_size, 960 * 540 * 4); // 2,073,600 bytes
-    }
-
-    #[test]
     fn test_video_converter_new_has_frame_fields() {
         // Verify VideoConverter::new() initializes all frame fields to None.
         let converter = VideoConverter::new();
         assert!(converter.src_frame.is_none());
         assert!(converter.dst_frame.is_none());
-    }
-
-    #[test]
-    fn test_frame_reuse_across_calls_rgb24() {
-        // Verify that frames are reused across multiple conversion calls.
-        // After the first call, ensure_frames should be a no-op for subsequent calls.
-        let mut converter = VideoConverter::new();
-        
-        // First call — allocates frames internally via ensure_frames
-        let y_size = 4 * 4;
-        let uv_size = 2 * 2;
-        let mut yuv_data = vec![16u8; y_size + 2 * uv_size];
-        for i in y_size..y_size + uv_size + uv_size {
-            yuv_data[i] = 128;
-        }
-        
-        // First call triggers allocation, subsequent calls should reuse
-        let _result1 = converter.convert_yuv420_to_rgb24(&yuv_data, 4, 4);
-        // Second call should NOT reallocate (same dimensions/format)
-        let _result2 = converter.convert_yuv420_to_rgb24(&yuv_data, 4, 4);
     }
 
     #[test]
@@ -1401,41 +1300,6 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_invalid_input_no_panic() {
-        // Verify that convert_yuv420_to_rgb24 with invalid input returns None
-        // without panicking or leaking.
-        let mut converter = VideoConverter::new();
-
-        // Data too small — should return None
-        let tiny_data: Vec<u8> = vec![0; 10];
-        let result = converter.convert_yuv420_to_rgb24(&tiny_data, 1920, 1080);
-        assert!(result.is_none());
-
-        // Zero dimensions — should return None
-        let result = converter.convert_yuv420_to_rgb24(&tiny_data, 0, 1080);
-        assert!(result.is_none());
-
-        // Verify converter is still usable after error
-        // (ensure_frames has been called; src_frame/dst_frame may or may not be allocated)
-        // The key: no panic occurred
-    }
-
-    #[test]
-    fn test_convert_yuyv422_invalid_input_no_panic() {
-        // Verify that convert_yuyv422_to_yuv420p handles invalid input gracefully.
-        let mut converter = VideoConverter::new();
-
-        // Data too small for stated dimensions
-        let tiny_data: Vec<u8> = vec![0; 10];
-        let result = converter.convert_yuyv422_to_yuv420p(&tiny_data, 1920, 1080);
-        assert!(result.is_none());
-
-        // Zero dimensions
-        let result = converter.convert_yuyv422_to_yuv420p(&tiny_data, 0, 1080);
-        assert!(result.is_none());
-    }
-
-    #[test]
     fn test_consecutive_errors_no_state_corruption() {
         // Verify that multiple error paths don't corrupt converter state.
         let mut converter = VideoConverter::new();
@@ -1478,45 +1342,6 @@ mod tests {
         // Converter state unchanged
         assert!(converter.src_frame.is_none());
         assert!(converter.dst_frame.is_none());
-    }
-
-    #[test]
-    fn test_convert_yuv420_to_rgba8_invalid_input() {
-        // Verify YUV420→RGBA8 handles invalid input without panicking.
-        let mut converter = VideoConverter::new();
-
-        // Data too small
-        let tiny_data: Vec<u8> = vec![0; 1];
-        assert!(converter.convert_yuv420_to_rgba8(&tiny_data, 1920, 1080).is_none());
-
-        // Zero dimensions
-        assert!(converter.convert_yuv420_to_rgba8(&tiny_data, 0, 0).is_none());
-    }
-
-    #[test]
-    fn test_ensure_frames_reallocation_on_dimension_change() {
-        // Verify that ensure_frames properly drops old frames and allocates new ones
-        // when dimensions change. This is the normal reallocation path.
-        let mut converter = VideoConverter::new();
-
-        // Allocate at one resolution
-        converter.ensure_frames(
-            Pixel::YUV420P, 4, 4,
-            Pixel::RGB24, 4, 4,
-        );
-        assert!(converter.src_frame.is_some());
-        assert_eq!(converter.src_width, 4);
-        assert_eq!(converter.src_height, 4);
-
-        // Change dimensions — ensure_frames should drop old and allocate new
-        converter.ensure_frames(
-            Pixel::YUV420P, 8, 8,
-            Pixel::RGB24, 8, 8,
-        );
-
-        assert!(converter.src_frame.is_some());
-        assert_eq!(converter.src_width, 8);
-        assert_eq!(converter.src_height, 8);
     }
 
     #[test]

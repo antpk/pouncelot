@@ -511,40 +511,32 @@ mod tests {
     }
 
     #[test]
-    fn move_and_hide_return_values() {
+    fn move_and_place_return_values() {
         // Without a shape nothing can change on screen; the position is
-        // still kept.
+        // still kept. With a shape: a move/place to a new position shows
+        // it ... the same position again changes nothing ... a new
+        // position does.
+        for (name, move_or_place) in [
+            ("move_to", Pointer::move_to as fn(&mut Pointer, i32, i32) -> bool),
+            ("place", Pointer::place as fn(&mut Pointer, i32, i32) -> bool),
+        ] {
+            let mut p = Pointer::default();
+            assert!(!move_or_place(&mut p, 5, 5), "{name}: no shape");
+            assert!(p.set_shape(2, 2, 0, 0, false, &white2x2()), "{name}: the shape");
+            assert!(move_or_place(&mut p, 6, 6), "{name}: a new position");
+            assert!(!move_or_place(&mut p, 6, 6), "{name}: the same position");
+            assert!(move_or_place(&mut p, 6, 5), "{name}: another new position");
+        }
+        // hide: true while visible, false once hidden; a move after a
+        // hide shows it again, even at the same place.
         let mut p = Pointer::default();
-        assert!(!p.move_to(5, 5));
-        assert!(!p.hide());
-        // With a shape: a move to a new position shows it ...
+        assert!(!p.hide(), "hide without a shape");
         assert!(p.set_shape(2, 2, 0, 0, false, &white2x2()));
-        assert!(p.move_to(6, 6));
-        // ... the same position again changes nothing ...
-        assert!(!p.move_to(6, 6));
-        // ... a new position does ...
         assert!(p.move_to(6, 5));
-        // ... and so does a move after a hide, even at the same place.
         assert!(p.hide());
         assert!(p.move_to(6, 5));
-        // hide: true while visible, false once hidden.
         assert!(p.hide());
         assert!(!p.hide());
-    }
-
-    #[test]
-    fn place_return_values() {
-        // Without a shape nothing can change on screen; the position is
-        // still kept, as with move_to.
-        let mut p = Pointer::default();
-        assert!(!p.place(5, 5));
-        // With a shape: a place to a new position shows it ...
-        assert!(p.set_shape(2, 2, 0, 0, false, &white2x2()));
-        assert!(p.place(6, 6));
-        // ... the same position again changes nothing ...
-        assert!(!p.place(6, 6));
-        // ... and a new position does.
-        assert!(p.place(6, 5));
     }
 
     #[test]

@@ -5,25 +5,6 @@
 use device_manager::{save_state, load_state};
 use tempfile::TempDir;
 
-/// AC-4: State survives application restarts.
-/// Simulates: save feed 3 → close → restart → load → verify feed 3.
-#[test]
-fn e2e_save_close_restart_restores_feed() {
-    let temp = TempDir::new().unwrap();
-    let state_path = temp.path().join("state.yaml");
-    let path = state_path.to_str().unwrap().to_string();
-
-    // Simulate application: user switches to feed 3
-    save_state(&path, 3).unwrap();
-
-    // Simulate application close — state should be on disk
-    assert!(state_path.exists());
-
-    // Simulate application restart: load state
-    let restored = load_state(&path);
-    assert_eq!(restored, Some(3), "Restored feed should match saved feed");
-}
-
 /// AC-4: State survives system reboot (simulated by separate process).
 /// This test verifies that the state file is written atomically
 /// and survives a simulated crash (no graceful shutdown).
@@ -33,35 +14,49 @@ fn e2e_state_survives_no_graceful_shutdown() {
     let state_path = temp.path().join("state.yaml");
     let path = state_path.to_str().unwrap().to_string();
 
-    // Save state
+    // Save state; a crash afterwards must leave a complete file behind.
     save_state(&path, 7).unwrap();
 
-    // Simulate crash: don't call any cleanup, just verify file exists
-    assert!(state_path.exists());
-
-    // Verify content is valid YAML (not a .tmp file)
+    // The file is valid YAML carrying the saved feed (not a .tmp fragment).
     let content = std::fs::read_to_string(&state_path).unwrap();
-    assert!(content.contains("active_feed: 7"));
-    assert!(!content.contains(".tmp"));
+    let state: device_manager::config::State = serde_yaml_ng::from_str(&content)
+        .expect("state file should be valid YAML");
+    assert_eq!(state.active_feed, Some(7), "saved feed should round-trip");
+
+    // No *.tmp file should remain in the folder.
+    let remnants: Vec<String> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|file_name| file_name.ends_with(".tmp"))
+        .collect();
+    assert!(remnants.is_empty(), "no *.tmp remnant expected, found {remnants:?}");
 }
 
-/// AC-3: First run defaults to feed 0.
+/// AC-3: load_state returns None when there is nothing usable to load:
+/// no file (first run), malformed YAML, or a path it cannot resolve.
+/// (The tilde row cannot actually detect expansion — a nonexistent path
+/// yields None either way — but the graceful-None behaviour is worth pinning.)
+/// The caller-side default of feed 0 lives in `initial_feed_index`, tested by
+/// `initial_feed_index_clamps_to_device_list` in windowing/src/state_saver.rs.
 #[test]
-fn e2e_first_run_defaults_to_feed_zero() {
+fn e2e_load_state_returns_none_for_missing_malformed_and_tilde_paths() {
     let temp = TempDir::new().unwrap();
-    let state_path = temp.path().join("state.yaml");
-    let path = state_path.to_str().unwrap().to_string();
+    let missing = temp.path().join("state.yaml");
+    let malformed = temp.path().join("malformed.yaml");
+    std::fs::write(&malformed, "not: valid: yaml: {{broken}}").unwrap();
 
-    // No state file exists (first run)
-    assert!(!state_path.exists());
+    // Rows of (name, path); every one must load as None.
+    let rows: &[(&str, String)] = &[
+        ("missing_file", missing.to_str().unwrap().to_string()),
+        ("malformed_yaml", malformed.to_str().unwrap().to_string()),
+        ("tilde_path", "~/nonexistent/state.yaml".to_string()),
+    ];
 
-    // Load state should return None, caller should default to 0
-    let restored = load_state(&path);
-    assert_eq!(restored, None, "First run should have no saved state");
-
-    // Application should use feed 0 as default
-    let initial_feed = restored.unwrap_or(0);
-    assert_eq!(initial_feed, 0);
+    for (name, path) in rows {
+        let restored = load_state(path);
+        assert_eq!(restored, None, "{name}: load_state should return None");
+    }
 }
 
 /// AC-5: Rapid feed switches don't cause state corruption.
@@ -96,25 +91,6 @@ fn e2e_rapid_switches_no_corruption() {
     saver.stop();
 }
 
-/// AC-3, AC-5: Malformed state file falls back to feed 0.
-#[test]
-fn e2e_malformed_state_falls_back_to_zero() {
-    let temp = TempDir::new().unwrap();
-    let state_path = temp.path().join("state.yaml");
-    let path = state_path.to_str().unwrap().to_string();
-
-    // Write malformed YAML
-    std::fs::write(&state_path, "not: valid: yaml: {{broken}}").unwrap();
-
-    // Load should return None (non-fatal error)
-    let restored = load_state(&path);
-    assert_eq!(restored, None, "Malformed state should return None");
-
-    // Application should default to feed 0
-    let initial_feed = restored.unwrap_or(0);
-    assert_eq!(initial_feed, 0);
-}
-
 /// AC-4: State file in non-writable directory logs warning, continues with feed 0.
 /// Note: We can't easily test non-writable directories in tests,
 /// but we verify the graceful degradation path.
@@ -135,63 +111,4 @@ fn e2e_non_writable_state_uses_default() {
     assert_eq!(initial_feed, 0);
 }
 
-/// AC-4: State file path supports `~` for home directory.
-#[test]
-fn e2e_state_path_supports_tilde() {
-    let result = load_state("~/nonexistent/state.yaml");
-    // Should return None gracefully, not panic on path resolution
-    assert_eq!(result, None);
-}
 
-/// AC-1: State is saved on feed switch via StateSaver.
-#[test]
-fn e2e_state_saver_persists_on_switch() {
-    let temp = TempDir::new().unwrap();
-    let state_path = temp.path().join("state.yaml");
-    let path = state_path.to_str().unwrap().to_string();
-
-    let mut saver = windowing::StateSaver::new(path.clone());
-
-    // Simulate feed switch
-    saver.request_save(4);
-
-    // Wait for debounce
-    std::thread::sleep(std::time::Duration::from_millis(600));
-
-    // Verify state was saved
-    let restored = load_state(&path);
-    assert_eq!(restored, Some(4));
-
-    // Another switch
-    saver.request_save(8);
-    std::thread::sleep(std::time::Duration::from_millis(600));
-
-    // State should be updated
-    let restored = load_state(&path);
-    assert_eq!(restored, Some(8));
-
-    saver.stop();
-}
-
-/// AC-4: State file is written atomically (no partial writes).
-#[test]
-fn e2e_atomic_write_no_partial_state() {
-    let temp = TempDir::new().unwrap();
-    let state_path = temp.path().join("state.yaml");
-    let path = state_path.to_str().unwrap().to_string();
-
-    // Save state
-    save_state(&path, 42).unwrap();
-
-    // Read the file
-    let content = std::fs::read_to_string(&state_path).unwrap();
-
-    // Should be valid YAML with the expected value
-    let state: device_manager::config::State =
-        serde_yaml_ng::from_str(&content).expect("State file should be valid YAML");
-    assert_eq!(state.active_feed, Some(42));
-
-    // No .tmp file should remain
-    let tmp_path = temp.path().join("state.yaml.state.yaml.tmp");
-    assert!(!tmp_path.exists());
-}

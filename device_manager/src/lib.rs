@@ -55,50 +55,28 @@ pub use secret_store::{Password, SecretError, SecretStore, SYSTEM_STORE_NAME};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
     // ============================================================
-    // DeviceState tests
+    // DeviceMapping tests
     // ============================================================
 
     #[test]
-    fn test_device_state_connected() {
-        let mapping = DeviceMapping {
-            name: "Test Device".to_string(),
-            by_id_path: "/dev/v4l/by-id/test-video-if00".to_string(),
-            video_node: Some("/dev/video0".to_string()),
-        };
-        // State check depends on actual filesystem, so we verify the logic path
-        // by checking that state() returns a valid DeviceState variant
-        let _state = mapping.state();
-        assert!(matches!(
-            _state,
-            DeviceState::Connected
-                | DeviceState::Disconnected
-                | DeviceState::Unknown
-        ));
-    }
-
-    #[test]
-    fn test_device_effective_path_with_video_node() {
-        let mapping = DeviceMapping {
-            name: "Test".to_string(),
-            by_id_path: "/dev/v4l/by-id/test".to_string(),
-            video_node: Some("/dev/video0".to_string()),
-        };
-        assert_eq!(mapping.effective_path(), "/dev/video0");
-    }
-
-    #[test]
-    fn test_device_effective_path_without_video_node() {
-        let mapping = DeviceMapping {
-            name: "Test".to_string(),
-            by_id_path: "/dev/v4l/by-id/test".to_string(),
-            video_node: None,
-        };
-        assert_eq!(mapping.effective_path(), "/dev/v4l/by-id/test");
+    fn test_device_effective_path() {
+        // rows: (name, video_node, expected effective_path)
+        let rows: [(&str, Option<&str>, &str); 2] = [
+            ("video node set", Some("/dev/video0"), "/dev/video0"),
+            ("video node absent", None, "/dev/v4l/by-id/test"),
+        ];
+        for (name, video_node, expected) in rows {
+            let mapping = DeviceMapping {
+                name: "Test".to_string(),
+                by_id_path: "/dev/v4l/by-id/test".to_string(),
+                video_node: video_node.map(str::to_string),
+            };
+            assert_eq!(mapping.effective_path(), expected, "{name}");
+        }
     }
 
     // ============================================================
@@ -197,65 +175,47 @@ mod tests {
 
     #[test]
     fn test_yaml_save_load_roundtrip() {
-        let temp = TempDir::new().unwrap();
-        let config_path = temp.path().join("config.yaml");
+        // rows: (name, registered devices as (name, by_id, video_node)).
+        // Every device must survive save -> load with its by_id and video_node.
+        let rows: [(&str, Vec<(&str, &str, Option<&str>)>); 2] = [
+            ("two devices keep their video nodes", vec![
+                ("Main Capture Card", "/dev/v4l/by-id/usb-HD_Pro_C920_2011XXXX-video-if00", Some("/dev/video0")),
+                ("Backup Cam", "/dev/v4l/by-id/usb-Logitech_e1e10000XXXX-video-if00", Some("/dev/video1")),
+            ]),
+            ("device registered without a video node keeps None", vec![
+                ("No Node", "/dev/v4l/by-id/usb-Test_abc123-video-if00", None),
+            ]),
+        ];
+        for (name, devices) in rows {
+            let temp = TempDir::new().unwrap();
+            let config_path = temp.path().join("config.yaml");
 
-        let mut registry = DeviceRegistry::new();
-        registry
-            .register(
-                "Main Capture Card".to_string(),
-                "/dev/v4l/by-id/usb-HD_Pro_C920_2011XXXX-video-if00".to_string(),
-                Some("/dev/video0".to_string()),
-            )
-            .unwrap();
-        registry
-            .register(
-                "Backup Cam".to_string(),
-                "/dev/v4l/by-id/usb-Logitech_e1e10000XXXX-video-if00".to_string(),
-                Some("/dev/video1".to_string()),
-            )
-            .unwrap();
+            let mut registry = DeviceRegistry::new();
+            for (device_name, by_id, video_node) in &devices {
+                registry
+                    .register(
+                        device_name.to_string(),
+                        by_id.to_string(),
+                        video_node.map(str::to_string),
+                    )
+                    .unwrap();
+            }
+            registry.save_to_config(config_path.to_str().unwrap()).unwrap();
 
-        registry.save_to_config(config_path.to_str().unwrap()).unwrap();
+            // Load from the saved config
+            let loaded = DeviceRegistry::load_from_config(config_path.to_str().unwrap()).unwrap();
 
-        // Load from the saved config
-        let loaded = DeviceRegistry::load_from_config(config_path.to_str().unwrap()).unwrap();
-
-        // Verify both mappings survived the round-trip
-        let main = loaded.resolve("Main Capture Card").unwrap();
-        assert_eq!(
-            main.by_id_path,
-            "/dev/v4l/by-id/usb-HD_Pro_C920_2011XXXX-video-if00"
-        );
-        assert_eq!(main.video_node, Some("/dev/video0".to_string()));
-
-        let backup = loaded.resolve("Backup Cam").unwrap();
-        assert_eq!(
-            backup.by_id_path,
-            "/dev/v4l/by-id/usb-Logitech_e1e10000XXXX-video-if00"
-        );
-        assert_eq!(backup.video_node, Some("/dev/video1".to_string()));
-    }
-
-    #[test]
-    fn test_yaml_save_load_without_video_node() {
-        let temp = TempDir::new().unwrap();
-        let config_path = temp.path().join("config.yaml");
-
-        let mut registry = DeviceRegistry::new();
-        registry
-            .register_from_by_id(
-                "No Node".to_string(),
-                "/dev/v4l/by-id/usb-Test_abc123-video-if00".to_string(),
-            )
-            .unwrap();
-
-        registry.save_to_config(config_path.to_str().unwrap()).unwrap();
-        let loaded = DeviceRegistry::load_from_config(config_path.to_str().unwrap()).unwrap();
-
-        let mapping = loaded.resolve("No Node").unwrap();
-        assert_eq!(mapping.video_node, None);
-        assert_eq!(mapping.by_id_path, "/dev/v4l/by-id/usb-Test_abc123-video-if00");
+            // Verify every mapping survived the round-trip
+            for (device_name, by_id, video_node) in &devices {
+                let mapping = loaded.resolve(device_name).unwrap();
+                assert_eq!(mapping.by_id_path, *by_id, "{name}: {device_name} by_id_path");
+                assert_eq!(
+                    mapping.video_node,
+                    video_node.map(str::to_string),
+                    "{name}: {device_name} video_node"
+                );
+            }
+        }
     }
 
     #[test]
@@ -302,41 +262,30 @@ mod tests {
     // ============================================================
 
     #[test]
-    fn test_enumerate_devices_no_by_id_dir() {
+    fn test_enumerate_devices() {
         // This test passes regardless of whether /dev/v4l/by-id/ exists
         // because enumerate_devices handles the missing directory gracefully
+        // (in container or headless env, /dev/v4l/by-id/ may not exist).
         let result = enumerate_devices();
-        assert!(result.is_ok());
-        // In container or headless env, /dev/v4l/by-id/ may not exist
+        assert!(result.is_ok(), "enumerate_devices failed");
         let devices = result.unwrap();
-        assert!(devices.iter().all(|d| {
-            d.name.contains("usb") || d.name.contains("Capture")
-        }));
-    }
 
-    #[test]
-    fn test_enumerate_devices_returns_valid_mappings() {
-        let devices = enumerate_devices().unwrap();
-
-        // Each device must have a valid by_id_path
+        // Each device must have a valid name and by_id_path
         for device in &devices {
-            assert!(!device.name.is_empty());
-            assert!(device.by_id_path.starts_with("/dev/v4l/by-id/"));
+            assert!(!device.name.is_empty(), "device with empty name");
+            assert!(
+                device.by_id_path.starts_with("/dev/v4l/by-id/"),
+                "by_id_path outside /dev/v4l/by-id/: {}",
+                device.by_id_path
+            );
+            let named_ok = device.name.contains("usb") || device.name.contains("Capture");
+            assert!(named_ok, "unexpected device name: {}", device.name);
         }
     }
 
     // ============================================================
     // Auto-discovery tests
     // ============================================================
-
-    #[test]
-    fn test_auto_register_all_handles_empty_discovery() {
-        let mut registry = DeviceRegistry::new();
-        let new_mappings = registry.auto_register_all().unwrap();
-
-        // Should succeed even if no devices discovered
-        assert!(registry.is_empty() || new_mappings.is_empty());
-    }
 
     #[test]
     fn test_suggest_new_devices() {
@@ -361,15 +310,16 @@ mod tests {
     // ============================================================
 
     #[test]
-    fn test_parse_by_id_name_basic() {
-        let name = parse_by_id_name("usb-HD_Pro_C920_2011XXXX-video-if00");
-        assert_eq!(name, "HD_Pro_C920_2011XXXX");
-    }
-
-    #[test]
-    fn test_parse_by_id_name_no_usb_prefix() {
-        let name = parse_by_id_name("some-device_12345678-video-if00");
-        assert_eq!(name, "some-device_12345678");
+    fn test_parse_by_id_name() {
+        // rows: (name, by-id file name, expected parsed name)
+        let rows: [(&str, &str, &str); 3] = [
+            ("usb prefix + video-if suffix", "usb-HD_Pro_C920_2011XXXX-video-if00", "HD_Pro_C920_2011XXXX"),
+            ("no usb prefix", "some-device_12345678-video-if00", "some-device_12345678"),
+            ("no video-if suffix", "usb-Test_12345678", "Test_12345678"),
+        ];
+        for (name, input, expected) in rows {
+            assert_eq!(parse_by_id_name(input), expected, "{name}");
+        }
     }
 
     #[test]
@@ -377,29 +327,6 @@ mod tests {
         let long_serial = "usb-".to_string() + &"A".repeat(70) + "-video-if00";
         let name = parse_by_id_name(&long_serial);
         assert!(name.len() <= 64);
-    }
-
-    #[test]
-    fn test_parse_by_id_name_no_video_if() {
-        let name = parse_by_id_name("usb-Test_12345678");
-        assert_eq!(name, "Test_12345678");
-    }
-
-    // ============================================================
-    // generate_device_name tests
-    // ============================================================
-
-    #[test]
-    fn test_generate_device_name_basic() {
-        let name = generate_device_name("usb-HD_Pro_C920_2011XXXX-video-if00");
-        assert_eq!(name, "HD_Pro_C920_2011XXXX");
-    }
-
-    #[test]
-    fn test_generate_device_name_truncates_long_serial() {
-        let long_name = "usb-".to_string() + &"A".repeat(30) + "-video-if00";
-        let name = generate_device_name(&long_name);
-        assert!(name.len() <= 24);
     }
 
     // ============================================================

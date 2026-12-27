@@ -3462,37 +3462,33 @@ mod tests {
         assert!(panel.screenshot_dir_text.is_empty());
     }
 
-    #[test]
-    fn open_resets_custom_editor_state() {
-        let mut panel = opened_abc();
-        panel.editor_ui.custom_resolution = true;
-        panel.editor_ui.custom_fps = true;
-        panel.request_close();
-        panel.open(&config_abc(), Section::Sources);
-        assert!(!panel.editor_ui.custom_resolution);
-        assert!(!panel.editor_ui.custom_fps);
-    }
+    /// The three things that replace the panel's device list, each of which
+    /// must drop what an editor still holds for the old one.
+    const RESET_TRIGGERS: [(&str, fn(&mut SettingsPanel)); 3] = [
+        ("open", |panel| {
+            panel.request_close();
+            panel.open(&config_abc(), Section::Sources);
+        }),
+        ("discard", |panel| panel.discard_edits()),
+        ("sources", |panel| {
+            // Duplicate edits the device list, which must drop the stale state.
+            panel.select_source(0);
+            panel.apply_sources_action(SourcesAction::Duplicate);
+        }),
+    ];
 
+    // Opening the panel again, discarding edits and editing the source list
+    // all drop the custom-mode editor state, which belonged to the old list.
     #[test]
-    fn discard_edits_resets_custom_editor_state() {
-        let mut panel = opened_abc();
-        panel.editor_ui.custom_resolution = true;
-        panel.editor_ui.custom_fps = true;
-        panel.discard_edits();
-        assert!(!panel.editor_ui.custom_resolution);
-        assert!(!panel.editor_ui.custom_fps);
-    }
-
-    #[test]
-    fn sources_edit_resets_custom_editor_state() {
-        let mut panel = opened_abc();
-        panel.editor_ui.custom_resolution = true;
-        panel.editor_ui.custom_fps = true;
-        // Duplicate edits the device list, which must drop the stale state.
-        panel.select_source(0);
-        panel.apply_sources_action(SourcesAction::Duplicate);
-        assert!(!panel.editor_ui.custom_resolution);
-        assert!(!panel.editor_ui.custom_fps);
+    fn open_discard_and_sources_edit_reset_custom_editor_state() {
+        for (name, trigger) in RESET_TRIGGERS {
+            let mut panel = opened_abc();
+            panel.editor_ui.custom_resolution = true;
+            panel.editor_ui.custom_fps = true;
+            trigger(&mut panel);
+            assert!(!panel.editor_ui.custom_resolution, "{name}: custom resolution is reset");
+            assert!(!panel.editor_ui.custom_fps, "{name}: custom fps is reset");
+        }
     }
 
     /// A backend that is always offline, for panel-level reset tests.
@@ -3538,30 +3534,20 @@ mod tests {
         panel
     }
 
+    // The same three triggers drop the Remote editor's binding: after any
+    // of them the status pill is back to Unknown.
     #[test]
-    fn open_resets_remote_editor_state() {
+    fn open_discard_and_sources_edit_reset_remote_editor_state() {
         use crate::remote_editor::StatusPill;
-        let mut panel = panel_with_bound_remote();
-        panel.request_close();
-        panel.open(&config_abc(), Section::Sources);
-        assert_eq!(*panel.remote.status(), StatusPill::Unknown);
-    }
-
-    #[test]
-    fn discard_edits_resets_remote_editor_state() {
-        use crate::remote_editor::StatusPill;
-        let mut panel = panel_with_bound_remote();
-        panel.discard_edits();
-        assert_eq!(*panel.remote.status(), StatusPill::Unknown);
-    }
-
-    #[test]
-    fn sources_edit_resets_remote_editor_state() {
-        use crate::remote_editor::StatusPill;
-        let mut panel = panel_with_bound_remote();
-        panel.select_source(0);
-        panel.apply_sources_action(SourcesAction::Duplicate);
-        assert_eq!(*panel.remote.status(), StatusPill::Unknown);
+        for (name, trigger) in RESET_TRIGGERS {
+            let mut panel = panel_with_bound_remote();
+            trigger(&mut panel);
+            assert_eq!(
+                *panel.remote.status(),
+                StatusPill::Unknown,
+                "{name}: the remote editor is unbound"
+            );
+        }
     }
 
     /// A panel whose VNC editor was bound to a source, for the reset tests
@@ -3574,27 +3560,14 @@ mod tests {
         panel
     }
 
+    // The same three triggers drop the password editor's binding.
     #[test]
-    fn open_resets_password_state() {
-        let mut panel = panel_with_bound_password();
-        panel.request_close();
-        panel.open(&config_abc(), Section::Sources);
-        assert_eq!(panel.password.bound(), None);
-    }
-
-    #[test]
-    fn discard_edits_resets_password_state() {
-        let mut panel = panel_with_bound_password();
-        panel.discard_edits();
-        assert_eq!(panel.password.bound(), None);
-    }
-
-    #[test]
-    fn sources_edit_resets_password_state() {
-        let mut panel = panel_with_bound_password();
-        panel.select_source(0);
-        panel.apply_sources_action(SourcesAction::Duplicate);
-        assert_eq!(panel.password.bound(), None);
+    fn open_discard_and_sources_edit_reset_password_state() {
+        for (name, trigger) in RESET_TRIGGERS {
+            let mut panel = panel_with_bound_password();
+            trigger(&mut panel);
+            assert_eq!(panel.password.bound(), None, "{name}: the password binding is dropped");
+        }
     }
 
     #[test]

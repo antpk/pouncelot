@@ -394,87 +394,59 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_h264_fixture() {
-        let (tx, rx) = bounded(10);
-        let pool = FramePool::with_capacity_and_format(4, 64, 48, "nv12");
-        let idr_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let idr_clone = idr_count.clone();
-        let mut provider = GameStreamProvider::new(rx, pool, move || idr_clone.set(idr_clone.get() + 1));
+    fn test_decode_fixtures() {
+        // (name, fixture, video format, minimum decoded frames)
+        let rows: [(&str, Vec<Vec<u8>>, i32, usize); 2] = [
+            ("h264", load_h264_fixture(), FORMAT_H264, 1),
+            // H.265 may need multiple packets or specific NAL ordering; if it
+            // doesn't decode, that's okay — the provider should not panic.
+            ("h265", load_h265_fixture(), FORMAT_H265, 0),
+        ];
+        for (name, frames, video_format, min_decoded) in rows {
+            let (tx, rx) = bounded(10);
+            let pool = FramePool::with_capacity_and_format(4, 64, 48, "nv12");
+            let mut provider = GameStreamProvider::new(rx, pool, || {});
 
-        // Send the H.264 fixture as one access unit.
-        let frames = load_h264_fixture();
-        for (i, data) in frames.iter().enumerate() {
-            let vf = VideoFrame {
-                data: data.clone(),
-                frame_type: 0,
-                frame_number: i as i32,
-                video_format: FORMAT_H264,
-            };
-            tx.send(vf).unwrap();
-        }
-        drop(tx);
-
-        // Decode all frames.
-        let mut decoded_count = 0;
-        loop {
-            match provider.next_frame() {
-                Ok(Some(mut buf)) => {
-                    decoded_count += 1;
-                    let video = buf.as_mut_video();
-                    assert_eq!(video.width(), 64);
-                    assert_eq!(video.height(), 48);
-                    assert_eq!(video.format(), Pixel::NV12);
-                    // Verify planes are non-empty.
-                    assert!(!video.data(0).is_empty());
-                }
-                Ok(None) => break,
-                Err(e) => panic!("decode error: {e}"),
+            // Send the fixture as one access unit.
+            for (i, data) in frames.iter().enumerate() {
+                let vf = VideoFrame {
+                    data: data.clone(),
+                    frame_type: 0,
+                    frame_number: i as i32,
+                    video_format,
+                };
+                tx.send(vf).unwrap();
             }
-        }
+            drop(tx);
 
-        assert!(decoded_count > 0, "should have decoded at least one frame");
-        assert!(provider.is_end_of_stream());
-    }
-
-    #[test]
-    fn test_decode_h265_fixture() {
-        let (tx, rx) = bounded(10);
-        let pool = FramePool::with_capacity_and_format(4, 64, 48, "nv12");
-        let mut provider = GameStreamProvider::new(rx, pool, || {});
-
-        let frames = load_h265_fixture();
-        for (i, data) in frames.iter().enumerate() {
-            let vf = VideoFrame {
-                data: data.clone(),
-                frame_type: 0,
-                frame_number: i as i32,
-                video_format: FORMAT_H265,
-            };
-            tx.send(vf).unwrap();
-        }
-        drop(tx);
-
-        // Decode; H.265 may need multiple packets or specific NAL ordering.
-        // If it doesn't decode, that's okay — the provider should not panic.
-        let mut decoded_count = 0;
-        loop {
-            match provider.next_frame() {
-                Ok(Some(mut buf)) => {
-                    decoded_count += 1;
-                    let video = buf.as_mut_video();
-                    assert_eq!(video.width(), 64);
-                    assert_eq!(video.height(), 48);
-                    assert_eq!(video.format(), Pixel::NV12);
+            // Decode all frames.
+            let mut decoded_count = 0;
+            loop {
+                match provider.next_frame() {
+                    Ok(Some(mut buf)) => {
+                        decoded_count += 1;
+                        let video = buf.as_mut_video();
+                        assert_eq!(video.width(), 64, "{name}");
+                        assert_eq!(video.height(), 48, "{name}");
+                        assert_eq!(video.format(), Pixel::NV12, "{name}");
+                        // Verify planes are non-empty.
+                        assert!(!video.data(0).is_empty(), "{name}");
+                    }
+                    Ok(None) => break,
+                    Err(e) => panic!("decode error ({name}): {e}"),
                 }
-                Ok(None) => break,
-                Err(e) => panic!("decode error: {e}"),
             }
-        }
 
-        // H.265 decoding is format-specific; if it doesn't decode, log and pass.
-        // The important thing is the provider doesn't panic.
-        if decoded_count == 0 {
-            log::warn!("H.265 fixture did not decode (decoder may need specific NAL ordering)");
+            assert!(
+                decoded_count >= min_decoded,
+                "{name}: should have decoded at least {min_decoded} frame(s), got {decoded_count}"
+            );
+            if video_format == FORMAT_H264 {
+                assert!(provider.is_end_of_stream(), "{name}");
+            }
+            if decoded_count == 0 {
+                log::warn!("{name} fixture did not decode (decoder may need specific NAL ordering)");
+            }
         }
     }
 

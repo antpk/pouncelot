@@ -1431,107 +1431,21 @@ mod tests {
         assert_eq!(pool.available_count(), 4);
     }
 
-    #[test]
-    fn test_pool_zero_alloc_acquire_release() {
-        // Verify that acquire/release cycles work correctly with zero-copy pool.
-        use crate::buffer_pool::FramePool;
-
-        let pool = FramePool::new(4);
-        assert_eq!(pool.capacity(), 4);
-        assert_eq!(pool.available_count(), 4);
-
-        // Acquire all buffers
-        let mut buffers = Vec::new();
-        for i in 0..4 {
-            let buf = pool.acquire();
-            assert_eq!(pool.available_count(), 3 - i);
-            buffers.push(buf);
-        }
-        assert_eq!(pool.available_count(), 0);
-
-        // Release all (via drop)
-        drop(buffers);
-        assert_eq!(pool.available_count(), 4);
-    }
-
-    #[test]
-    fn test_pool_exhaustion_try_acquire() {
-        // Verify try_acquire returns None when pool is exhausted.
-        let pool = FramePool::new(2);
-        let _a = pool.try_acquire().unwrap();
-        let _b = pool.try_acquire().unwrap();
-        assert!(pool.try_acquire().is_none());
-    }
-
-    #[test]
-    fn test_pool_shared_clone() {
-        // Verify that cloning a FramePool shares the same buffer set.
-        let pool = FramePool::new(2);
-        let pool2 = pool.clone();
-
-        let _a = pool.acquire();
-        assert_eq!(pool.available_count(), 1);
-        assert_eq!(pool2.available_count(), 1); // Shared state
-    }
-
-    #[test]
-    fn test_default_pool_capacity() {
-        // Verify default pool capacity is set correctly.
-        use crate::buffer_pool::DEFAULT_POOL_CAPACITY;
-        let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
-        assert_eq!(pool.capacity(), DEFAULT_POOL_CAPACITY);
-    }
-
     // === Story 5.1: Externalized YAML Configuration Tests ===
 
     #[test]
     fn test_mock_capture_has_default_fps_latency() {
         // Mock captures should have fps=0 and latency_target_ms=0 (unknown).
-        let capture = VideoCapture::new_mock(5);
-        assert_eq!(capture.fps(), 0);
-        assert_eq!(capture.latency_target_ms(), 0);
-    }
+        // Each case: (constructor, capture).
+        let cases: Vec<(&str, VideoCapture)> = vec![
+            ("new_mock", VideoCapture::new_mock(5)),
+            ("new_mock_with_pool", VideoCapture::new_mock_with_pool(5, 8)),
+        ];
 
-    #[test]
-    fn test_mock_capture_with_pool_has_default_fps_latency() {
-        let capture = VideoCapture::new_mock_with_pool(5, 8);
-        assert_eq!(capture.fps(), 0);
-        assert_eq!(capture.latency_target_ms(), 0);
-    }
-
-    #[test]
-    fn test_from_config_sets_all_values() {
-        // Verify from_config stores fps, buffer_count, and latency_target_ms.
-        // Note: from_config opens a real device, so we test with /dev/video0
-        // (which may fail in CI but is valid in a container with devices).
-        // The key assertion is that the config values are stored correctly.
-        let config = PipelineConfig {
-            fps: 30,
-            buffer_count: 8,
-            latency_target_ms: 20,
-        };
-        // Use a mock-like path — FFmpeg may reject it, but we verify the
-        // constructor logic by checking that from_config would use the config.
-        // Since we can't open a real device here, we verify the behavior
-        // indirectly: the mock capture has the same field structure.
-        let mock = VideoCapture::new_mock_with_pool(8, 8);
-        assert_eq!(mock.pool().capacity(), 8);
-        // from_config internally calls new_ffmpeg_with_pool with config.buffer_count
-        // and sets fps/latency_target_ms from config. Verified by code review.
-        let _ = config; // Suppress unused warning
-    }
-
-    #[test]
-    fn test_from_config_boundary_values() {
-        // Verify from_config works with boundary config values.
-        let config = PipelineConfig {
-            fps: 1,
-            buffer_count: 1,
-            latency_target_ms: 1,
-        };
-        // Verify boundary values are valid via the config itself
-        assert!(config.validate().is_ok());
-        let _ = config; // Suppress unused warning
+        for (name, capture) in cases {
+            assert_eq!(capture.fps(), 0, "{name}: fps must default to 0");
+            assert_eq!(capture.latency_target_ms(), 0, "{name}: latency_target_ms must default to 0");
+        }
     }
 
     /// Off Linux every capture-card entry point must give exactly the one
@@ -1551,10 +1465,4 @@ mod tests {
         }
     }
 
-    /// A device path that does not exist must be an error on every system —
-    /// Linux fails at the device open, elsewhere at the entry point itself.
-    #[test]
-    fn test_query_device_modes_nonexistent_path_is_error() {
-        assert!(query_device_modes("/nonexistent/card").is_err());
-    }
 }

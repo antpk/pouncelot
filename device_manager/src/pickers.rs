@@ -320,20 +320,16 @@ mod tests {
     // ============================================================
 
     #[test]
-    fn test_default_source_name_no_clash() {
-        let existing = vec!["Other".to_string()];
-        assert_eq!(default_source_name("Capture", &existing), "Capture");
-    }
-
-    #[test]
-    fn test_default_source_name_one_clash() {
-        let existing = vec!["Capture".to_string()];
-        assert_eq!(default_source_name("Capture", &existing), "Capture (2)");
-    }
-
-    #[test]
-    fn test_default_source_name_two_clashes() {
-        let existing = vec!["Capture".to_string(), "Capture (2)".to_string()];
-        assert_eq!(default_source_name("Capture", &existing), "Capture (3)");
+    fn test_default_source_name() {
+        // rows: (name, existing names, expected name)
+        let rows: [(&str, &[&str], &str); 3] = [
+            ("no clash", &["Other"], "Capture"),
+            ("one clash", &["Capture"], "Capture (2)"),
+            ("two clashes", &["Capture", "Capture (2)"], "Capture (3)"),
+        ];
+        for (name, existing, expected) in rows {
+            let existing: Vec<String> = existing.iter().map(|s| s.to_string()).collect();
+            assert_eq!(default_source_name("Capture", &existing), expected, "{name}");
+        }
     }
 }

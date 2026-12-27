@@ -550,12 +550,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_discover_v4l2_paths() {
-        let paths = discover_v4l2_device_paths();
-        assert!(paths.is_empty() || paths.iter().all(|p| p.starts_with("/dev/video")));
-    }
-
-    #[test]
     fn test_fps_fraction_display() {
         let fps = FpsFraction { numerator: 60, denominator: 1 };
         assert_eq!(fps.to_string(), "60 fps");

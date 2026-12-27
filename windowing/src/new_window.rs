@@ -91,75 +91,61 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    // resolve_source(names, source): exact name first, then case-insensitive
+    // name, then a 1-based number; anything else is unknown.
     #[test]
-    fn resolve_source_matches_exact_name_first() {
-        let names = name_list(&["Cam Link", "elgato", "Capture 3"]);
-        // Exact match wins even when another name would match case-insensitively.
-        assert_eq!(resolve_source(&names, "elgato"), Some(1));
-        assert_eq!(resolve_source(&names, "Capture 3"), Some(2));
+    fn resolve_source_table() {
+        // (name, device names, source, expected index)
+        let rows: &[(&str, &[&str], &str, Option<usize>)] = &[
+            // Exact match wins even when another name would match case-insensitively.
+            ("exact name", &["Cam Link", "elgato", "Capture 3"], "elgato", Some(1)),
+            ("exact name, second entry", &["Cam Link", "elgato", "Capture 3"], "Capture 3", Some(2)),
+            ("case-insensitive name", &["Cam Link", "Elgato 4K"], "cam link", Some(0)),
+            ("case-insensitive name, upper", &["Cam Link", "Elgato 4K"], "ELGATO 4K", Some(1)),
+            ("case-insensitive name, mixed", &["Cam Link", "Elgato 4K"], "eLgAtO 4k", Some(1)),
+            ("one-based number", &["a", "b", "c"], "1", Some(0)),
+            ("one-based number, last", &["a", "b", "c"], "3", Some(2)),
+            // Out of range and zero are unknown.
+            ("zero is unknown", &["a", "b", "c"], "0", None),
+            ("number past the end is unknown", &["a", "b", "c"], "4", None),
+            ("unknown name", &["a", "b"], "nope", None),
+            ("empty source", &["a", "b"], "", None),
+            ("empty list", &[], "1", None),
+            // A number-named device still resolves by name first.
+            ("number-named device", &["1", "2"], "1", Some(0)),
+        ];
+        for (name, devices, source, expected) in rows {
+            let names = name_list(devices);
+            assert_eq!(resolve_source(&names, source), *expected, "{name}");
+        }
     }
 
+    // new_window_command(appimage, current_exe, source): the AppImage runs
+    // when set, else the current exe; the source is always one argument.
     #[test]
-    fn resolve_source_falls_back_to_case_insensitive_name() {
-        let names = name_list(&["Cam Link", "Elgato 4K"]);
-        assert_eq!(resolve_source(&names, "cam link"), Some(0));
-        assert_eq!(resolve_source(&names, "ELGATO 4K"), Some(1));
-        assert_eq!(resolve_source(&names, "eLgAtO 4k"), Some(1));
-    }
-
-    #[test]
-    fn resolve_source_accepts_one_based_numbers() {
-        let names = name_list(&["a", "b", "c"]);
-        assert_eq!(resolve_source(&names, "1"), Some(0));
-        assert_eq!(resolve_source(&names, "3"), Some(2));
-        // Out of range and zero are unknown.
-        assert_eq!(resolve_source(&names, "0"), None);
-        assert_eq!(resolve_source(&names, "4"), None);
-    }
-
-    #[test]
-    fn resolve_source_rejects_unknown_values() {
-        let names = name_list(&["a", "b"]);
-        assert_eq!(resolve_source(&names, "nope"), None);
-        assert_eq!(resolve_source(&names, ""), None);
-        assert_eq!(resolve_source(&[], "1"), None);
-        // A number-named device still resolves by name first.
-        let named = name_list(&["1", "2"]);
-        assert_eq!(resolve_source(&named, "1"), Some(0));
-    }
-
-    #[test]
-    fn command_uses_the_appimage_when_set() {
-        let cmd = new_window_command(
-            Some(OsString::from("/opt/pouncelot.AppImage")),
-            PathBuf::from("/usr/bin/pouncelot"),
-            "Cam Link",
-        );
-        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/opt/pouncelot.AppImage"));
-        assert_eq!(
-            cmd.get_args().collect::<Vec<_>>(),
-            [OsStr::new("--source"), OsStr::new("Cam Link")]
-        );
-    }
-
-    #[test]
-    fn command_falls_back_to_current_exe() {
-        // Not set.
-        let cmd = new_window_command(None, PathBuf::from("/usr/bin/pouncelot"), "cam");
-        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/pouncelot"));
-        assert_eq!(
-            cmd.get_args().collect::<Vec<_>>(),
-            [OsStr::new("--source"), OsStr::new("cam")]
-        );
-        // Set but empty: still the current exe.
-        let cmd = new_window_command(Some(OsString::new()), PathBuf::from("/usr/bin/pouncelot"), "cam");
-        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/pouncelot"));
-    }
-
-    #[test]
-    fn command_passes_the_source_as_one_argument() {
-        let cmd = new_window_command(None, PathBuf::from("/x"), "My --source Card");
-        let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(args, [OsStr::new("--source"), OsStr::new("My --source Card")]);
+    fn new_window_command_table() {
+        // (name, appimage, current_exe, source, expected program, expected args)
+        let rows: &[(&str, Option<&str>, &str, &str, &str, &[&str])] = &[
+            ("AppImage set", Some("/opt/pouncelot.AppImage"), "/usr/bin/pouncelot", "Cam Link", "/opt/pouncelot.AppImage", &["--source", "Cam Link"]),
+            // Not set.
+            ("falls back to current exe", None, "/usr/bin/pouncelot", "cam", "/usr/bin/pouncelot", &["--source", "cam"]),
+            // Set but empty: still the current exe.
+            ("empty AppImage falls back", Some(""), "/usr/bin/pouncelot", "cam", "/usr/bin/pouncelot", &["--source", "cam"]),
+            // A source with spaces and a flag-looking word stays one argument.
+            ("source with spaces is one argument", None, "/x", "My --source Card", "/x", &["--source", "My --source Card"]),
+        ];
+        for (name, appimage, exe, source, program, args) in rows {
+            let cmd = new_window_command(
+                appimage.map(OsString::from),
+                PathBuf::from(exe),
+                source,
+            );
+            assert_eq!(cmd.get_program(), std::ffi::OsStr::new(program), "{name}: program");
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                args.iter().map(OsStr::new).collect::<Vec<_>>(),
+                "{name}: args"
+            );
+        }
     }
 }

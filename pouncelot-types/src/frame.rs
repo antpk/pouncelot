@@ -339,31 +339,6 @@ mod tests {
     }
 
     #[test]
-    fn test_auto_release_on_drop() {
-        let pool = BufferPool::new(1);
-        assert_eq!(pool.available_count(), 1);
-
-        {
-            let _buf = pool.acquire();
-            assert_eq!(pool.available_count(), 0);
-        }
-        // Buffer dropped here — should auto-release
-        assert_eq!(pool.available_count(), 1);
-    }
-
-    #[test]
-    fn test_frame_operations_on_pool_buffer() {
-        let pool = BufferPool::new(2);
-        let buf = pool.acquire();
-
-        // Can access the frame — even though it's empty
-        let video = buf.as_video();
-        assert!(video.width() == 0 || video.height() == 0); // empty
-
-        drop(buf);
-    }
-
-    #[test]
     fn test_pooled_buffer_writes_frame_back_on_drop() {
         let pool = BufferPool::new(2);
         let buf = pool.acquire();

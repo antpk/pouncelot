@@ -179,12 +179,6 @@ mod tests {
     }
 
     #[test]
-    fn kvm_dot_is_half_size() {
-        assert_eq!(radius_px(false), RADIUS_PX);
-        assert_eq!(radius_px(true), RADIUS_PX / 2.0);
-    }
-
-    #[test]
     fn should_show_kvm_uses_kvm_switch() {
         // With KVM active the dot needs cursor_dot_in_kvm, and still never
         // doubles a visible system cursor (e.g. in an edge zone).
@@ -194,6 +188,12 @@ mod tests {
         assert!(!should_show(true, false, true, true));
     }
 
+    #[test]
+    fn kvm_dot_is_half_size() {
+        assert_eq!(radius_px(false), RADIUS_PX);
+        assert_eq!(radius_px(true), RADIUS_PX / 2.0);
+    }
+
     /// Deterministic dot whose last motion was at `t0`.
     fn dot_moved_at(t0: Instant, enabled: bool) -> CursorDot {
         let mut dot = CursorDot::new(enabled, true);
@@ -201,79 +201,56 @@ mod tests {
         dot
     }
 
+    // in_kvm=false, cursor hidden: should_show → true, so alpha follows the
+    // fade: fully opaque for the hold, linear fade, then invisible.
     #[test]
-    fn alpha_is_one_at_zero_ms() {
+    fn alpha_follows_the_hold_then_fade_timeline() {
         let t0 = Instant::now();
         let dot = dot_moved_at(t0, true);
-        // in_kvm=false, cursor hidden: should_show → true, so alpha follows the fade.
-        assert_eq!(dot.alpha_at(t0, false), 1.0);
-        assert!(dot.is_animating(t0, false));
+        // (name, offset from the motion, expected alpha, tolerance, animating)
+        let rows: &[(&str, Duration, f32, f32, bool)] = &[
+            ("0 ms: full opacity", Duration::ZERO, 1.0, 0.0, true),
+            // Exactly at the end of the hold: still fully opaque.
+            ("hold boundary: still full", HOLD, 1.0, 0.0, true),
+            // 850 ms = 150 ms into the 300 ms fade → exactly half.
+            ("mid-fade: half", Duration::from_millis(850), 0.5, 1e-6, true),
+            ("fade end: gone", HOLD + FADE, 0.0, 0.0, false),
+            ("5 s past: gone", Duration::from_secs(5), 0.0, 0.0, false),
+        ];
+        for (name, offset, expected, tol, animating) in rows {
+            let now = t0.checked_add(*offset).expect("no overflow");
+            let alpha = dot.alpha_at(now, false);
+            assert!((alpha - expected).abs() <= *tol, "{name}: alpha {alpha}, expected {expected}");
+            assert_eq!(dot.is_animating(now, false), *animating, "{name}: is_animating");
+        }
     }
 
+    // The gates that keep the dot invisible: master off, no motion yet, KVM
+    // gate off — all zero alpha and not animating; the KVM switch on again
+    // restores full opacity.
     #[test]
-    fn alpha_is_one_at_hold_boundary() {
+    fn gates_zero_the_alpha() {
         let t0 = Instant::now();
-        let dot = dot_moved_at(t0, true);
-        // Exactly at the end of the hold: still fully opaque.
-        let hold_end = t0.checked_add(HOLD).expect("t0 + 700 ms must not overflow");
-        assert_eq!(dot.alpha_at(hold_end, false), 1.0);
-        assert!(dot.is_animating(hold_end, false));
-    }
-
-    #[test]
-    fn alpha_fades_linearly_during_fade() {
-        let t0 = Instant::now();
-        let dot = dot_moved_at(t0, true);
-        // 850 ms = 150 ms into the 300 ms fade → exactly half.
-        let mid = t0.checked_add(Duration::from_millis(850)).expect("no overflow");
-        let alpha = dot.alpha_at(mid, false);
-        assert!((alpha - 0.5).abs() < 1e-6, "expected ~0.5 at 850 ms, got {alpha}");
-        assert!(dot.is_animating(mid, false));
-    }
-
-    #[test]
-    fn alpha_is_zero_at_and_after_fade_end() {
-        let t0 = Instant::now();
-        let dot = dot_moved_at(t0, true);
-        let end = t0.checked_add(HOLD + FADE).expect("no overflow");
-        assert_eq!(dot.alpha_at(end, false), 0.0);
-        assert!(!dot.is_animating(end, false));
-        let way_past = t0.checked_add(Duration::from_secs(5)).expect("no overflow");
-        assert_eq!(dot.alpha_at(way_past, false), 0.0);
-        assert!(!dot.is_animating(way_past, false));
-    }
-
-    #[test]
-    fn disabled_dot_never_shows() {
-        let t0 = Instant::now();
-        let dot = dot_moved_at(t0, false);
-        assert_eq!(dot.alpha_at(t0, false), 0.0);
-        assert!(!dot.is_animating(t0, false));
-        // Even long after motion it stays at zero.
-        let later = t0.checked_add(Duration::from_millis(100)).expect("no overflow");
-        assert_eq!(dot.alpha_at(later, false), 0.0);
-    }
-
-    #[test]
-    fn kvm_gate_zeroes_alpha_even_while_moving() {
-        let t0 = Instant::now();
-        let mut dot = CursorDot::new(true, false);
-        dot.on_motion(t0);
-        // Master switch on, but KVM is active with cursor_dot_in_kvm off.
-        assert_eq!(dot.alpha_at(t0, true), 0.0);
-        assert!(!dot.is_animating(t0, true));
-        // Same dot with the KVM switch on: full opacity, fade as usual.
-        let mut kvm_dot = CursorDot::new(true, true);
-        kvm_dot.on_motion(t0);
-        assert_eq!(kvm_dot.alpha_at(t0, true), 1.0);
-    }
-
-    #[test]
-    fn no_motion_means_no_dot() {
-        let dot = CursorDot::new(true, true);
-        let now = Instant::now();
-        assert_eq!(dot.alpha_at(now, false), 0.0);
-        assert!(!dot.is_animating(now, false));
+        // (name, enabled, enabled_in_kvm, motion at t0, in_kvm, offset, expected alpha, animating)
+        let rows: &[(&str, bool, bool, bool, bool, Duration, f32, bool)] = &[
+            ("master off", false, true, true, false, Duration::ZERO, 0.0, false),
+            // Even long after motion it stays at zero.
+            ("master off, long after motion", false, true, true, false, Duration::from_millis(100), 0.0, false),
+            ("no motion yet", true, true, false, false, Duration::ZERO, 0.0, false),
+            // Master switch on, but KVM is active with cursor_dot_in_kvm off.
+            ("KVM gate off", true, false, true, true, Duration::ZERO, 0.0, false),
+            // Same dot with the KVM switch on: full opacity, fade as usual.
+            ("KVM gate on", true, true, true, true, Duration::ZERO, 1.0, true),
+        ];
+        for (name, enabled, in_kvm_switch, moved, in_kvm, offset, expected, animating) in rows {
+            let mut dot = CursorDot::new(*enabled, *in_kvm_switch);
+            if *moved {
+                dot.on_motion(t0);
+            }
+            let now = t0.checked_add(*offset).expect("no overflow");
+            assert_eq!(dot.alpha_at(now, *in_kvm), *expected, "{name}: alpha");
+            assert_eq!(dot.is_animating(now, *in_kvm), *animating, "{name}: is_animating");
+        }
     }
 
     #[test]
