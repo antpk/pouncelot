@@ -1044,7 +1044,7 @@ impl Overlay {
     }
 
     /// Turn the "Show frame rate" display on or off.
-    pub(crate) fn set_show_frame_rate(&mut self, show: bool, now: Instant) {
+    pub fn set_show_frame_rate(&mut self, show: bool, now: Instant) {
         if show == self.frame_rate.is_some() {
             return;
         }
@@ -1085,7 +1085,7 @@ impl Overlay {
 
     /// Close the counting window if a second has passed; bump the
     /// generation only when the shown rate actually changes.
-    pub(crate) fn tick_frame_rate(&mut self, now: Instant) {
+    pub fn tick_frame_rate(&mut self, now: Instant) {
         let rate = match self.frame_rate.as_mut() {
             Some(counter) => counter.tick(now),
             None => None,
@@ -2859,6 +2859,50 @@ mod tests {
         assert!(!overlay.has_telemetry());
         let texts = rendered_texts(&overlay);
         assert!(!joined(&texts).contains("fps"), "switched off: no fps: {texts:?}");
+    }
+
+    #[test]
+    fn the_status_pills_sit_above_the_frame_rate() {
+        let mut overlay = Overlay::default();
+        let now = Instant::now();
+        overlay.set_show_frame_rate(true, now);
+        overlay.record_frames(60);
+        overlay.tick_frame_rate(now + Duration::from_secs(1));
+        let status = NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 };
+        let net_text = status.display();
+        overlay.set_network_status(Some(status));
+        overlay.backdate_network_animations(Duration::from_secs(1));
+        overlay.set_kvm_connection_status("Disconnected".to_string());
+        // The pills live in the bottom-left corner only while the top bar
+        // is hidden — the bar must not be visible in this scene.
+        assert!(!overlay.bar_visible(), "the top bar must not be visible");
+
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let s = ui_scale(viewport);
+        let texts = rendered_texts(&overlay);
+        let find = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _, _)| t == needle)
+                .unwrap_or_else(|| panic!("{needle:?} not drawn: {texts:?}"))
+        };
+        let (_, strip_pos, strip_size) = find("60 fps");
+        let (_, net_pos, net_size) = find(&net_text);
+        let (_, kvm_pos, kvm_size) = find("Disconnected");
+        let bottom = |pos: &Pos2, size: &Vec2| pos.y + size.y;
+
+        // Lowest element first: the frame-rate strip, then the network
+        // pill, then the KVM pill.
+        assert!(strip_pos.y > net_pos.y, "the strip must be below the network pill: {texts:?}");
+        assert!(net_pos.y > kvm_pos.y, "the network pill must be below the KVM pill: {texts:?}");
+        // No vertical overlap, including the strip's padding: the network
+        // text must clear the strip's text AND its top padding.
+        assert!(
+            bottom(net_pos, net_size) < strip_pos.y - TELEMETRY_PAD_Y * s,
+            "the network pill overlaps the frame-rate strip: {texts:?}"
+        );
+        assert!(net_pos.y > bottom(kvm_pos, kvm_size), "the network pill overlaps the KVM pill: {texts:?}");
+        assert!(strip_size.y > 0.0 && net_size.y > 0.0 && kvm_size.y > 0.0, "empty text shape: {texts:?}");
     }
 
     #[test]
