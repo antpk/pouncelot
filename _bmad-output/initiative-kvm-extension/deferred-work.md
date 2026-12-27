@@ -66,3 +66,6 @@
 - source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
   summary: After losing and getting back the focus the pointer may be free while control is on.
   evidence: Not verified. `Focused(false)` releases the keys but `Focused(true)` does not confine the pointer again. To settle: try it on X11, Wayland, Windows and macOS.
+- source_plan: `_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md` (item 4.6)
+  summary: Unconfirmed: one slow frame may switch frame-rate limiting off until the feed changes.
+  evidence: Found by reading, not seen happening. In the throttling at the end of the capture loop (`cli_interface/src/capture_loop.rs`, `frame_accumulator`), the total is only reset after a sleep of more than 1 ms. Once it reaches the frame interval no sleep happens, so it is never reset; the cap at twice the interval does not help. Only a feed switch or a read error resets it. No test runs this code; the `test_adaptive_pacing_*` tests in `main.rs` test a copy of the calculation.
