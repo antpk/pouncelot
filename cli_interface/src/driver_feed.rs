@@ -383,13 +383,6 @@ pub fn after_password_saved(action: DriverFeedAction) -> DriverFeedAction {
 mod tests {
     use super::*;
 
-    fn err_login_refused() -> VncError {
-        VncError::LoginRefused {
-            host: "desktop".into(),
-            reason: "password mismatch".into(),
-        }
-    }
-
     // ---- task 1b: the driver-source predicates and the error handle ----
 
     // ---- session_end_action: which errors park, which retry (C1) ----
@@ -484,28 +477,62 @@ mod tests {
     }
 
     #[test]
-    fn no_error_retries() {
-        // The connection was lost without a recorded error — the normal
-        // "server closed / network dropped" case: retry with backoff.
-        let action = session_end_action(None);
-        assert!(!action.parks());
-        assert_eq!(
-            action.status(),
-            &NetworkFeedStatus::StreamFailed {
-                reason: REASON_CONNECTION_LOST.to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn login_failures_park() {
-        for err in [err_login_refused(), VncError::ArdLoginFailed {
-            host: "mac".into(),
-            reason: "auth failed".into(),
-        }] {
-            let action = session_end_action(Some(&err));
-            assert!(action.parks(), "{err:?} must park");
-            assert_eq!(action.status(), &NetworkFeedStatus::LoginRefused);
+    fn vnc_session_end_action_table() {
+        // One row per VncError variant and None: the action and status
+        // the session_end_action decision fixes.
+        let table: [(Option<VncError>, DriverFeedAction); 6] = [
+            // The connection was lost without a recorded error — the normal
+            // "server closed / network dropped" case: retry with backoff.
+            (
+                None,
+                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_CONNECTION_LOST.to_string(),
+                }),
+            ),
+            // Login failures park.
+            (
+                Some(VncError::LoginRefused {
+                    host: "desktop".into(),
+                    reason: "password mismatch".into(),
+                }),
+                DriverFeedAction::Park(NetworkFeedStatus::LoginRefused),
+            ),
+            (
+                Some(VncError::ArdLoginFailed {
+                    host: "mac".into(),
+                    reason: "auth failed".into(),
+                }),
+                DriverFeedAction::Park(NetworkFeedStatus::LoginRefused),
+            ),
+            // A screen size the driver refuses parks with error status.
+            (
+                Some(VncError::ScreenTooLarge),
+                DriverFeedAction::Park(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_SCREEN_TOO_LARGE.to_string(),
+                }),
+            ),
+            // CannotReachHost: the host may come back.
+            (
+                Some(VncError::CannotReachHost {
+                    host: "desktop".into(),
+                    port: 5900,
+                    reason: "connection refused".into(),
+                }),
+                DriverFeedAction::Retry(NetworkFeedStatus::HostUnreachable),
+            ),
+            // Protocol: a broken response may pass on the next try.
+            (
+                Some(VncError::Protocol("short read".into())),
+                DriverFeedAction::Retry(NetworkFeedStatus::StreamFailed {
+                    reason: REASON_PROTOCOL.to_string(),
+                }),
+            ),
+        ];
+        for (err, expected) in table {
+            let label = format!("{err:?}");
+            let action = session_end_action(err.as_ref());
+            // Compares the Park/Retry choice and the status together.
+            assert_eq!(action, expected, "{label}");
         }
     }
 
@@ -525,39 +552,6 @@ mod tests {
                 &NetworkFeedStatus::PasswordLoginUnavailable { apple }
             );
         }
-    }
-
-    #[test]
-    fn screen_too_large_parks_with_error_status() {
-        let action = session_end_action(Some(&VncError::ScreenTooLarge));
-        assert!(action.parks());
-        assert_eq!(
-            action.status(),
-            &NetworkFeedStatus::StreamFailed {
-                reason: REASON_SCREEN_TOO_LARGE.to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn transient_errors_retry() {
-        // CannotReachHost: the host may come back.
-        let action = session_end_action(Some(&VncError::CannotReachHost {
-            host: "desktop".into(),
-            port: 5900,
-            reason: "connection refused".into(),
-        }));
-        assert!(!action.parks());
-        assert_eq!(action.status(), &NetworkFeedStatus::HostUnreachable);
-        // Protocol: a broken response may pass on the next try.
-        let action = session_end_action(Some(&VncError::Protocol("short read".into())));
-        assert!(!action.parks());
-        assert_eq!(
-            action.status(),
-            &NetworkFeedStatus::StreamFailed {
-                reason: REASON_PROTOCOL.to_string()
-            }
-        );
     }
 
     // ---- missing password and store failures ----
