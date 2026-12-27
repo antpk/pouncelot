@@ -3,14 +3,14 @@ title: 'T5d: review of T3, T4 and T5c, Shift+Tab and the frame-rate limit'
 type: bugfix
 ticket: ''
 created: '2026-12-27'
-status: in-review
+status: built
 baseline_revision: 'f3f6174'
 route: full
 route_source: pinned
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 review_loop_iteration: 0
 context:
   - _bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md
@@ -80,6 +80,8 @@ Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing t
 
 ## Implementation Notes
 
+Built by Qwen (F3, F4, F5, three tests of F7) and Opus (the rest). Reviewed by Helium with all four lenses and by Qwen with the first three. Checks on `c19e9db`, documents only after that: `ci-local` 1,809 tests passed, `check-windows` and `check-macos` passed. `check-macos` does not build `windowing`.
+
 ## Plan Change Log
 
 - 2026-12-27: P3 added. The owner decided that a source's own rate wins when it is higher (item 4.15).
@@ -122,6 +124,7 @@ Review of this branch on 2026-12-27. H = Gemini Helium (high), Q = Qwen (medium)
 | Dot stays for a frame when control ends during its fade | A Q | false | `cursor_dot_was_live` asks for one more redraw, which draws no dot |
 | Folded switch without a rejection | A Q | false | As before: a list whose active source cannot be opened reports the problem itself |
 | Busy loop on an idle network source | A Q | false | `waits_for_frames` sources wait inside `next_frame` |
+| `send_packet` may refuse a packet after the new `continue`, until eleven errors end the thread | E Q | false | FFmpeg: after `receive_frame` said EAGAIN, `send_packet` takes the next packet; both refusing is ruled out by its API. GameStream has its own decoder code |
 | P1 to P6 are tested on the function, not in the loop | I H | false | Wanted: no real waiting. `the_limit_follows_the_active_source` runs the loop |
 
 ## Design Notes

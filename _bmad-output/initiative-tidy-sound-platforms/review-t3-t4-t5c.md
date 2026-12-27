@@ -18,6 +18,8 @@ The ranges themselves hold: T3 moved code without changing it, T4 changed no "tr
 
 ### Fixed in this branch
 
+F1 `d92686f` and `c19e9db`, F2 `3d8b7a4`, F3 `2580cdb`, F4 `c3569c1`, F5 `70e5d7f`, F6 `27485d1` and `7fa481b`, F7 `aaecfbd` and `6e5cdc5`.
+
 | # | Finding | Lens, model | Evidence |
 |---|---|---|---|
 | F1 | A source switch can be lost while the capture thread is busy: the window and the keyboard are then on another computer than the picture | T3 E, H | `send_capture_command` (`window.rs`) drops a `Switch` when the queue of 16 is full; `change_feed_state` has already moved the target. The queue is not read while a source is being opened. Only `ApplySources` is kept for later |
