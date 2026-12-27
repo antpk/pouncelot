@@ -2855,113 +2855,100 @@ mod tests {
 
     // ---- Task 9.0.1: Struct size validation ----
 
+    /// Every row pins a repr(C) kernel-ABI mirror against the size
+    /// <linux/videodev2.h> declares on x86_64 — a wrong mirror desynchronises
+    /// every ioctl against a real kernel.
     #[test]
-    fn test_v4l2_fmtdesc_size() {
-        // Kernel layout: index(4) + type(4) + flags(4) + description(32) +
-        // pixelformat(4) + mbus_code(4) + reserved[3](12) = 64
-        assert_eq!(
-            mem::size_of::<v4l2_fmtdesc>(),
-            64,
-            "v4l2_fmtdesc should be 64 bytes (kernel x86_64 layout)"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_frmsizeenum_size() {
-        // Kernel layout: index(4) + pixel_format(4) + type(4) + union(24) + reserved[2](8) = 44
-        assert_eq!(
-            mem::size_of::<v4l2_frmsizeenum>(),
-            44,
-            "v4l2_frmsizeenum should be 44 bytes (kernel x86_64 layout)"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_frmivalenum_size() {
-        // Kernel layout: index(4) + pixel_format(4) + width(4) + height(4) +
-        // type(4) + union(24) + reserved[2](8) = 52
-        assert_eq!(
-            mem::size_of::<v4l2_frmivalenum>(),
-            52,
-            "v4l2_frmivalenum should be 52 bytes (kernel x86_64 layout)"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_frmsize_discrete_size() {
-        assert_eq!(
-            mem::size_of::<v4l2_frmsize_discrete>(),
-            8,
-            "v4l2_frmsize_discrete should be 8 bytes"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_frmsize_stepwise_size() {
-        assert_eq!(
-            mem::size_of::<v4l2_frmsize_stepwise>(),
-            24,
-            "v4l2_frmsize_stepwise should be 24 bytes"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_fract_size() {
-        assert_eq!(
-            mem::size_of::<v4l2_fract>(),
-            8,
-            "v4l2_fract should be 8 bytes"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_frameinterval_stepwise_size() {
-        assert_eq!(
-            mem::size_of::<v4l2_frameinterval_stepwise>(),
-            24,
-            "v4l2_frameinterval_stepwise should be 24 bytes"
-        );
-    }
-
-    #[test]
-    fn test_union_size() {
-        assert_eq!(
-            mem::size_of::<v4l2_frmsize_discrete_or_stepwise>(),
-            24,
-            "frmsize union should be 24 bytes (stepwise size)"
-        );
-        assert_eq!(
-            mem::size_of::<v4l2_frameinterval_union>(),
-            24,
-            "frameinterval union should be 24 bytes (stepwise size)"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_ext_control_size() {
-        // Kernel declares v4l2_ext_control __attribute__((packed)):
-        // id(4) + size(4) + reserved2[1](4) + union(8) = 20
-        assert_eq!(
-            mem::size_of::<v4l2_ext_control>(),
-            20,
-            "v4l2_ext_control should be 20 bytes (packed, kernel x86_64 layout)"
-        );
-        assert_eq!(
-            mem::align_of::<v4l2_ext_control>(),
-            1,
-            "v4l2_ext_control should be packed (alignment 1)"
-        );
-    }
-
-    #[test]
-    fn test_v4l2_ext_controls_size() {
-        // Kernel layout: ctrl_class(4) + count(4) + error_idx(4) + request_fd(4) +
-        // reserved[1](4) + controls pointer(8) = 32
-        assert_eq!(
-            mem::size_of::<v4l2_ext_controls>(),
-            32,
-            "v4l2_ext_controls should be 32 bytes (kernel x86_64 layout)"
-        );
+    fn test_kernel_abi_mirror_sizes() {
+        // Each row: (name, size getter, expected size, optional
+        // (alignment getter, expected alignment)).
+        let cases: &[(&str, fn() -> usize, usize, Option<(fn() -> usize, usize)>)] = &[
+            (
+                // Kernel layout: index(4) + type(4) + flags(4) + description(32) +
+                // pixelformat(4) + mbus_code(4) + reserved[3](12) = 64
+                "v4l2_fmtdesc",
+                mem::size_of::<v4l2_fmtdesc>,
+                64,
+                None,
+            ),
+            (
+                // Kernel layout: index(4) + pixel_format(4) + type(4) + union(24) + reserved[2](8) = 44
+                "v4l2_frmsizeenum",
+                mem::size_of::<v4l2_frmsizeenum>,
+                44,
+                None,
+            ),
+            (
+                // Kernel layout: index(4) + pixel_format(4) + width(4) + height(4) +
+                // type(4) + union(24) + reserved[2](8) = 52
+                "v4l2_frmivalenum",
+                mem::size_of::<v4l2_frmivalenum>,
+                52,
+                None,
+            ),
+            (
+                "v4l2_frmsize_discrete",
+                mem::size_of::<v4l2_frmsize_discrete>,
+                8,
+                None,
+            ),
+            (
+                "v4l2_frmsize_stepwise",
+                mem::size_of::<v4l2_frmsize_stepwise>,
+                24,
+                None,
+            ),
+            ("v4l2_fract", mem::size_of::<v4l2_fract>, 8, None),
+            (
+                "v4l2_frameinterval_stepwise",
+                mem::size_of::<v4l2_frameinterval_stepwise>,
+                24,
+                None,
+            ),
+            // Unions are sized by their largest member (stepwise = 24 bytes).
+            (
+                "frmsize union",
+                mem::size_of::<v4l2_frmsize_discrete_or_stepwise>,
+                24,
+                None,
+            ),
+            (
+                "frameinterval union",
+                mem::size_of::<v4l2_frameinterval_union>,
+                24,
+                None,
+            ),
+            (
+                // Kernel declares v4l2_ext_control __attribute__((packed)):
+                // id(4) + size(4) + reserved2[1](4) + union(8) = 20
+                "v4l2_ext_control",
+                mem::size_of::<v4l2_ext_control>,
+                20,
+                Some((mem::align_of::<v4l2_ext_control>, 1)),
+            ),
+            (
+                // Kernel layout: ctrl_class(4) + count(4) + error_idx(4) + request_fd(4) +
+                // reserved[1](4) + controls pointer(8) = 32
+                "v4l2_ext_controls",
+                mem::size_of::<v4l2_ext_controls>,
+                32,
+                None,
+            ),
+        ];
+        for (name, size_of, expected, align) in cases {
+            assert_eq!(
+                size_of(),
+                *expected,
+                "{name}: should be {expected} bytes (kernel x86_64 layout)"
+            );
+            if let Some((align_of, expected_align)) = align {
+                assert_eq!(
+                    align_of(),
+                    *expected_align,
+                    "{name}: should be packed (alignment {expected_align})"
+                );
+            }
+        }
     }
 
     /// Exact ioctl numbers as <linux/videodev2.h> defines them on x86_64.
@@ -3034,98 +3021,6 @@ mod tests {
     }
 
     #[test]
-    fn test_negotiate_exact_match_nv12_1440p60() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![
-                    (1920, 1080, vec![(1001, 60000), (1, 60)]),
-                    (2560, 1440, vec![(1, 60)]),
-                ],
-            ),
-            make_format(
-                V4L2_PIX_FMT_YUYV,
-                "YUYV",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-        ];
-
-        let target = TargetSpec { width: 2560, height: 1440, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-        assert_eq!(result.width, 2560);
-        assert_eq!(result.height, 1440);
-        assert_eq!(result.fps_numerator, 60);
-        assert_eq!(result.fps_denominator, 1);
-    }
-
-    #[test]
-    fn test_negotiate_fps_tolerance() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(1920, 1080, vec![(1001, 60000)])], // ~59.94fps (kernel interval)
-            ),
-        ];
-
-        let target = TargetSpec { width: 1920, height: 1080, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-        assert_eq!(result.fps_numerator, 60000);
-        assert_eq!(result.fps_denominator, 1001);
-        // 59.94fps is within 5% of 60fps
-        let fps = result.as_f64();
-        assert!((fps - 60.0).abs() < 3.0, "FPS {} should be close to 60", fps);
-    }
-
-    #[test]
-    fn test_negotiate_fallback_resolution() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(3840, 2160, vec![(1, 30)])], // 4K30
-            ),
-        ];
-
-        let target = TargetSpec { width: 3840, height: 2160, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-        assert_eq!(result.width, 3840);
-        assert_eq!(result.height, 2160);
-        // Falls back to 30fps since 60fps not available
-        assert_eq!(result.fps_numerator, 30);
-        assert_eq!(result.fps_denominator, 1);
-    }
-
-    #[test]
-    fn test_negotiate_format_priority() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_YUYV,
-                "YUYV",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-        ];
-
-        let target = TargetSpec { width: 1920, height: 1080, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        // NV12 should be preferred over YUYV even if YUYV is listed first
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-    }
-
-    #[test]
     fn test_negotiate_no_compatible() {
         let supported = vec![
             make_format(
@@ -3143,28 +3038,6 @@ mod tests {
     }
 
     #[test]
-    fn test_negotiate_mjpeg_fallback() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_YUYV,
-                "YUYV",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-            make_format(
-                V4L2_PIX_FMT_MJPEG,
-                "MJPEG",
-                vec![(1920, 1080, vec![(1, 30)])],
-            ),
-        ];
-
-        let target = TargetSpec { width: 1920, height: 1080, fps: 30 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        // YUYV preferred over MJPG (MJPG is last resort)
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_YUYV);
-    }
-
-    #[test]
     fn test_fraction_to_fps() {
         let f = Fraction { numerator: 30000, denominator: 1001 };
         let fps = f.as_f64();
@@ -3178,68 +3051,6 @@ mod tests {
 
         let f4 = Fraction { numerator: 60, denominator: 0 };
         assert_eq!(f4.as_f64(), 0.0); // division by zero returns 0
-    }
-
-    #[test]
-    fn test_negotiate_exact_match_nv12_4k30() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(3840, 2160, vec![(1, 30)])],
-            ),
-        ];
-
-        let target = TargetSpec { width: 3840, height: 2160, fps: 30 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-        assert_eq!(result.width, 3840);
-        assert_eq!(result.height, 2160);
-        assert_eq!(result.fps_numerator, 30);
-        assert_eq!(result.fps_denominator, 1);
-    }
-
-    #[test]
-    fn test_negotiate_nv12_4k60_fallback() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(3840, 2160, vec![(1, 30)])], // Device only supports 4K30
-            ),
-        ];
-
-        let target = TargetSpec { width: 3840, height: 2160, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        // Falls back to 4K30 since 4K60 not available
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
-        assert_eq!(result.width, 3840);
-        assert_eq!(result.height, 2160);
-        assert_eq!(result.fps_numerator, 30);
-    }
-
-    #[test]
-    fn test_negotiate_yuyv_request_preferred_nv12() {
-        let supported = vec![
-            make_format(
-                V4L2_PIX_FMT_NV12,
-                "NV12",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-            make_format(
-                V4L2_PIX_FMT_YUYV,
-                "YUYV",
-                vec![(1920, 1080, vec![(1, 60)])],
-            ),
-        ];
-
-        let target = TargetSpec { width: 1920, height: 1080, fps: 60 };
-        let result = negotiate_format(&supported, &target, None).expect("negotiation should succeed");
-
-        // Even if user targets YUYV, NV12 is preferred by priority
-        assert_eq!(result.pixelformat, V4L2_PIX_FMT_NV12);
     }
 
     // ---- V4L2 interval conversion + selection tests (format-negotiation fix) ----
@@ -3473,6 +3284,125 @@ mod tests {
                 None,
                 Some((V4L2_PIX_FMT_MJPEG, 1920, 1080, 50, 1)),
             ),
+            // Rows merged from the old test_negotiate_* tests (they went
+            // through negotiate_format; the wrapper's error path stays
+            // covered by test_negotiate_no_compatible, its success path by
+            // test_negotiate_macro_silicon_skips_mjpeg).
+            (
+                "negotiate: exact 1440p60 NV12 beats 1080p60 YUYV",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![
+                            (1920, 1080, vec![(1001, 60000), (1, 60)]),
+                            (2560, 1440, vec![(1, 60)]),
+                        ],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 2560, height: 1440, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 2560, 1440, 60, 1)),
+            ),
+            (
+                "negotiate: 59.94 fps meets a 60 fps target",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![(1920, 1080, vec![(1001, 60000)])], // ~59.94fps (kernel interval)
+                )],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60000, 1001)),
+            ),
+            (
+                // Falls back to 30fps since 60fps not available (the device
+                // only supports 4K30). Merges test_negotiate_fallback_resolution
+                // and test_negotiate_nv12_4k60_fallback, which had identical
+                // setup and expected pick.
+                "negotiate: 4K60 target falls back to 4K30",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![(3840, 2160, vec![(1, 30)])], // 4K30
+                )],
+                TargetSpec { width: 3840, height: 2160, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 3840, 2160, 30, 1)),
+            ),
+            (
+                // NV12 should be preferred over YUYV even if YUYV is listed first.
+                "negotiate: NV12 preferred over YUYV listed first",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60, 1)),
+            ),
+            (
+                // YUYV preferred over MJPG (MJPG is last resort).
+                "negotiate: YUYV preferred over MJPEG at equal resolution",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_MJPEG,
+                        "MJPEG",
+                        vec![(1920, 1080, vec![(1, 30)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 30 },
+                None,
+                Some((V4L2_PIX_FMT_YUYV, 1920, 1080, 60, 1)),
+            ),
+            (
+                "negotiate: exact 4K30 NV12 match",
+                vec![make_format(
+                    V4L2_PIX_FMT_NV12,
+                    "NV12",
+                    vec![(3840, 2160, vec![(1, 30)])],
+                )],
+                TargetSpec { width: 3840, height: 2160, fps: 30 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 3840, 2160, 30, 1)),
+            ),
+            (
+                // Even if user targets YUYV, NV12 is preferred by priority.
+                "negotiate: NV12 wins by priority even when YUYV is offered",
+                vec![
+                    make_format(
+                        V4L2_PIX_FMT_NV12,
+                        "NV12",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                    make_format(
+                        V4L2_PIX_FMT_YUYV,
+                        "YUYV",
+                        vec![(1920, 1080, vec![(1, 60)])],
+                    ),
+                ],
+                TargetSpec { width: 1920, height: 1080, fps: 60 },
+                None,
+                Some((V4L2_PIX_FMT_NV12, 1920, 1080, 60, 1)),
+            ),
         ];
 
         for (name, supported, target, device, expected) in cases {
@@ -3696,43 +3626,68 @@ mod tests {
     // ---- Story 10-0: Device-aware format priority tests ----
 
     #[test]
-    fn test_device_aware_priority_macro_silicon_skips_mjpeg() {
-        // MacroSilicon devices only support YUYV (NV12 unsupported, MJPG outputs raw data).
-        let priority = device_aware_priority(Some("Macrosilicon USB3 Capture"));
-        assert_eq!(priority, vec!["YUYV"]);
-        assert!(!priority.contains(&"MJPG"), "MacroSilicon should skip MJPG");
-        assert!(!priority.contains(&"NV12"), "MacroSilicon should skip NV12 (unsupported)");
-    }
-
-    #[test]
-    fn test_device_aware_priority_macro_silicon_case_insensitive() {
-        // Device name matching should be case-insensitive.
-        let priority = device_aware_priority(Some("MACROSILICON USB3"));
-        assert_eq!(priority, vec!["YUYV"]);
-
-        let priority = device_aware_priority(Some("macrosilicon capture card"));
-        assert_eq!(priority, vec!["YUYV"]);
-
-        let priority = device_aware_priority(Some("MS1080C USB Capture"));
-        // "MS1080C" does NOT contain "macrosilicon" — should use default priority
-        assert_eq!(priority, vec!["NV12", "YUYV", "MJPG"]);
-    }
-
-    #[test]
-    fn test_device_aware_priority_other_devices_include_mjpeg() {
-        // Non-MacroSilicon devices should use the full FORMAT_PRIORITY.
-        let priority = device_aware_priority(Some("Elgato HD60 X"));
-        assert_eq!(priority, vec!["NV12", "YUYV", "MJPG"]);
-
-        let priority = device_aware_priority(Some("Magewell Ultra Capture"));
-        assert_eq!(priority, vec!["NV12", "YUYV", "MJPG"]);
-    }
-
-    #[test]
-    fn test_device_aware_priority_none_uses_default() {
-        // When device name is None, use default FORMAT_PRIORITY.
-        let priority = device_aware_priority(None);
-        assert_eq!(priority, vec!["NV12", "YUYV", "MJPG"]);
+    fn test_device_aware_priority_table() {
+        // Each row: (name, device name, expected priority list, formats that
+        // must be absent from it).
+        let cases: &[(&str, Option<&str>, Vec<&str>, &[&str])] = &[
+            (
+                // MacroSilicon devices only support YUYV (NV12 unsupported, MJPG outputs raw data).
+                "macro_silicon_skips_mjpeg",
+                Some("Macrosilicon USB3 Capture"),
+                vec!["YUYV"],
+                &["MJPG", "NV12"],
+            ),
+            (
+                // Device name matching should be case-insensitive.
+                "macro_silicon_uppercase",
+                Some("MACROSILICON USB3"),
+                vec!["YUYV"],
+                &[],
+            ),
+            (
+                "macro_silicon_lowercase",
+                Some("macrosilicon capture card"),
+                vec!["YUYV"],
+                &[],
+            ),
+            (
+                // "MS1080C" does NOT contain "macrosilicon" — should use default priority.
+                "ms1080c_uses_default",
+                Some("MS1080C USB Capture"),
+                vec!["NV12", "YUYV", "MJPG"],
+                &[],
+            ),
+            (
+                // Non-MacroSilicon devices should use the full FORMAT_PRIORITY.
+                "elgato_includes_mjpeg",
+                Some("Elgato HD60 X"),
+                vec!["NV12", "YUYV", "MJPG"],
+                &[],
+            ),
+            (
+                "magewell_includes_mjpeg",
+                Some("Magewell Ultra Capture"),
+                vec!["NV12", "YUYV", "MJPG"],
+                &[],
+            ),
+            (
+                // When device name is None, use default FORMAT_PRIORITY.
+                "none_uses_default",
+                None,
+                vec!["NV12", "YUYV", "MJPG"],
+                &[],
+            ),
+        ];
+        for (name, device, expected, must_skip) in cases {
+            let priority = device_aware_priority(*device);
+            assert_eq!(priority, *expected, "{name}: wrong priority list");
+            for skipped in *must_skip {
+                assert!(
+                    !priority.contains(skipped),
+                    "{name}: MacroSilicon should skip {skipped}"
+                );
+            }
+        }
     }
 
     #[test]
