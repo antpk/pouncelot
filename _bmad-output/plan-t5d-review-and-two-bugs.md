@@ -3,7 +3,7 @@ title: 'T5d: review of T3, T4 and T5c, Shift+Tab and the frame-rate limit'
 type: bugfix
 ticket: ''
 created: '2026-12-27'
-status: in-progress
+status: in-review
 baseline_revision: 'f3f6174'
 route: full
 route_source: pinned
@@ -71,7 +71,7 @@ Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing t
 - [x] F4 `windowing/src/window.rs`, `window_tests.rs` -- starting or restarting the frame-rate count also empties `drop_counter` (about 50 lines)
 - [x] F5 `windowing/src/window.rs`, `window_tests.rs` -- a mouse move redraws for the dot only when `cursor_dot::should_show` says it is drawn (about 40 lines)
 - [x] F6 `core_pipeline/src/lib.rs` -- `FfmpegProvider::next_frame` reads on when the decoder asks for more data (`EAGAIN`) (about 40 lines)
-- [ ] F7 `windowing/src/window_tests.rs`, `frame_rate_tests.rs` -- the missing tests of row F7; each must fail when the line it protects is removed (about 150 lines)
+- [x] F7 `windowing/src/window_tests.rs`, `frame_rate_tests.rs` -- the missing tests of row F7; each must fail when the line it protects is removed (about 150 lines)
 
 **Acceptance Criteria:**
 - WHEN the capture queue is full, the system shall still end on the source that was chosen last, for picture and input
