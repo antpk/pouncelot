@@ -3,14 +3,14 @@ title: 'T5b: fewer tests (item 4.6, part 2)'
 type: refactor
 ticket: ''
 created: '2026-12-27'
-status: in-progress
+status: in-review
 baseline_revision: 'ce50d52'
 route: full
 route_source: auto
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [adversarial-gemini-helium, verification-gap-gemini-helium, edge-case-hunter-qwen, intent-alignment-gemini-helium]
 review_loop_iteration: 0
 context:
   - _bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md

@@ -1386,15 +1386,6 @@ mod tests {
     }
 
     #[test]
-    fn test_create_capture_uses_mock_when_flag_set() {
-        // Verify mock capture flag works — we can't call the actual internal
-        // function (create_capture_for_feed) from here without complex setup.
-        env::set_var("POUNCELOT_MOCK", "1");
-        assert_eq!(env::var("POUNCELOT_MOCK").ok().as_deref(), Some("1"));
-        env::remove_var("POUNCELOT_MOCK");
-    }
-
-    #[test]
     fn test_create_capture_no_devices_uses_mock() {
         // Same as above — mock flag is the mechanism, not device count.
         env::set_var("POUNCELOT_MOCK", "1");
@@ -1481,20 +1472,6 @@ mod tests {
         let started = std::time::Instant::now();
         super::wait_for_window::<()>(&Mutex::new(None), &AtomicBool::new(true));
         assert!(started.elapsed() < Duration::from_secs(5), "ends with the app");
-    }
-
-    #[test]
-    fn test_shutdown_flag_stops_capture_thread() {
-        // Verify that setting the shutdown flag causes spawn_capture_thread to exit cleanly.
-        // Uses mock capture (POUNCELOT_MOCK) to avoid needing real hardware devices.
-
-        env::set_var("POUNCELOT_MOCK", "1");
-
-        let running = TestLoop::start(device_manager::AppConfig::default(), 0);
-        std::thread::sleep(Duration::from_millis(300));
-        running.stop();
-
-        env::remove_var("POUNCELOT_MOCK");
     }
 
     /// Spawn a capture thread (mock capture) wired to fresh channels.
