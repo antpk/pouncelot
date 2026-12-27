@@ -57,8 +57,30 @@ pub(crate) struct Shared<'a> {
     pub(crate) window: &'a WindowProxy,
     pub(crate) input: &'a InputRegistry,
     pub(crate) driver_for: DriverFactory,
+    pub(crate) open_card: CardOpener,
     #[cfg(feature = "telemetry")]
     pub(crate) telemetry: &'a Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+}
+
+/// Opens the capture card at a path. The tests put a scripted card here.
+pub(crate) type CardOpener = fn(&str, V4l2TargetSpec, V4l2Controls) -> Result<VideoCapture, String>;
+
+pub(crate) fn open_card(
+    path: &str,
+    target: V4l2TargetSpec,
+    controls: V4l2Controls,
+) -> Result<VideoCapture, String> {
+    // Try V4L2 first with full config, fall back to auto-detection
+    match VideoCapture::new_v4l2_with_config(path, target, controls) {
+        Ok(capture) => {
+            info!("V4L2 capture initialized successfully");
+            Ok(capture)
+        }
+        Err(e) => {
+            warn!("V4L2 init failed, falling back: {}", e);
+            VideoCapture::new_auto(path).map_err(|e| e.to_string())
+        }
+    }
 }
 
 impl Shared<'_> {
@@ -241,22 +263,12 @@ pub(crate) fn create_capture_for_feed(
         Default::default()
     };
 
-    // Try V4L2 first with full config, fall back to auto-detection
+    // Ticket 10: "Can't open <name>: <error>" is the overlay line
+    // for any other open failure. The claim (if taken) drops with
+    // this Err — a failed open must not hold the card.
     #[allow(unused_mut)]
-    let mut capture = match VideoCapture::new_v4l2_with_config(device_path, target, controls) {
-        Ok(capture) => {
-            info!("V4L2 capture initialized successfully");
-            capture
-        }
-        Err(e) => {
-            warn!("V4L2 init failed, falling back: {}", e);
-            // Ticket 10: "Can't open <name>: <error>" is the overlay line
-            // for any other open failure. The claim (if taken) drops with
-            // this Err — a failed open must not hold the card.
-            VideoCapture::new_auto(device_path)
-                .map_err(|e| format!("Can't open {}: {}", device.name, e))?
-        }
-    };
+    let mut capture = (shared.open_card)(device_path, target, controls)
+        .map_err(|e| format!("Can't open {}: {}", device.name, e))?;
 
     // Share telemetry logger for cross-thread frame correlation (FR14)
     #[cfg(feature = "telemetry")]
@@ -798,6 +810,7 @@ pub(crate) fn spawn_capture_thread(
     // slot here and takes the window's input from it.
     input_registry: Arc<InputRegistry>,
     driver_for: DriverFactory,
+    open_card: CardOpener,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
@@ -812,6 +825,7 @@ pub(crate) fn spawn_capture_thread(
             window: &redraw_proxy_holder,
             input: &input_registry,
             driver_for,
+            open_card,
             #[cfg(feature = "telemetry")]
             telemetry: &telemetry_logger,
         };

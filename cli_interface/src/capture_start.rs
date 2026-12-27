@@ -1,5 +1,5 @@
 //! Start-up step: the capture thread and what it shares with the window.
-use crate::capture_loop::{spawn_capture_thread, LatestFrameSender, WindowProxy};
+use crate::capture_loop::{open_card, spawn_capture_thread, LatestFrameSender, WindowProxy};
 use device_manager::AppConfig;
 use log::info;
 use remote_input::InputRegistry;
@@ -85,6 +85,7 @@ pub(crate) fn start(
         app_switch_rx,
         Arc::clone(&input_registry),
         crate::drivers::driver_for,
+        open_card,
         #[cfg(feature = "audio")]
         Arc::clone(audio_pipeline),
         #[cfg(feature = "telemetry")]

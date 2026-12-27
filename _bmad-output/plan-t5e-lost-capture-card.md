@@ -3,8 +3,8 @@ title: 'T5e: a lost capture card no longer ends the capture thread'
 type: bugfix
 ticket: ''
 created: '2026-12-27'
-status: ready-for-dev
-baseline_revision: ''
+status: in-progress
+baseline_revision: 'd818f9a2894559ceca3f387a4bb314d57337b1f8'
 route: full
 route_source: auto
 risk: medium
