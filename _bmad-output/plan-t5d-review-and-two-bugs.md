@@ -82,6 +82,8 @@ Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing t
 
 Built by Qwen (F3, F4, F5, three tests of F7) and Opus (the rest). Reviewed by Helium with all four lenses and by Qwen with the first three. Checks on `c19e9db`, documents only after that: `ci-local` 1,809 tests passed, `check-windows` and `check-macos` passed. `check-macos` does not build `windowing`.
 
+The first Mac build on GitHub compiled everything and failed in one test, `a_decoder_that_needs_more_data_is_not_an_error`: FFmpeg of the Mac app has no file readers (`--disable-everything` in `build-macos-libs.sh`). The test now runs on Linux only, like the code it is about.
+
 ## Plan Change Log
 
 - 2026-12-27: P3 added. The owner decided that a source's own rate wins when it is higher (item 4.15).

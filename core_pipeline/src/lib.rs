@@ -1067,7 +1067,10 @@ mod tests {
     use std::ffi::CString;
 
     /// The pictures of this video arrive out of order, so the decoder asks
-    /// for more data before it gives out the first one.
+    /// for more data before it gives out the first one. Only on Linux, where
+    /// a capture card may be opened this way: FFmpeg of the Mac app is built
+    /// without the part that reads video files.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_decoder_that_needs_more_data_is_not_an_error() {
         ffmpeg::init().expect("FFmpeg starts");
