@@ -195,6 +195,7 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
   - The 5 seconds are the default; the time can be changed in the settings.
   - Nothing stays held down: every key and button pressed before the loss is released, on the source too once it is reachable again.
   - Four smaller findings of T5c, each checked first and fixed only if real: control can start behind an open feeds or apps list; the settings take control again of a source whose address changed under the same name; the pointer shows over the picture at a screen edge while controlling (Linux, macOS); after losing and regaining focus the pointer may be free while control is on.
+  - Two facts from the review of T5c (4.13, `review-t3-t4-t5c.md`): on macOS the pointer is hidden but never held in the window, because winit 0.30 does not support `Confined` there, only `Locked`, and `capture_pointer` ignores the error; and the pointer can be captured while the window does not have the focus (`feed N` or a changed settings file that lands on a controlled source, closing the settings).
 
 Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the Mac (after the friend's result), paid signing.
 
