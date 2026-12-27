@@ -62,7 +62,7 @@ Common fields:
 | `video_node` | string | none | Optional `/dev/videoN` that is used instead of `by_id`, which is still required |
 | `preferred_format` | enum | `nv12` | `nv12`, `yuyv` (alias `yuy2`), `mjpeg` (alias `mjpg`) |
 | `target_resolution` | string or map | `1920x1080` | `"WxH"` or `{ width, height }`, both > 0 |
-| `target_fps` | int | `60` | `1`–`240`; if set and higher than `pipeline.fps`, it lifts the frame-rate limit for this card |
+| `target_fps` | int | none | `1`–`240`; the rate the card is asked for (60 when not set). If set and higher than `pipeline.fps`, it lifts the frame-rate limit for this card |
 | `yuv_color_range` | enum | `full` | `full` or `limited` |
 | `yuv_color_matrix` | enum | `bt601` | `bt601` or `bt709` |
 | `brightness_offset` | float | none | Brightness correction, read from the first active source only |

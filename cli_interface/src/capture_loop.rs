@@ -14,8 +14,7 @@ use std::time::{Duration, Instant};
 use windowing::NetworkFeedStatus;
 
 use crossbeam::channel::Receiver;
-#[cfg(feature = "audio")]
-use pouncelot_config::{ConfigDevice, SourceKind};
+use pouncelot_config::ConfigDevice;
 use remote_input::InputRegistry;
 use windowing::live_apply::CaptureCommand;
 
@@ -725,14 +724,9 @@ const MAX_LATENESS: Duration = Duration::from_millis(250);
 const SHORTEST_WAIT: Duration = Duration::from_millis(2);
 
 /// The most pictures per second for a source: `pipeline.fps`, or the rate set
-/// for the source itself if that is higher. Only GameStream and capture cards
-/// have a rate of their own; a card without one follows `pipeline.fps`.
+/// for the source itself if that is higher.
 pub(crate) fn frame_rate_limit(pipeline_fps: u32, source: Option<&ConfigDevice>) -> u32 {
-    let own = source.and_then(|source| match source.kind() {
-        SourceKind::GameStream(stream) => Some(stream.fps),
-        SourceKind::Capture => source.target_fps,
-        SourceKind::Vnc(_) | SourceKind::Spice(_) | SourceKind::Rdp(_) => None,
-    });
+    let own = source.and_then(|source| source.caps().own_frame_rate);
     own.map_or(pipeline_fps, |own| own.max(pipeline_fps))
 }
 

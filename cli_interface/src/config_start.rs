@@ -82,7 +82,7 @@ devices:
   # - name: "My Capture Device"
   #   by_id: "/dev/v4l/by-id/usb-XXXX-video-index0"
   #   target_resolution: { width: 1920, height: 1080 }
-  #   target_fps: 60  # if higher than pipeline.fps, it lifts the limit for this card
+  #   target_fps: 60  # optional; if higher than pipeline.fps, it lifts the limit for this card
   # - enabled: false  hides the source from F2 and number keys but keeps its settings
 
   # KVM-enabled target example (Story F.0 — KVM Config Schema).

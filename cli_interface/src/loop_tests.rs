@@ -93,6 +93,7 @@ impl VideoCaptureProvider for FakeVideo {
                     script.video = Video::Broken(left - 1);
                     return RgbaOutcome::Failed("scripted".to_string());
                 }
+                script.pictures += 1;
                 return RgbaOutcome::Frame(1, 1, vec![255; 4]);
             }
         }
@@ -633,7 +634,7 @@ fn the_limit_follows_the_active_source() {
     wait_calls(&running, "game open -", 1);
     assert!(time_for(20) < Duration::from_secs(2));
 
-    // Its rate is lowered while it runs.
+    // Its rate is lowered while it runs: the general limit holds again.
     let mut slow = game();
     slow.gamestream.as_mut().expect("a GameStream source").fps = 1;
     apply(&running, vec![slow]);
@@ -665,6 +666,34 @@ impl Paced {
     }
 }
 
+/// A pause without a picture is nothing to make up for: the limit starts anew
+/// instead of letting the next pictures through in a burst.
+#[test]
+fn after_errors_or_a_pause_no_time_is_made_up() {
+    let pauses: [(&str, fn()); 2] = [
+        ("three errors", || script().video = Video::Broken(3)),
+        ("no picture", || {
+            script().video = Video::Nothing;
+            std::thread::sleep(Duration::from_millis(400));
+            script().video = Video::Pictures;
+        }),
+    ];
+    for (name, pause) in pauses {
+        let mut config = AppConfig { devices: vec![desk()], ..Default::default() };
+        config.pipeline.fps = 20;
+        let running = start_config(config, |script| script.video = Video::Pictures);
+        wait("a picture", &running, || script().pictures > 0);
+        pause();
+        let before = script().pictures;
+        wait("the next picture", &running, || script().pictures > before);
+        let began = Instant::now();
+        wait("six more", &running, || script().pictures > before + 6);
+        // About 250 ms; with 250 ms made up, about 50 ms.
+        assert!(began.elapsed() > Duration::from_millis(150), "{name}: {:?}", began.elapsed());
+        running.stop();
+    }
+}
+
 /// The higher of `pipeline.fps` and the source's own rate, if it has one.
 #[test]
 fn a_higher_rate_of_the_source_lifts_the_limit() {
@@ -682,7 +711,9 @@ fn a_higher_rate_of_the_source_lifts_the_limit() {
         ("card, lower", 60, Some(card(Some(30))), 60),
         ("card, not set", 30, Some(card(None)), 30),
         // Sources saved before December 2026 carry a 60 that nobody chose.
-        ("VNC has no rate of its own", 30, Some(ConfigDevice { target_fps: Some(60), ..desk() }), 30),
+        ("VNC", 30, Some(ConfigDevice { target_fps: Some(60), ..desk() }), 30),
+        ("SPICE", 30, Some(ConfigDevice { spice: Some(Default::default()), ..card(Some(60)) }), 30),
+        ("RDP", 30, Some(ConfigDevice { rdp: Some(Default::default()), ..card(Some(60)) }), 30),
     ];
     for (name, pipeline_fps, source, expected) in rows {
         assert_eq!(crate::capture_loop::frame_rate_limit(pipeline_fps, source.as_ref()), expected, "{name}");
