@@ -34,15 +34,20 @@
 - source_plan: `_bmad-output/plan-t5-small-cleanups.md`
   summary: The telemetry strip is still drawn but nothing writes to it.
   evidence: `record_telemetry` had no production caller and was removed; `Overlay.telemetry` is only set by tests. Either give it a writer or remove the strip.
+  status: done 2026-12-27 — it shows the frame rate (T5c, 4.11).
 - source_plan: `_bmad-output/plan-t5-small-cleanups.md`
   summary: Switching the source while controlling (stdin `feed N`) leaves the pointer hidden.
   evidence: Found by reading, not tried. The new source may be Passive, and nothing releases the pointer on the switch. Triple Right Ctrl gives it back, but with the hold gesture a view-only source cannot.
+  status: done 2026-12-27 — fixed in T5c (4.9): the pointer follows the control state of the new source.
 - source_plan: `_bmad-output/plan-t5-small-cleanups.md`
   summary: Closing the settings panel takes control again without asking `can_control()`, so a source that became view-only meanwhile hides the pointer.
   evidence: Found by reading (both T5 reviewers). `apply_panel_action` (`windowing/src/window.rs`, `PanelAction::Closed`) calls `set_kvm_state(Active)`. Triple Right Ctrl gets the pointer back.
+  status: done 2026-12-27 — fixed in T5c (4.9): control is taken again only if the source can be controlled.
 - source_plan: `_bmad-output/plan-t5-small-cleanups.md`
   summary: Holding Right Ctrl may count as the triple gesture through key repeat.
   evidence: Found by reading, not tried. `handle_keyboard_input` counts every `Pressed` event and never looks at `repeat`.
+  status: done 2026-12-27 — not a bug (T5c, 4.8): the function returns on `event.repeat` before it looks at the gestures.
 - source_plan: `_bmad-output/plan-t5-small-cleanups.md`
   summary: `--benchmark` with real hardware opens devices before `init_ffmpeg()`, so its FFmpeg errors have no text and its devices are not registered.
   evidence: Found by reading. `run_early_commands` runs before `init_ffmpeg()` in `cli_interface/src/main.rs`.
+  status: done 2026-12-27 — fixed in T5c (4.10): the benchmark sets FFmpeg up itself.

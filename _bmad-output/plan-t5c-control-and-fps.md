@@ -3,7 +3,7 @@ title: 'T5c: control bugs, --benchmark errors and the frame rate display'
 type: bugfix
 ticket: ''
 created: '2026-12-27'
-status: ready-for-dev
+status: in-review
 baseline_revision: '750b63a'
 route: full
 route_source: auto
@@ -57,8 +57,8 @@ context:
 
 One Qwen job each unless said otherwise; commits as numbered.
 
-- [ ] A1, 4.9 pure extraction: field `pointer_captured: bool` in `WindowManager`; move the pointer block of `toggle_to_active` to `fn capture_pointer(&mut self)` (sets it true); `release_pointer(&mut self)` sets it false. No behaviour change.
-- [ ] A2, 4.9 tests, seen failing, then the fix (Design Notes). Tests start with `wm.set_kvm_state(KvmState::Active)` from Passive, so that the pointer is really captured:
+- [x] A1, 4.9 pure extraction: field `pointer_captured: bool` in `WindowManager`; move the pointer block of `toggle_to_active` to `fn capture_pointer(&mut self)` (sets it true); `release_pointer(&mut self)` sets it false. No behaviour change.
+- [x] A2, 4.9 tests, seen failing, then the fix (Design Notes). Tests start with `wm.set_kvm_state(KvmState::Active)` from Passive, so that the pointer is really captured:
   1. switch to a Passive source: not captured; old sink got `ReleaseAll`, new sink nothing.
   2. switch to a view-only source: not captured.
   3. switch away and back: captured again, state Active.
@@ -68,12 +68,12 @@ One Qwen job each unless said otherwise; commits as numbered.
   7. settings opened while controlling, `switch_feed(2)`, closed: Passive.
   8. settings open, switch to a source left Active: Passive, not captured.
   9. settings opened while controlling and closed: Active, captured (as before).
-- [ ] B, 4.10: `cli_interface/tests/benchmark_start.rs` (Linux only): run `CARGO_BIN_EXE_pouncelot --benchmark --duration 0.1` with `POUNCELOT_MOCK=1`, `RUST_LOG=info`; stderr must hold "V4L2 device support registered"; `--list-devices` must not. See the first fail, then call `init_ffmpeg()` and the same `info!` at the start of the `--benchmark` branch, inside the feature block (it always exits, so nothing is set up twice).
-- [ ] C, 4.12, test only: after the second `wait_for_save` call `wm.state_saver.as_mut().expect("saver").stop()`, which writes what is waiting, then read the file: this checks what is left when the program ends. A message on every assert; `wait_for_save` takes the name of the step and says it when it panics.
-- [ ] D1, 4.11 counter and strip: new `windowing/src/frame_rate.rs`, `Overlay` wiring, `windowing/src/frame_rate_tests.rs`.
-- [ ] D2, 4.11 setting: config field, live apply, checkbox, `sample_config.yaml`, README.
-- [ ] D3, 4.11 picture: a test in `overlay_gpu_render.rs` with the strip and both bottom-left pills, `frame-rate.png` in `OVERLAY_SNAPSHOT_DIR`; the pills must not overlap the strip.
-- [ ] E, docs: tick 4.8 to 4.12 in the Phase 5 plan; close the five T5 entries in `deferred-work.md` (4.8: not a bug, see above).
+- [x] B, 4.10: `cli_interface/tests/benchmark_start.rs` (Linux only): run `CARGO_BIN_EXE_pouncelot --benchmark --duration 0.1` with `POUNCELOT_MOCK=1`, `RUST_LOG=info`; stderr must hold "V4L2 device support registered"; `--list-devices` must not. See the first fail, then call `init_ffmpeg()` and the same `info!` at the start of the `--benchmark` branch, inside the feature block (it always exits, so nothing is set up twice).
+- [x] C, 4.12, test only: after the second `wait_for_save` call `wm.state_saver.as_mut().expect("saver").stop()`, which writes what is waiting, then read the file: this checks what is left when the program ends. A message on every assert; `wait_for_save` takes the name of the step and says it when it panics.
+- [x] D1, 4.11 counter and strip: new `windowing/src/frame_rate.rs`, `Overlay` wiring, `windowing/src/frame_rate_tests.rs`.
+- [x] D2, 4.11 setting: config field, live apply, checkbox, `sample_config.yaml`, README.
+- [x] D3, 4.11 picture: a test in `overlay_gpu_render.rs` with the strip and both bottom-left pills, `frame-rate.png` in `OVERLAY_SNAPSHOT_DIR`; the pills must not overlap the strip.
+- [x] E, docs: tick 4.8 to 4.12 in the Phase 5 plan; close the five T5 entries in `deferred-work.md` (4.8: not a bug, see above).
 
 **Acceptance Criteria:**
 - WHEN the active source changes, the pointer shall be captured if and only if the new source is being controlled.
@@ -84,6 +84,8 @@ One Qwen job each unless said otherwise; commits as numbered.
 ## Implementation Notes
 
 - Planning: Qwen explored; checked in the code. Changed: its pointer fix asked only `can_control()`; its stop of the `StateSaver` before the second save would have hidden the race instead of testing the result; swapped-out pictures were missing from its count.
+
+- Building: `sync_pointer_to_control` also does the pause behind open settings, so it covers `apply_sources` too (a removed source while the settings are open could land on one left Active).
 
 ## Plan Change Log
 

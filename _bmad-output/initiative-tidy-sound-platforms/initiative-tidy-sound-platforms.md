@@ -154,11 +154,11 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
   - Also look at the 60 ignored tests: which ones still get run by anyone?
 - 4.7 Bug found by T4: FFmpeg errors are logged without their text (`CaptureThread ERROR (#1): ` and then nothing). `ffmpeg::Error` prints from a table that only `ffmpeg_next::init()` fills, and Pouncelot never calls that; `init_ffmpeg()` in `core_pipeline/src/lib.rs` only registers the devices. First check what else `init()` would do and whether filling only the table is enough. A test that shows the empty text, then the fix, in its own commit. **Done 2026-12-27.**
 - 4.8 to 4.12 were added by the owner on 2026-12-27 as thread T5c, after T5 and before T5b. For each bug first a test that fails because of it, then the fix.
-- 4.8 Bug: holding Right Ctrl down counts as pressing it three times, because `handle_keyboard_input` does not look at `event.repeat`.
-- 4.9 Bug: the pointer stays hidden (a) when `feed N` switches to a source that cannot be controlled, and (b) when closing the settings takes control again without asking `can_control()`. Check every other place that sets Active directly. Every press still gets its release, at the source it was sent to.
-- 4.10 Bug: `--benchmark` runs before `init_ffmpeg()`, so its devices are not registered and its errors have no text. The other early commands stay as fast and quiet as now.
-- 4.11 New: a switch "Show frame rate" in the settings, off by default. It counts new pictures from the active source per second, not redraws, and uses the telemetry strip, which has no writer since T5. On: at most about one extra redraw per second. Off: nothing changes.
-- 4.12 `second_save_before_restart_remaps_against_the_running_order` failed once on GitHub's Mac. Find out whether saving twice can really go wrong; fix that, or make the test sturdier and let it say which step failed.
+- 4.8 Bug: holding Right Ctrl down counts as pressing it three times, because `handle_keyboard_input` does not look at `event.repeat`. **Done 2026-12-27: not a bug, `event.repeat` is checked before the gestures.**
+- 4.9 Bug: the pointer stays hidden (a) when `feed N` switches to a source that cannot be controlled, and (b) when closing the settings takes control again without asking `can_control()`. Check every other place that sets Active directly. Every press still gets its release, at the source it was sent to. **Done 2026-12-27.**
+- 4.10 Bug: `--benchmark` runs before `init_ffmpeg()`, so its devices are not registered and its errors have no text. The other early commands stay as fast and quiet as now. **Done 2026-12-27.**
+- 4.11 New: a switch "Show frame rate" in the settings, off by default. It counts new pictures from the active source per second, not redraws, and uses the telemetry strip, which has no writer since T5. On: at most about one extra redraw per second. Off: nothing changes. **Done 2026-12-27.**
+- 4.12 `second_save_before_restart_remaps_against_the_running_order` failed once on GitHub's Mac. Find out whether saving twice can really go wrong; fix that, or make the test sturdier and let it say which step failed. **Done 2026-12-27: saving twice is safe, the race was in the test.**
 
 ## Step 5: Sound
 
