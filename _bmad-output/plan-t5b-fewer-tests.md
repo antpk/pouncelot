@@ -60,8 +60,8 @@ context:
 - [x] `cli_interface/src/main.rs`, `device_manager/src/config.rs` -- move the seven tests; delete the listed ones and their unused helpers
 - [x] `cli_interface/src/driver_feed.rs` -- two tables
 - [x] `device_manager`, `pouncelot-config`, `pouncelot-types` -- listed entries
-- [ ] `gamestream_client`, `incus_client`, `rdp_client` -- listed entries
-- [ ] `spice_client`, `vnc_client`, `input_forwarder` -- listed entries
+- [x] `gamestream_client`, `incus_client`, `rdp_client` -- listed entries
+- [x] `spice_client`, `vnc_client`, `input_forwarder` -- listed entries
 
 **Acceptance Criteria:**
 - WHEN test names are listed after the work, the difference to the "before" list shall be exactly the agreed list minus the noted entries (telemetry, Windows-only and macOS-only tests checked from the source).
@@ -70,6 +70,7 @@ context:
 
 ## Implementation Notes
 
+- Kept, not merged (vnc_client/src/screen.rs): `apply_raw_writes_pixels_with_alpha_255` and `first_picture_64x48_matches_server_pixels`: the table saved no line and read worse.
 - Kept, not merged (driver_feed.rs): `none_login_needs_no_credential` and `store_failure_is_not_a_missing_password`: the table came out 10 lines longer and needed a `match` to pick the expected result.
 - Kept, not merged, because the table came out longer or needed branches: the three `should_show_*` tests (cursor_dot.rs); `degenerate_geometry_returns_none` and `points_just_outside_return_none` (video_rect.rs); the three `paste_dropped_after_*` tests (clipboard_flow_tests.rs); all six listed in feed_menu.rs (status events, late reachability, probe over the channel).
 - Kept, not merged (settings_panel.rs): the four `chooser_adds_*_and_refuses_empty_host` tests: the table needed two closures of long asserts per row and came out longer than the originals.
