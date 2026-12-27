@@ -58,9 +58,9 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] K `windowing/src/input.rs`, `windowing/tests/integration_input.rs` -- tests for K1 to K4, then the fix; `shift_tab_triggers_cycle_prev` asserts `Some(CyclePrev)`, `test_cycle_prev_shift_tab` gets a name that says what it checks (about 60 lines)
-- [ ] P1 `cli_interface/src/capture_loop.rs` -- pure move: the calculation becomes a function that takes times as values and is called by the loop; behaviour unchanged, in its own commit (about 40 lines)
-- [ ] P2 same file and `loop_tests.rs` -- tests for P1 to P5 without real waiting, the slow-frame one failing first, then the fix (about 120 lines)
+- [x] K `windowing/src/input.rs`, `windowing/tests/integration_input.rs` -- tests for K1 to K4, then the fix; `shift_tab_triggers_cycle_prev` asserts `Some(CyclePrev)`, `test_cycle_prev_shift_tab` gets a name that says what it checks (about 60 lines)
+- [x] P1 `cli_interface/src/capture_loop.rs` -- pure move: the calculation becomes a function that takes times as values and is called by the loop; behaviour unchanged, in its own commit (about 40 lines)
+- [x] P2 same file and `loop_tests.rs` -- tests for P1 to P5 without real waiting, the slow-frame one failing first, then the fix (about 120 lines)
 
 Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing test first and in its own commit:
 - [ ] F1 `windowing/src/window.rs`, `window_tests.rs` -- a `Switch` that the full capture queue refuses is kept and sent on a later tick, like `ApplySources`. `pending_capture_apply` then holds either command: a newer switch replaces a waiting one, and a new source list drops a waiting switch (its number belongs to the old list). `RetrySource` stays as it is (about 90 lines)
@@ -94,9 +94,8 @@ fn pace(due: Option<Instant>, now: Instant, interval: Duration) -> (Duration, In
 ```
 
 - `None` (start, new session, no picture, error): no wait, next due `now + interval`.
-- More than 1 ms early: wait until `due`; next due `due + interval`. An overlong sleep is thereby made up.
-- Less than 1 ms early: no wait; next due `now + interval`, so a source slightly faster than the limit is not held back.
-- Late: no wait; next due `due + interval`, but at most `MAX_LATENESS` (250 ms) behind. That is longer than the longest queue (8 pictures of GameStream at 60 per second).
+- Otherwise the next due time is always `due + interval`, but at most `MAX_LATENESS` (250 ms) behind. That is longer than the longest queue (8 pictures of GameStream at 60 per second). An overlong sleep is thereby made up.
+- Early: wait until `due`, unless that is less than 2 ms; a skipped wait stays in the due time. With 1 ms, a source that is on time to within 1 ms would still have waited a few times after the start.
 - The interval is 2% shorter than `1 / fps`: two clocks never agree exactly, and without the margin a source at 60.02 per second would slowly fill the queue. The waits fade out instead.
 - Only GameStream has a queue that must be read in full (8 encoded pictures, `gamestream_client/src/session.rs`). Capture cards drop all but the newest picture (`v4l2_capture.rs`, `dqbuf`), and so do VNC, RDP and SPICE.
 

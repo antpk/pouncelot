@@ -602,3 +602,113 @@ fn the_eleventh_error_in_a_row_ends_the_thread() {
     assert_eq!(calls("desk open -"), 1);
     running.stop();
 }
+
+// ---------------------------------------------------------------------
+// The frame-rate limit, with made-up times instead of waiting
+// ---------------------------------------------------------------------
+
+/// What reading a list of pictures came to. All times are in ms.
+struct Paced {
+    /// When each picture was finished.
+    done: Vec<f64>,
+    /// How long the loop waited after each.
+    waits: Vec<f64>,
+    /// How many pictures were queued after each.
+    queued: Vec<usize>,
+}
+
+impl Paced {
+    /// Pictures per second from picture `from` to the last.
+    fn rate(&self, from: usize) -> f64 {
+        let last = self.done.len() - 1;
+        (last - from) as f64 * 1000.0 / (self.done[last] - self.done[from])
+    }
+}
+
+const LIMIT_60: Duration = Duration::from_nanos(16_666_667);
+
+/// Read pictures that arrive at the given times, like the capture loop does:
+/// wait for the picture, work `work(n)` ms on it, then wait as `pace` says,
+/// `oversleep` ms too long each time.
+fn read_paced(arrivals: &[f64], work: impl Fn(usize) -> f64, oversleep: f64) -> Paced {
+    let mut due = None;
+    let start = Instant::now();
+    let mut now = 0.0f64;
+    let mut out = Paced { done: Vec::new(), waits: Vec::new(), queued: Vec::new() };
+    for (n, arrival) in arrivals.iter().enumerate() {
+        now = now.max(*arrival) + work(n);
+        let wait = pace_step(&mut due, start, now);
+        out.done.push(now);
+        if wait > 0.0 {
+            now += wait + oversleep;
+        }
+        out.waits.push(wait);
+        out.queued.push(arrivals[n + 1..].iter().take_while(|a| **a <= now).count());
+    }
+    out
+}
+
+/// Pictures that are all there from the start.
+fn all_ready(count: usize) -> Vec<f64> {
+    vec![0.0; count]
+}
+
+#[test]
+fn a_fast_source_is_held_at_the_limit() {
+    let paced = read_paced(&all_ready(600), |_| 5.0, 0.0);
+    let rate = paced.rate(0);
+    assert!((59.9..62.0).contains(&rate), "{rate}");
+}
+
+#[test]
+fn the_limit_comes_back_after_one_slow_frame() {
+    let paced = read_paced(&all_ready(600), |n| if n == 10 { 40.0 } else { 5.0 }, 0.0);
+    let rate = paced.rate(30);
+    assert!((59.9..62.0).contains(&rate), "{rate}");
+}
+
+#[test]
+fn only_250_ms_of_a_very_long_frame_are_made_up() {
+    let paced = read_paced(&all_ready(600), |n| if n == 10 { 2000.0 } else { 5.0 }, 0.0);
+    // 250 ms at 11 ms saved per picture are 22 or 23 pictures.
+    let without_wait = paced.waits[10..].iter().take_while(|w| **w == 0.0).count();
+    assert!((15..=25).contains(&without_wait), "{without_wait}");
+    let rate = paced.rate(40);
+    assert!((59.9..62.0).contains(&rate), "{rate}");
+}
+
+#[test]
+fn a_source_on_time_never_waits() {
+    // Up to 1 ms early or late, starting with the worst pair.
+    let jitter = [1.0, -1.0, 0.0, 0.7, -0.4, 1.0, 1.0, -1.0, -1.0, 0.2];
+    let arrivals: Vec<f64> = (0..3000).map(|n| 20.0 + n as f64 * 1000.0 / 60.0 + jitter[n % 10]).collect();
+    let paced = read_paced(&arrivals, |_| 3.0, 0.0);
+    assert_eq!(paced.waits.iter().position(|w| *w > 0.0), None);
+}
+
+#[test]
+fn sleeping_too_long_does_not_lower_the_rate() {
+    let paced = read_paced(&all_ready(600), |_| 5.0, 0.2);
+    let rate = paced.rate(0);
+    assert!((59.9..62.0).contains(&rate), "{rate}");
+}
+
+/// GameStream keeps 8 pictures; one more and the picture breaks.
+#[test]
+fn a_source_slightly_above_the_limit_never_fills_its_queue() {
+    let mut arrivals: Vec<f64> = (0..20_000).map(|n| 20.0 + n as f64 * 1000.0 / 60.02).collect();
+    // One early picture, and a hiccup of 100 ms while reading another.
+    arrivals[50] -= 6.0;
+    let paced = read_paced(&arrivals, |n| if n == 5000 { 100.0 } else { 3.0 }, 0.1);
+    let most = paced.queued.iter().max().copied();
+    assert!(most <= Some(8), "{most:?}");
+    assert!(paced.queued[5100..].iter().all(|q| *q == 0), "the queue stays filled");
+}
+
+/// One call of the real calculation, in ms since `start`.
+fn pace_step(due: &mut Option<Instant>, start: Instant, now: f64) -> f64 {
+    let now = start + Duration::from_secs_f64(now / 1000.0);
+    let (wait, next) = crate::capture_loop::pace(*due, now, crate::capture_loop::pacing_interval(LIMIT_60));
+    *due = Some(next);
+    wait.as_secs_f64() * 1000.0
+}

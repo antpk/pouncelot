@@ -10,7 +10,7 @@ use device_manager::app_paths;
 use log::{debug, error, info, warn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windowing::NetworkFeedStatus;
 
 use crossbeam::channel::Receiver;
@@ -506,7 +506,8 @@ pub(crate) struct Current {
     /// Automatic reconnecting gave up. Any (re)start by the user clears it.
     pub(crate) parked: bool,
     pub(crate) backoff: ReconnectBackoff,
-    pub(crate) frame_accumulator: Duration,
+    /// When the next frame is due, see [`pace`].
+    pub(crate) next_due: Option<Instant>,
     /// Errors in a row; too many end the thread.
     pub(crate) errors: u64,
 }
@@ -518,7 +519,7 @@ impl Current {
             parked: source.parks,
             source,
             backoff: ReconnectBackoff::default(),
-            frame_accumulator: Duration::ZERO,
+            next_due: None,
             errors: 0,
         }
     }
@@ -528,7 +529,7 @@ impl Current {
         self.source.claimed.capture = capture;
         self.source.live = true;
         self.source.streaming_shown = streams;
-        self.frame_accumulator = Duration::ZERO;
+        self.next_due = None;
         self.errors = 0;
     }
 
@@ -537,7 +538,7 @@ impl Current {
         self.source.claimed.capture = idle;
         self.source.live = false;
         self.source.streaming_shown = false;
-        self.frame_accumulator = Duration::ZERO;
+        self.next_due = None;
     }
 
     fn take_news(&mut self, news: crate::source_driver::News, window: &WindowProxy) {
@@ -714,28 +715,35 @@ pub(crate) fn idle_sleep_after_no_frame(waits_for_frames: bool) -> Option<Durati
     }
 }
 
-/// How long to wait after a frame that took `elapsed`, to keep the frame
-/// rate limit.
+/// How far the frame-rate limit may fall behind and still make up for it.
+/// Longer than the longest queue that has to be read in full: 8 pictures of
+/// GameStream are 133 ms at 60 per second.
+const MAX_LATENESS: Duration = Duration::from_millis(250);
+
+/// Waits shorter than this are skipped; the next frame makes up for them.
+/// A source that is on time, give or take 1 ms, then never waits.
+const SHORTEST_WAIT: Duration = Duration::from_millis(2);
+
+/// The time per frame that [`pace`] works with, 2% shorter than the limit
+/// asks for. The clocks of source and computer never agree exactly: without
+/// the margin, a source that sends 60.02 pictures per second would slowly
+/// fill its queue.
+pub(crate) fn pacing_interval(frame_interval: Duration) -> Duration {
+    frame_interval.mul_f64(0.98)
+}
+
+/// The frame-rate limit: how long to wait after a frame that was finished at
+/// `now`, and when the next one is due. `due` is `None` for the first frame.
 ///
-/// Instead of naive `frame_interval - elapsed` (which resets every iteration
-/// and lets small timing errors compound), a running total is kept so that
-/// slow frames borrow from future sleep time. The total is capped at twice
-/// the interval.
-pub(crate) fn pace(accumulator: &mut Duration, elapsed: Duration, frame_interval: Duration) -> Option<Duration> {
-    let max_accumulator = Duration::from_millis(2 * (frame_interval.as_millis() as u64));
-    if *accumulator > max_accumulator {
-        *accumulator = max_accumulator;
-    }
-    *accumulator += elapsed;
-    let wait = frame_interval.saturating_sub(*accumulator);
-    if wait > Duration::from_millis(1) {
-        // Reset only after spending credit — keeps accumulated drift
-        // available for future slow frames to consume.
-        *accumulator = Duration::ZERO;
-        Some(wait)
-    } else {
-        None
-    }
+/// The due times are a fixed `interval` apart, so a late frame, or a sleep
+/// that took too long, shortens the waits after it until the time is made up.
+pub(crate) fn pace(due: Option<Instant>, now: Instant, interval: Duration) -> (Duration, Instant) {
+    let due = due.unwrap_or(now);
+    let early = due.saturating_duration_since(now);
+    let wait = if early < SHORTEST_WAIT { Duration::ZERO } else { early };
+    let late = now.saturating_duration_since(due).min(MAX_LATENESS);
+    // `now` plus how early, or minus how late, the frame was.
+    (wait, now + early + interval - late)
 }
 
 /// Wait until the window can receive messages, or the app is ending.
@@ -1279,7 +1287,7 @@ pub(crate) fn spawn_capture_thread(
                         // reads — sleeping on top would only add latency, so
                         // skip it (E09-REQ-02). A card without signal keeps the
                         // sleep as before (INV-4).
-                        current.frame_accumulator = Duration::ZERO;
+                        current.next_due = None;
                         if let Some(sleep) = idle_sleep_after_no_frame(current.source.claimed.capture.waits_for_frames()) {
                             std::thread::sleep(sleep);
                         }
@@ -1329,10 +1337,8 @@ pub(crate) fn spawn_capture_thread(
                             break;
                         }
                         // Brief pause before retry to avoid busy-looping on persistent errors.
-                        // Reset accumulator to prevent error-retry sleep (100ms) from corrupting
-                        // pacing when the next frame succeeds — the 100ms would otherwise be
-                        // added as elapsed time, causing sleep starvation.
-                        current.frame_accumulator = Duration::ZERO;
+                        // The frame-rate limit starts anew: this pause is nothing to make up for.
+                        current.next_due = None;
                         std::thread::sleep(Duration::from_millis(100));
                     }
                 }
@@ -1341,7 +1347,9 @@ pub(crate) fn spawn_capture_thread(
                 if capture_count % 60 == 0 {
                     debug!("CaptureLoop: frame {} took {:.2}ms (target {:.2}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
                 }
-                if let Some(wait) = pace(&mut current.frame_accumulator, elapsed, frame_interval) {
+                let (wait, next_due) = pace(current.next_due, Instant::now(), pacing_interval(frame_interval));
+                current.next_due = Some(next_due);
+                if !wait.is_zero() {
                     std::thread::sleep(wait);
                 }
             }
