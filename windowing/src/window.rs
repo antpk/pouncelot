@@ -2348,6 +2348,10 @@ impl WindowManager {
         if let CaptureCommand::Switch { seq, .. } = &mut cmd {
             self.switch_seq += 1;
             *seq = self.switch_seq;
+            // The user has left the source of a switch that still waits.
+            if matches!(self.pending_capture_apply, Some(CaptureCommand::Switch { .. })) {
+                self.pending_capture_apply = None;
+            }
         }
         if self.pending_capture_apply.is_some() {
             self.retry_pending_capture_apply();
@@ -2359,8 +2363,8 @@ impl WindowManager {
                     return;
                 }
             }
-            // Otherwise nothing is pending any more, or an older Switch is,
-            // which a new one replaces below.
+            // Otherwise the pending command was delivered, or this is a
+            // RetrySource, whose order does not matter.
         }
         let is_switch = matches!(cmd, CaptureCommand::Switch { .. });
         if let Some(ref tx) = self.feed_switch_tx {

@@ -3672,10 +3672,16 @@ fn live_apply_screenshot_directory() {
 fn live_apply_show_frame_rate() {
     let mut wm = wm_running(two_source_config());
     wm.overlay = Some(crate::overlay::Overlay::default());
+    // Replaced before the display was switched on: not counted.
+    wm.set_drop_counter(Arc::new(std::sync::atomic::AtomicU64::new(40)));
     let report = wm.apply_saved_config(&saved_with(|c| c.window.show_frame_rate = true));
     assert_eq!(report.applied, vec!["frame rate display".to_string()]);
     assert!(report.restart.is_empty());
     assert!(wm.overlay.as_ref().unwrap().has_telemetry());
+    wm.update_instability_indicator();
+    let overlay = wm.overlay.as_mut().unwrap();
+    overlay.tick_frame_rate(Instant::now() + Duration::from_millis(1500));
+    assert_eq!(overlay.telemetry_text(), "0 fps");
     let report = wm.apply_saved_config(&saved_with(|c| c.window.show_frame_rate = false));
     assert_eq!(report.applied, vec!["frame rate display".to_string()]);
     assert!(report.restart.is_empty());
@@ -3885,6 +3891,13 @@ fn apply_sources_moves_the_control_status_to_the_new_active_source() {
         Some("See-only"),
         "the overlay must show the new active source's control status"
     );
+
+    wm.apply_saved_config(&saved_with(|c| c.devices.clear()));
+    assert_eq!(
+        wm.overlay.as_ref().unwrap().kvm_connection_status.as_deref(),
+        Some("Disconnected"),
+        "no source is left"
+    );
 }
 
 #[test]
@@ -3955,6 +3968,21 @@ fn a_switch_that_finds_the_queue_full_is_sent_later() {
     }
     wm.retry_pending_capture_apply();
     assert!(rx.try_recv().is_err(), "sent once");
+}
+
+/// The user has left the source of the waiting switch: it is not opened first.
+#[test]
+fn a_newer_switch_replaces_a_waiting_one_when_there_is_room_again() {
+    let (mut wm, rx) = wm_with_full_capture_queue();
+    wm.switch_feed(2);
+    rx.try_recv().expect("the command that filled the queue");
+    wm.switch_feed(3);
+    match rx.try_recv() {
+        Ok(crate::live_apply::CaptureCommand::Switch { feed, .. }) => assert_eq!(feed, 2),
+        other => panic!("expected the newer switch, got {other:?}"),
+    }
+    wm.retry_pending_capture_apply();
+    assert!(rx.try_recv().is_err(), "the older switch is gone");
 }
 
 /// The number of a waiting switch belongs to the old list; the new list
