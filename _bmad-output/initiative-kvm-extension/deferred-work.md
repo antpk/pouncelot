@@ -69,3 +69,6 @@
 - source_plan: `_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md` (item 4.6)
   summary: Unconfirmed: one slow frame may switch frame-rate limiting off until the feed changes.
   evidence: Found by reading, not seen happening. In the throttling at the end of the capture loop (`cli_interface/src/capture_loop.rs`, `frame_accumulator`), the total is only reset after a sleep of more than 1 ms. Once it reaches the frame interval no sleep happens, so it is never reset; the cap at twice the interval does not help. Only a feed switch or a read error resets it. No test runs this code; the `test_adaptive_pacing_*` tests in `main.rs` test a copy of the calculation.
+- source_plan: `_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md` (item 4.6)
+  summary: Unconfirmed: with the default keys, Shift+Tab goes to the next source instead of the previous one.
+  evidence: Found by reading, not tried. `InputManager::process_key` (`windowing/src/input.rs`) checks `next_key` first, and a binding without a modifier ("Tab") matches whatever modifiers are held, so "Shift+Tab" is never reached. No test asserts `CyclePrev`: `test_cycle_prev_shift_tab` swaps the two bindings and expects `CycleNext`, and the two tests in `integration_input.rs` only check that some event came.
