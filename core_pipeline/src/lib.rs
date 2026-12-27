@@ -1071,13 +1071,17 @@ mod tests {
     #[test]
     fn a_decoder_that_needs_more_data_is_not_an_error() {
         ffmpeg::init().expect("FFmpeg starts");
-        let video = concat!(env!("CARGO_MANIFEST_DIR"), "/../gamestream_client/tests/fixtures/h265_64x48.265");
+        let video = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/h264_b_frames_64x48.h264");
         let mut capture = VideoCapture::new_ffmpeg(video).expect("the test video opens");
+        let mut pictures = 0;
         while !capture.is_end_of_stream() {
-            if let Err(e) = capture.next_frame() {
-                panic!("next_frame failed: {e}");
+            match capture.next_frame() {
+                Ok(picture) => pictures += usize::from(picture.is_some()),
+                Err(e) => panic!("next_frame failed: {e}"),
             }
         }
+        // Ten are in the file; the last two stay in the decoder at its end.
+        assert_eq!(pictures, 8);
     }
 
     #[test]
