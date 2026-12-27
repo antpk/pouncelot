@@ -87,32 +87,43 @@ pub const DEFAULT_POOL_CAPACITY: usize = 16;
 mod tests {
     use super::*;
 
+    /// Acquire hands out the pre-allocated buffers and dropping a
+    /// PoolBuffer auto-releases it — this pins the one-line delegations
+    /// to `pouncelot_types::BufferPool`, which the pouncelot-types tests
+    /// cannot.
     #[test]
-    fn test_frame_pool_create_and_acquire() {
-        let pool = FramePool::new(4);
-        assert_eq!(pool.capacity(), 4);
-        assert_eq!(pool.available_count(), 4);
+    fn test_frame_pool_acquire_and_release() {
+        // Each case: (name, capacity, how many buffers are held before the drop).
+        let cases: Vec<(&str, usize, usize)> = vec![
+            ("create and acquire", 4, 1),
+            ("cycle all buffers", 3, 3),
+            ("auto release on drop", 1, 1),
+        ];
 
-        let buf = pool.acquire();
-        assert_eq!(pool.available_count(), 3);
+        for (name, capacity, held) in cases {
+            let pool = FramePool::new(capacity);
+            assert_eq!(pool.capacity(), capacity, "{name}: capacity is passed through");
+            assert_eq!(pool.available_count(), capacity, "{name}: a fresh pool is full");
 
-        drop(buf);
-        assert_eq!(pool.available_count(), 4);
-    }
+            let mut buffers: Vec<PoolBuffer> = Vec::new();
+            for i in 0..held {
+                buffers.push(pool.acquire());
+                assert_eq!(
+                    pool.available_count(),
+                    capacity - i - 1,
+                    "{name}: available_count after acquire {i}"
+                );
+            }
+            assert_eq!(
+                pool.available_count(),
+                capacity - held,
+                "{name}: available_count while {held} buffer(s) held"
+            );
 
-    #[test]
-    fn test_frame_pool_cycle_all_buffers() {
-        let pool = FramePool::new(3);
-
-        let mut buffers: Vec<PoolBuffer> = Vec::new();
-        for _ in 0..3 {
-            let buf = pool.acquire();
-            buffers.push(buf);
+            // Buffer dropped here — should auto-release
+            drop(buffers);
+            assert_eq!(pool.available_count(), capacity, "{name}: drop auto-releases");
         }
-        assert_eq!(pool.available_count(), 0);
-
-        drop(buffers);
-        assert_eq!(pool.available_count(), 3);
     }
 
     #[test]
@@ -136,22 +147,4 @@ mod tests {
         assert_eq!(pool.available_count(), 2);
     }
 
-    #[test]
-    fn test_frame_pool_auto_release_on_drop() {
-        let pool = FramePool::new(1);
-        assert_eq!(pool.available_count(), 1);
-
-        {
-            let _buf = pool.acquire();
-            assert_eq!(pool.available_count(), 0);
-        }
-        // Buffer dropped here — should auto-release
-        assert_eq!(pool.available_count(), 1);
-    }
-
-    #[test]
-    fn test_default_pool_capacity() {
-        let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
-        assert_eq!(pool.capacity(), DEFAULT_POOL_CAPACITY);
-    }
 }

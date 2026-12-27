@@ -43,12 +43,12 @@ context:
 
 **Execution** (one Qwen task per line, at low thinking; commit per crate or large file):
 
-- [ ] `core_pipeline/src/v4l2_capture.rs` -- delete the 12 listed tests
-- [ ] `core_pipeline/src/v4l2_capture.rs` -- the listed merges, first half
-- [ ] `core_pipeline/src/v4l2_capture.rs` -- the listed merges, second half
-- [ ] `core_pipeline/src/{frame_converter,config}.rs` -- listed entries
-- [ ] `core_pipeline/src/{lib,audio,telemetry,cli_discovery}.rs`, `tests/integration_test.rs` -- listed deletions and merge
-- [ ] `core_pipeline/src/{benchmark,buffer_pool,mock_capture}.rs` -- listed entries
+- [x] `core_pipeline/src/v4l2_capture.rs` -- delete the 12 listed tests
+- [x] `core_pipeline/src/v4l2_capture.rs` -- the listed merges, first half
+- [x] `core_pipeline/src/v4l2_capture.rs` -- the listed merges, second half
+- [x] `core_pipeline/src/{frame_converter,config}.rs` -- listed entries
+- [x] `core_pipeline/src/{lib,audio,telemetry,cli_discovery}.rs`, `tests/integration_test.rs` -- listed deletions and merge
+- [x] `core_pipeline/src/{benchmark,buffer_pool,mock_capture}.rs` -- listed entries
 - [ ] `windowing/src/window_tests.rs` -- listed merges and the three coalescing deletions
 - [ ] `windowing/tests/*.rs` -- listed entries
 - [ ] `windowing/src/{settings_panel,source_editor,remote_editor,spice_editor,sources_list}.rs` -- listed entries
@@ -69,6 +69,9 @@ context:
 - The system shall pass `make ci-local`, `make check-windows` and `make check-macos`.
 
 ## Implementation Notes
+
+- Kept, not merged: `test_mock_capture_source_frame` and `..._different_frames` (core_pipeline/src/mock_capture.rs): the table needed a loop with a "previous frame" to fit both and read worse.
+- Kept, not merged: `test_copy_plane_padded_src_and_dst` (v4l2_capture.rs): checks every cell and padding byte, does not fit the table.
 
 ## Plan Change Log
 
