@@ -86,6 +86,10 @@ pub enum WindowCommand {
     /// in another Pouncelot window", "Can't open …: …"). `Some(text)` shows
     /// it centred on the video area; `None` clears it.
     SetCaptureProblem(Option<String>),
+    /// The picture on screen is no longer live (a lost capture card, or no
+    /// source): it is dimmed until the next picture. Pushed by the capture
+    /// thread.
+    PictureStopped,
     /// The config file changed on disk and the watcher loaded it cleanly
     /// (ticket 12), pushed by the config-watch thread: apply it like a
     /// successful own save and tell the user.
@@ -2010,6 +2014,15 @@ impl WindowManager {
         }
     }
 
+    /// Mark the picture on screen as no longer live (a lost capture card, or
+    /// no source): the overlay dims it until the next picture arrives. Set on
+    /// the overlay when there is one.
+    pub fn picture_stopped(&mut self) {
+        if let Some(ref mut overlay) = self.overlay {
+            overlay.set_picture_stopped(true);
+        }
+    }
+
     pub fn active_feed(&self) -> usize { self.active_feed }
 
     /// Start on `index` (a 0-based device index) instead of feed 0, e.g. the
@@ -2647,6 +2660,8 @@ impl WindowManager {
             if self.last_frame.is_none() {
                 overlay.show_source_notice(); // the first picture
             }
+            // A new picture arrived: the lost-picture dim is over.
+            overlay.set_picture_stopped(false);
         }
 
         // Use config-specified YUV color range — no auto-detection.
@@ -3655,6 +3670,15 @@ impl WindowAppHandler {
                 self.wm.set_capture_problem(problem);
                 // The line can appear while no frames are coming (a startup
                 // failure leaves the window idle): force a repaint.
+                self.frame_dirty = true;
+                if let Some(window) = &self.wm.window {
+                    window.request_redraw();
+                }
+            }
+            WindowCommand::PictureStopped => {
+                // The dim has no fade, so one repaint shows it; the next
+                // picture clears it and repaints on its own.
+                self.wm.picture_stopped();
                 self.frame_dirty = true;
                 if let Some(window) = &self.wm.window {
                     window.request_redraw();
