@@ -50,7 +50,7 @@ context:
 - [x] `core_pipeline/src/{lib,audio,telemetry,cli_discovery}.rs`, `tests/integration_test.rs` -- listed deletions and merge
 - [x] `core_pipeline/src/{benchmark,buffer_pool,mock_capture}.rs` -- listed entries
 - [x] `windowing/src/window_tests.rs` -- listed merges and the three coalescing deletions
-- [ ] `windowing/tests/*.rs` -- listed entries
+- [x] `windowing/tests/*.rs` -- listed entries
 - [ ] `windowing/src/{settings_panel,source_editor,remote_editor,spice_editor,sources_list}.rs` -- listed entries
 - [ ] `windowing/src/{overlay,network_status,renderer,gamestream_sink}.rs` -- listed entries
 - [ ] `windowing/src/{remote_sink,kvm_manager}.rs` -- protected merges

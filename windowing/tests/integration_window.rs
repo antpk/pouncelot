@@ -66,14 +66,9 @@ fn size_falls_back_to_config_before_window_exists() {
 // ================================================================
 
 #[test]
-fn device_status_default_is_active() {
-    let wm = manager(1);
-    assert_eq!(wm.device_status(), DeviceStatus::Active);
-}
-
-#[test]
-fn device_status_transitions_are_recorded() {
+fn device_status_starts_active_and_records_transitions() {
     let mut wm = manager(1);
+    assert_eq!(wm.device_status(), DeviceStatus::Active);
     wm.set_device_status(DeviceStatus::Lost);
     assert_eq!(wm.device_status(), DeviceStatus::Lost);
     wm.set_device_status(DeviceStatus::Recovering);
@@ -87,22 +82,23 @@ fn device_status_transitions_are_recorded() {
 // ================================================================
 
 #[test]
-fn switch_feed_uses_one_based_feed_numbers() {
-    let mut wm = manager(3);
-    assert_eq!(wm.active_feed(), 0);
-    wm.switch_feed(3);
-    assert_eq!(wm.active_feed(), 2);
-    wm.switch_feed(1);
-    assert_eq!(wm.active_feed(), 0);
-}
+fn switch_feed_uses_one_based_numbers_and_ignores_out_of_range() {
+    // Rows of (name, device count, feed numbers switched in order, expected active_feed).
+    let rows: &[(&str, usize, &[usize], usize)] = &[
+        ("one_based_feed_number", 3, &[3], 2),
+        ("switch_again_from_another_feed", 3, &[3, 1], 0),
+        ("feed_zero_ignored", 2, &[0], 0),
+        ("feed_above_device_count_ignored", 2, &[3], 0),
+    ];
 
-#[test]
-fn switch_feed_ignores_out_of_range_feeds() {
-    let mut wm = manager(2);
-    wm.switch_feed(0);
-    assert_eq!(wm.active_feed(), 0);
-    wm.switch_feed(3);
-    assert_eq!(wm.active_feed(), 0);
+    for (name, device_count, feeds, expected) in rows {
+        let mut wm = manager(*device_count);
+        assert_eq!(wm.active_feed(), 0, "{name}: starts on feed 0");
+        for &feed in *feeds {
+            wm.switch_feed(feed);
+        }
+        assert_eq!(wm.active_feed(), *expected, "{name}");
+    }
 }
 
 #[test]

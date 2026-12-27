@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use windowing::input::{self, Edge, InputConfig, InputEvent, InputManager, ModifiersState, parse_key_name};
+use windowing::input::{self, InputConfig, InputEvent, InputManager, Modifier, ModifiersState, ParsedKey, parse_key_name};
 
 // ====================================================================
 // Numeric key mapping tests
@@ -40,41 +40,6 @@ fn numeric_key_mapping_produces_correct_feed_index() {
     );
 }
 
-/// Verify that a custom numeric key mapping correctly routes keys
-/// to non-sequential feed indices (e.g., remapping "1"→5, "2"→3).
-#[test]
-fn custom_numeric_key_mapping_routes_correctly() {
-    let mut custom_mapping = HashMap::new();
-    custom_mapping.insert("0".to_string(), 0);
-    custom_mapping.insert("1".to_string(), 5);
-    custom_mapping.insert("2".to_string(), 3);
-    custom_mapping.insert("3".to_string(), 1);
-
-    let config = InputConfig {
-        numeric_keys: pouncelot_config::NumericKeyConfig {
-            enabled: true,
-            mapping: custom_mapping,
-        },
-        ..InputConfig::default()
-    };
-
-    assert_eq!(
-        config.numeric_keys.mapping.get("1"),
-        Some(&5),
-        "Key '1' should map to feed 5"
-    );
-    assert_eq!(
-        config.numeric_keys.mapping.get("2"),
-        Some(&3),
-        "Key '2' should map to feed 3"
-    );
-    assert_eq!(
-        config.numeric_keys.mapping.get("3"),
-        Some(&1),
-        "Key '3' should map to feed 1"
-    );
-}
-
 /// Verify that disabled numeric keys produce no events.
 #[test]
 fn disabled_numeric_keys_produce_no_events() {
@@ -100,22 +65,6 @@ fn disabled_numeric_keys_produce_no_events() {
 // ====================================================================
 // Keyboard cycling tests
 // ====================================================================
-
-/// Verify that Tab key triggers CycleNext with default config.
-#[test]
-fn tab_key_triggers_cycle_next() {
-    let config = InputConfig::default();
-    let mut manager = input::InputManager::new(config);
-    let modifiers = ModifiersState::default();
-
-    let event = manager.process_key(
-        winit::keyboard::KeyCode::Tab,
-        modifiers,
-        Some("\t"),
-    );
-    assert!(event.is_some(), "Tab should produce CycleNext event");
-    if let InputEvent::CycleNext = event.unwrap() {}
-}
 
 /// Verify that Shift+Tab triggers CyclePrev with default config.
 #[test]
@@ -196,131 +145,32 @@ fn custom_cycling_keys_work() {
 }
 
 // ====================================================================
-// Numeric key + cycling combined test
-// ====================================================================
-
-/// Verify that numeric keys and cycling can coexist.
-#[test]
-fn numeric_keys_and_cycling_coexist() {
-    let config = InputConfig::default();
-    let modifiers = ModifiersState::default();
-
-    // Numeric key should trigger FeedSwitch (use fresh manager)
-    {
-        let mut manager = InputManager::new(config.clone());
-        let event = manager.process_key(
-            winit::keyboard::KeyCode::Digit5,
-            modifiers,
-            Some("5"),
-        );
-        assert!(event.is_some(), "Numeric key should produce FeedSwitch");
-        if let InputEvent::FeedSwitch(5) = event.unwrap() {}
-    }
-
-    // Tab should trigger CycleNext (use fresh manager to avoid debounce)
-    {
-        let mut manager = InputManager::new(config);
-        let event = manager.process_key(
-            winit::keyboard::KeyCode::Tab,
-            modifiers,
-            Some("\t"),
-        );
-        assert!(event.is_some(), "Tab should produce CycleNext");
-        if let InputEvent::CycleNext = event.unwrap() {}
-    }
-}
-
-// ====================================================================
-// Edge detection tests
-// ====================================================================
-
-/// Verify edge detection triggers correct events.
-#[test]
-fn edge_detection_triggers_correct_events() {
-    let config = InputConfig::default();
-    let mut manager = input::InputManager::new(config);
-
-    // Simulate mouse at top edge (y=10, within 20px threshold, above 5px inner threshold)
-    manager.process_mouse_motion(10.0, 10.0, 1920.0, 1080.0);
-    assert!(manager.active_edges().contains(&Edge::Top));
-
-    // Simulate mouse at bottom edge
-    manager.process_mouse_motion(100.0, 1070.0, 1920.0, 1080.0);
-    assert!(manager.active_edges().contains(&Edge::Bottom));
-
-    // Simulate mouse at left edge (x=10, within 20px threshold, above 5px inner threshold)
-    manager.process_mouse_motion(10.0, 500.0, 1920.0, 1080.0);
-    assert!(manager.active_edges().contains(&Edge::Left));
-
-    // Simulate mouse at right edge (x=1910, within 20px of right)
-    manager.process_mouse_motion(1910.0, 500.0, 1920.0, 1080.0);
-    assert!(manager.active_edges().contains(&Edge::Right));
-}
-
-// ====================================================================
 // Key parsing tests
 // ====================================================================
 
-/// Verify parse_key_name correctly parses common key names.
+/// parse_key_name maps configured key names to a code plus optional
+/// modifier, and refuses anything it does not know.
 #[test]
-fn parse_key_name_parses_common_keys() {
-    let tab = parse_key_name("Tab").unwrap();
-    assert_eq!(tab.code, winit::keyboard::KeyCode::Tab);
-    assert!(tab.required_modifier.is_none());
+fn parse_key_name_table() {
+    // Rows of (name, expected parsed key); None means the parser refuses it.
+    // F-keys and hotkey names are covered by the unit tests in windowing/src/input.rs;
+    // this table keeps the Tab/Right/Left/Escape/modifier/unknown cases.
+    let rows: &[(&str, Option<ParsedKey>)] = &[
+        ("Tab", Some(ParsedKey { code: winit::keyboard::KeyCode::Tab, required_modifier: None })),
+        ("Right", Some(ParsedKey { code: winit::keyboard::KeyCode::ArrowRight, required_modifier: None })),
+        ("Left", Some(ParsedKey { code: winit::keyboard::KeyCode::ArrowLeft, required_modifier: None })),
+        ("Escape", Some(ParsedKey { code: winit::keyboard::KeyCode::Escape, required_modifier: None })),
+        // "C" is not a named key in our parser, so modifier combos of it are None.
+        ("Shift+Tab", Some(ParsedKey { code: winit::keyboard::KeyCode::Tab, required_modifier: Some(Modifier::Shift) })),
+        ("Ctrl+C", None),
+        ("UnknownKey", None),
+        ("Shift+UnknownKey", None),
+        ("Foo+Bar", None), // Unknown modifier
+    ];
 
-    let right = parse_key_name("Right").unwrap();
-    assert_eq!(right.code, winit::keyboard::KeyCode::ArrowRight);
-
-    let left = parse_key_name("Left").unwrap();
-    assert_eq!(left.code, winit::keyboard::KeyCode::ArrowLeft);
-
-    let escape = parse_key_name("Escape").unwrap();
-    assert_eq!(escape.code, winit::keyboard::KeyCode::Escape);
-}
-
-/// Verify parse_key_name correctly handles modifier+key combos.
-#[test]
-fn parse_key_name_handles_modifiers() {
-    let shift_tab = parse_key_name("Shift+Tab").unwrap();
-    assert_eq!(shift_tab.code, winit::keyboard::KeyCode::Tab);
-    assert!(shift_tab.required_modifier.is_some());
-
-    // "C" is not a named key in our parser, so this should be None
-    assert!(parse_key_name("Ctrl+C").is_none());
-}
-
-/// Verify parse_key_name returns None for unknown keys.
-#[test]
-fn parse_key_name_returns_none_for_unknown_keys() {
-    assert!(parse_key_name("UnknownKey").is_none());
-    assert!(parse_key_name("Shift+UnknownKey").is_none());
-    assert!(parse_key_name("Foo+Bar").is_none()); // Unknown modifier
-}
-
-// ====================================================================
-// Debounce tests
-// ====================================================================
-
-/// Verify that rapid key presses are debounced.
-#[test]
-fn rapid_key_presses_are_debounced() {
-    let config = InputConfig::default();
-    let mut manager = input::InputManager::new(config);
-    let modifiers = ModifiersState::default();
-
-    // First press should work
-    assert!(manager.process_key(
-        winit::keyboard::KeyCode::Digit1,
-        modifiers,
-        Some("1"),
-    ).is_some());
-
-    // Immediate second press should be debounced (50ms default)
-    assert!(manager.process_key(
-        winit::keyboard::KeyCode::Digit2,
-        modifiers,
-        Some("2"),
-    ).is_none());
+    for (name, expected) in rows {
+        assert_eq!(&parse_key_name(name), expected, "parse_key_name({name:?})");
+    }
 }
 
 // ====================================================================
