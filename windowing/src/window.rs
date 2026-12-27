@@ -1745,18 +1745,22 @@ impl WindowManager {
     /// Returns true when the event was consumed and the caller must return,
     /// false otherwise.
     fn triple_ctrl_press(&mut self) -> bool {
-        // Process the gesture — if it completes, toggle KVM state.
-        let new_state = self.gesture_detector.on_ctrl_press(self.get_kvm_state());
-        if let Some(kvm_state) = new_state {
-            self.set_kvm_state(kvm_state);
-            // Consume the toggle key event. The triple-Ctrl press that
-            // activated or deactivated KVM must not also fall through
-            // into KVM forwarding: it would log a spurious Unknown-key
-            // warning and (on release) send an unnecessary ReleaseKeys.
-            debug!("handle_keyboard_input: KVM toggled to {:?} — toggle key event consumed", kvm_state);
+        let Some(new_state) = self.gesture_detector.on_ctrl_press(self.get_kvm_state()) else {
+            return false;
+        };
+        if new_state == KvmState::Active && !self.can_control() {
+            // Nothing to take control of. The pointer may still be hidden from a
+            // source switched away from while controlling: give it back.
+            self.release_pointer();
             return true;
         }
-        false
+        self.set_kvm_state(new_state);
+        // Consume the toggle key event. The triple-Ctrl press that
+        // activated or deactivated KVM must not also fall through
+        // into KVM forwarding: it would log a spurious Unknown-key
+        // warning and (on release) send an unnecessary ReleaseKeys.
+        debug!("handle_keyboard_input: KVM toggled to {:?} — toggle key event consumed", new_state);
+        true
     }
 
     /// Update the triple-Ctrl gesture time window.

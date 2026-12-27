@@ -4814,3 +4814,78 @@ fn a_drag_is_no_click_and_the_next_clicks_work() {
         assert_eq!(clicks(&mut wm, &ctx, start + 0.3), (true, true));
     }
 }
+
+#[test]
+fn triple_right_ctrl_with_no_source_does_not_take_control() {
+    let mut wm = wm_with_devices(1);
+    wm.kvm_target_unavailable = true;
+    wm.kvm_mouse_buttons = 1;
+
+    assert!(!wm.triple_ctrl_press());
+    assert!(!wm.triple_ctrl_press());
+    assert!(wm.triple_ctrl_press());
+
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.kvm_target_unavailable);
+    assert_eq!(wm.kvm_mouse_buttons, 1);
+}
+
+#[test]
+fn triple_right_ctrl_with_a_view_only_source_does_not_take_control() {
+    let (mut wm, fake) = wm_with_fake_sink();
+    wm.kvm_manager.as_mut().unwrap().set_target_enabled(0, false);
+    set_kvm(&mut wm, false);
+
+    assert!(!wm.triple_ctrl_press());
+    assert!(!wm.triple_ctrl_press());
+    assert!(wm.triple_ctrl_press());
+
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert_eq!(fake.take(), vec![]);
+}
+
+#[test]
+fn triple_right_ctrl_with_a_controllable_source_toggles_both_ways() {
+    let (mut wm, fake) = wm_with_fake_sink();
+    // Start Passive so the first gesture reaches Active.
+    set_kvm(&mut wm, false);
+
+    assert!(!wm.triple_ctrl_press());
+    assert!(!wm.triple_ctrl_press());
+    assert!(wm.triple_ctrl_press());
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+    assert_eq!(fake.take(), vec![Call::SetForwarding(true)]);
+
+    assert!(!wm.triple_ctrl_press());
+    assert!(!wm.triple_ctrl_press());
+    assert!(wm.triple_ctrl_press());
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert_eq!(fake.take(), vec![Call::SetForwarding(false), Call::ReleaseAll]);
+}
+
+#[test]
+fn triple_right_ctrl_still_switches_off_after_the_source_stops_taking_input() {
+    let (mut wm, fake) = wm_with_fake_sink();
+    // Start Passive so the first gesture reaches Active while the target is
+    // still controllable, then take control away.
+    set_kvm(&mut wm, false);
+
+    assert!(!wm.triple_ctrl_press());
+    assert!(!wm.triple_ctrl_press());
+    assert!(wm.triple_ctrl_press());
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+
+    // The source stops taking input: view-only.
+    wm.kvm_manager.as_mut().unwrap().set_target_enabled(0, false);
+    fake.take(); // drop the SetForwarding(true) from the transition into Active
+
+    // The gesture must still switch off, even though there is nothing to
+    // control. The target is disabled, so the sink is unreachable and no
+    // ReleaseAll can be delivered (active_sender_mut skips disabled targets)
+    // — the state change is what matters here.
+    assert!(!wm.triple_ctrl_press());
+    assert!(!wm.triple_ctrl_press());
+    assert!(wm.triple_ctrl_press());
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert_eq!(fake.take(), vec![]);
+}

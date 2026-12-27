@@ -890,6 +890,14 @@ impl KvmManager {
         }
     }
 
+    /// Set the enabled flag for a target (test-only).
+    #[cfg(test)]
+    pub(crate) fn set_target_enabled(&mut self, feed_index: usize, enabled: bool) {
+        if let Some(target) = self.targets.get_mut(feed_index) {
+            target.enabled = enabled;
+        }
+    }
+
     /// Whether the currently active target is a network input feed (a slot
     /// source, stories 9.3 and 10.5): the window clears its input latch when
     /// such a feed reports Streaming (E09-REQ-13); GameStream is unaffected
