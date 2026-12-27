@@ -61,8 +61,8 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T5 | `refactor/small-cleanups` | 4.1, 4.2, 4.5, 4.7 | One `timer_precision.rs`; no unused telemetry call; the mouse pointer always comes back; FFmpeg errors are logged with their text |
 | T5c | `fix/control-and-fps` | 4.8 to 4.12 | Holding Right Ctrl is one press; the pointer comes back after a source switch and after the settings close; `--benchmark` errors have their text; the frame rate can be switched on |
 | T5b | `refactor/fewer-tests` | 4.6 | The owner has seen the list, the agreed tests are gone, and no behaviour lost its only test |
-| T5d | `fix/review-of-t3-t4-t5c` | 4.13 | The riskiest merged parts had BMad's thorough review; real findings are fixed or in `deferred-work.md` |
-| T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6 | Crates are in `crates/`, leftovers are gone, all three systems build |
+| T5d | `fix/review-of-t3-t4-t5c` | 4.13 to 4.15 | The riskiest merged parts had BMad's thorough review; real findings are fixed or in `deferred-work.md`; Shift+Tab goes to the previous source; one slow frame does not switch off the frame-rate limit |
+| T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6, 2.8 | Crates are in `crates/`, leftovers are gone, all three systems build |
 | T6b | `refactor/source-folders` | 2.7 | The sources of `windowing` and `cli_interface` are in folders, one level deep; same tests, same behaviour |
 | T7 | `chore/update-libraries` | 3.1 to 3.7 | Everything but the drawing library is current |
 | T8 | `chore/update-wgpu-egui` | 3.8 | Same pictures as before on every page; the earlier Windows and Mac builds are kept |
@@ -125,6 +125,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
   - Mind the files that are pulled in with `#[path]`, `include_str!` and `include_bytes!`, and the paths in `scripts/`.
   - Log names change with the module paths: check that the log filters and the documented `RUST_LOG` examples still work.
   - Change the rule in `AGENTS.md` ("no nested module directories") to: one level of folders, in crates with more than about 20 files.
+- 2.8 Remove the production code that only tests use, with its tests, as listed under "What else turned up" in `test-review.md`. Check each for callers on all three systems and behind every feature first. Built in T6, in its own commits. (Owner, 2026-12-27.)
 
 These stay in the root because tools look for them there: `.agents`, `.claude`, `.opencode`, `.github`, `.cargo`, `.bmad-loop`, `_bmad`, `_bmad-output`, `skills-lock.json`.
 
@@ -163,6 +164,8 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 4.11 New: a switch "Show frame rate" in the settings, off by default. It counts new pictures from the active source per second, not redraws, and uses the telemetry strip, which has no writer since T5. On: at most about one extra redraw per second. Off: nothing changes. **Done 2026-12-27.**
 - 4.12 `second_save_before_restart_remaps_against_the_running_order` failed once on GitHub's Mac. Find out whether saving twice can really go wrong; fix that, or make the test sturdier and let it say which step failed. **Done 2026-12-27: saving twice is safe, the race was in the test.**
 - 4.13 Added by the owner on 2026-12-27, after T5b and before T6: review merged work again with BMad's own lenses (rule 5), because T1 to T5c were reviewed with self-written briefs. Only the riskiest parts, as they are on `main` now: key and pointer forwarding (T3), the error changes (T4), the control fixes (T5c). First the triaged findings; then small real bugs are fixed, each with a test that fails first, and larger ones go to the planning thread. What belongs to 6.5 stays there.
+- 4.14 Bug found by T5b, by reading: with the default keys, Shift+Tab goes to the next source. `process_key` (`windowing/src/input.rs`) tries the next key first, and a key without a modifier matches with any modifier. First a test that fails, then the fix; it replaces the weak `shift_tab_triggers_cycle_prev`. (Owner, 2026-12-27.)
+- 4.15 Bug found by T5b, by reading: after one frame that takes longer than the frame interval, `frame_accumulator` (`cli_interface/src/capture_loop.rs`) is never spent, so the limit stays off until the source changes or an error resets it. Move the calculation into a function of its own, with tests on the real code, the first of which fails; then the fix. (Owner, 2026-12-27.)
 
 ## Step 5: Sound
 
