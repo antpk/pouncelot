@@ -698,6 +698,10 @@ pub struct WindowConfig {
     /// Screenshots are saved as `pouncelot-screenshot-{timestamp}.png` in this directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot_directory: Option<String>,
+    /// Show the pictures per second of the active source, bottom left. Skipped
+    /// while off, because older versions refuse unknown fields.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_frame_rate: bool,
 }
 
 fn default_window_width() -> u32 { 1920 }
@@ -717,6 +721,7 @@ impl Default for WindowConfig {
             transparent: false,
             resizable: false,
             screenshot_directory: None,
+            show_frame_rate: false,
         }
     }
 }
@@ -3499,6 +3504,20 @@ kvm:
         assert!(yaml.contains("fullscreen_key: Shift+F11"));
         let back: InputConfig = serde_yaml_ng::from_str(&yaml).unwrap();
         assert_eq!(back, custom);
+    }
+
+    #[test]
+    fn show_frame_rate_defaults_to_off_and_is_written_only_when_on() {
+        let omitted: WindowConfig = serde_yaml_ng::from_str("{}").unwrap();
+        assert!(!omitted.show_frame_rate);
+        let yaml = serde_yaml_ng::to_string(&WindowConfig::default()).unwrap();
+        assert!(!yaml.contains("show_frame_rate"), "got: {yaml}");
+
+        let on = WindowConfig { show_frame_rate: true, ..Default::default() };
+        let yaml = serde_yaml_ng::to_string(&on).unwrap();
+        assert!(yaml.contains("show_frame_rate: true"), "got: {yaml}");
+        let back: WindowConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(back, on);
     }
 
     #[test]

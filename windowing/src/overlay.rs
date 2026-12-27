@@ -17,6 +17,7 @@ use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use log::debug;
 use pouncelot_config::KvmGesture;
 
+use crate::frame_rate::FrameRateCounter;
 use crate::network_status::{NetworkFeedStatus, StatusTone};
 
 /// Error state for the overlay.
@@ -533,6 +534,10 @@ pub struct Overlay {
     pulse: Option<Pulse>,
     /// Telemetry strip state.
     telemetry: TelemetryStrip,
+    /// Frame-rate counter for the telemetry strip; None = switched off.
+    frame_rate: Option<FrameRateCounter>,
+    /// The rate currently shown in the strip text.
+    shown_frame_rate: Option<u32>,
     /// Instability indicator — yellow border when frame drops exceed threshold.
     instability: bool,
     /// When the persistent OSD (feed bar + status dot) should stop being drawn.
@@ -619,6 +624,8 @@ impl Default for Overlay {
             feed_flash: None,
             pulse: None,
             telemetry: TelemetryStrip::default(),
+            frame_rate: None,
+            shown_frame_rate: None,
             instability: false,
             osd_visible_until: None, // OSD hidden by default
             osd_info: OsdInfo::default(),
@@ -1031,6 +1038,71 @@ impl Overlay {
     /// Count frames received for the frame rate shown in the top bar.
     pub fn record_frames(&mut self, frames: usize) {
         self.fps.record(frames, Instant::now());
+        if let Some(counter) = self.frame_rate.as_mut() {
+            counter.add(u32::try_from(frames).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// Turn the "Show frame rate" display on or off.
+    pub fn set_show_frame_rate(&mut self, show: bool, now: Instant) {
+        if show == self.frame_rate.is_some() {
+            return;
+        }
+        if show {
+            // restart_frame_rate only works on an installed counter.
+            self.frame_rate = Some(FrameRateCounter::new(now));
+            self.restart_frame_rate(now);
+        } else {
+            self.frame_rate = None;
+            self.shown_frame_rate = None;
+            self.telemetry.text.clear();
+            self.state_generation += 1;
+        }
+    }
+
+    /// Start a fresh counting window for the frame-rate display (feed
+    /// switch or source change): the strip shows a dash until the first
+    /// full second of the new source has passed.
+    pub(crate) fn restart_frame_rate(&mut self, now: Instant) {
+        if self.frame_rate.is_some() {
+            self.frame_rate = Some(FrameRateCounter::new(now));
+            self.shown_frame_rate = None;
+            if self.telemetry.text != "– fps" {
+                self.telemetry.text = "– fps".to_string();
+                self.state_generation += 1;
+            }
+        }
+    }
+
+    /// Pictures that arrived but were replaced before the window took
+    /// them. Counted for the frame-rate display only, not for the top
+    /// bar's meter.
+    pub(crate) fn add_replaced_frames(&mut self, frames: u64) {
+        if let Some(counter) = self.frame_rate.as_mut() {
+            counter.add(u32::try_from(frames).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// Close the counting window if a second has passed; bump the
+    /// generation only when the shown rate actually changes.
+    pub fn tick_frame_rate(&mut self, now: Instant) {
+        let rate = match self.frame_rate.as_mut() {
+            Some(counter) => counter.tick(now),
+            None => None,
+        };
+        if let Some(rate) = rate {
+            if Some(rate) != self.shown_frame_rate {
+                self.shown_frame_rate = Some(rate);
+                self.telemetry.text = format!("{} fps", rate);
+                self.state_generation += 1;
+            }
+        }
+    }
+
+    /// Test accessor for the telemetry strip text.
+    #[cfg(test)]
+    pub(crate) fn telemetry_text(&self) -> &str {
+        &self.telemetry.text
     }
 
     /// The network feed status last published for the active feed.
@@ -1077,9 +1149,9 @@ impl Overlay {
                 .unwrap_or(false)
     }
 
-    /// Check if telemetry data is available (entries have been recorded).
+    /// Whether the telemetry strip has anything to show.
     pub fn has_telemetry(&self) -> bool {
-        !self.telemetry.entries.is_empty() && self.telemetry.last_update.elapsed() < Duration::from_secs(1)
+        !self.telemetry.text.is_empty()
     }
 
     /// Check if the instability indicator (yellow border) should be drawn.
@@ -1093,7 +1165,6 @@ impl Overlay {
             || self.error_visible()
             || self.has_active_feedback()
             || self.has_kvm_toggle_flash()
-            || self.has_telemetry()
             || self.network_animation_live()
             || self.notice_visible_at(Instant::now())
             || self.hold_progress.is_some()
@@ -1974,41 +2045,22 @@ struct Pulse {
 }
 
 /// Telemetry strip displayed at the bottom of the screen.
+#[derive(Default)]
 struct TelemetryStrip {
-    /// Last recorded telemetry values.
-    entries: Vec<(String, String)>,
-    /// Timestamp of last update.
-    last_update: Instant,
-}
-
-impl Default for TelemetryStrip {
-    fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-            last_update: Instant::now(),
-        }
-    }
+    /// Empty = not shown.
+    text: String,
 }
 
 impl TelemetryStrip {
     /// Render the telemetry strip using egui.
     fn render(&self, p: &egui::Painter) {
-        // Same 1 s freshness gate as `Overlay::has_telemetry`: stale values
-        // are hidden instead of drawn forever (and the KVM pill, which moves
-        // up only while telemetry is fresh, would overlap them).
-        if self.entries.is_empty() || self.last_update.elapsed() >= Duration::from_secs(1) {
+        if self.text.is_empty() {
             return;
         }
 
         let viewport = p.ctx().content_rect();
-        let text = self
-            .entries
-            .iter()
-            .map(|(label, value)| format!("{}: {}", label, value))
-            .collect::<Vec<_>>()
-            .join("  ");
         let s = ui_scale(viewport);
-        let galley = layout_text(p.ctx(), &text, FontId::proportional(TELEMETRY_TEXT_SIZE * s), OVERLAY_TEXT_DIM);
+        let galley = layout_text(p.ctx(), &self.text, FontId::proportional(TELEMETRY_TEXT_SIZE * s), OVERLAY_TEXT_DIM);
         let pad = Vec2::new(16.0, TELEMETRY_PAD_Y) * s;
         let size = galley.size() + pad * 2.0;
         let strip = Rect::from_min_size(
@@ -2785,25 +2837,76 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_needs_repaint_while_fresh() {
+    fn the_frame_rate_is_drawn_without_steady_repaints() {
         let mut overlay = Overlay::default();
-        overlay.telemetry.entries = vec![("FPS".into(), "60".into())];
-        overlay.telemetry.last_update = Instant::now();
+        overlay.set_show_frame_rate(true, Instant::now());
         assert!(overlay.has_telemetry());
-        assert!(overlay.needs_repaint(), "fresh telemetry needs repaint");
+        assert!(!overlay.needs_repaint(), "the strip redraws only when the rate changes");
+        let texts = rendered_texts(&overlay);
+        assert!(joined(&texts).contains("fps"), "frame rate not drawn: {texts:?}");
     }
 
     #[test]
-    fn stale_telemetry_strips_render_no_text() {
-        let mut overlay = Overlay::default();
-        overlay.telemetry.entries = vec![("FPS".into(), "60".into())];
-        overlay.telemetry.last_update = Instant::now();
-        // Age the strip past the 1 s freshness gate.
-        overlay.telemetry.last_update = Instant::now() - Duration::from_secs(2);
+    fn without_the_frame_rate_nothing_is_drawn() {
+        let overlay = Overlay::default();
         assert!(!overlay.has_telemetry());
-        assert!(!overlay.needs_repaint(), "stale telemetry must not force repaints");
         let texts = rendered_texts(&overlay);
-        assert!(!joined(&texts).contains("FPS"), "stale telemetry must not render: {texts:?}");
+        assert!(!joined(&texts).contains("fps"), "default overlay draws no fps: {texts:?}");
+
+        let mut overlay = Overlay::default();
+        overlay.set_show_frame_rate(true, Instant::now());
+        overlay.set_show_frame_rate(false, Instant::now());
+        assert!(!overlay.has_telemetry());
+        let texts = rendered_texts(&overlay);
+        assert!(!joined(&texts).contains("fps"), "switched off: no fps: {texts:?}");
+    }
+
+    #[test]
+    fn the_status_pills_sit_above_the_frame_rate() {
+        let mut overlay = Overlay::default();
+        let now = Instant::now();
+        overlay.set_show_frame_rate(true, now);
+        overlay.record_frames(60);
+        overlay.tick_frame_rate(now + Duration::from_secs(1));
+        let status = NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 };
+        let net_text = status.display();
+        overlay.set_network_status(Some(status));
+        overlay.backdate_network_animations(Duration::from_secs(1));
+        overlay.set_kvm_connection_status("Disconnected".to_string());
+        // The pills live in the bottom-left corner only while the top bar
+        // is hidden — the bar must not be visible in this scene.
+        assert!(!overlay.bar_visible(), "the top bar must not be visible");
+
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let s = ui_scale(viewport);
+        let texts = rendered_texts(&overlay);
+        let find = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _, _)| t == needle)
+                .unwrap_or_else(|| panic!("{needle:?} not drawn: {texts:?}"))
+        };
+        let (_, strip_pos, strip_size) = find("60 fps");
+        let (_, net_pos, net_size) = find(&net_text);
+        let (_, kvm_pos, kvm_size) = find("Disconnected");
+        let bottom = |pos: &Pos2, size: &Vec2| pos.y + size.y;
+
+        // Lowest element first: the frame-rate strip, then the network
+        // pill, then the KVM pill.
+        assert!(strip_pos.y > net_pos.y, "the strip must be below the network pill: {texts:?}");
+        assert!(net_pos.y > kvm_pos.y, "the network pill must be below the KVM pill: {texts:?}");
+        // The boxes must not overlap, so each text counts with its padding.
+        let net_pad = pill_padding(viewport, NETWORK_PILL_TEXT_SIZE).y;
+        let kvm_pad = pill_padding(viewport, PILL_TEXT_SIZE).y;
+        assert!(
+            bottom(net_pos, net_size) + net_pad < strip_pos.y - TELEMETRY_PAD_Y * s,
+            "the network pill overlaps the frame-rate strip: {texts:?}"
+        );
+        assert!(
+            bottom(kvm_pos, kvm_size) + kvm_pad < net_pos.y - net_pad,
+            "the network pill overlaps the KVM pill: {texts:?}"
+        );
+        assert!(strip_size.y > 0.0 && net_size.y > 0.0 && kvm_size.y > 0.0, "empty text shape: {texts:?}");
     }
 
     #[test]

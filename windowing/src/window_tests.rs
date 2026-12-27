@@ -3380,7 +3380,7 @@ fn two_source_config() -> pouncelot_config::AppConfig {
 }
 
 /// Poll the save worker until it reports (bounded wait).
-fn wait_for_save(wm: &mut WindowManager) {
+fn wait_for_save(wm: &mut WindowManager, step: &str) {
     for _ in 0..500 {
         wm.poll_save_result();
         if wm.save_rx.is_none() {
@@ -3388,7 +3388,7 @@ fn wait_for_save(wm: &mut WindowManager) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("save worker did not report");
+    panic!("the save worker did not report within 5 s: {step}");
 }
 
 #[test]
@@ -3412,7 +3412,7 @@ fn save_runs_on_worker_writes_file_and_reports_saved() {
 
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
     assert!(wm.settings_panel.is_saving());
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "save");
 
     assert!(!wm.settings_panel.is_saving() && !wm.settings_panel.is_dirty());
     assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
@@ -3599,9 +3599,9 @@ fn second_save_before_restart_remaps_against_the_running_order() {
     wm.settings_panel.working_mut().devices.rotate_right(1);
     wm.settings_panel.mark_edited();
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
-    assert_eq!(stored(), Some(0));
-    assert_eq!(wm.full_config.devices[0].name, "C");
+    wait_for_save(&mut wm, "first save");
+    assert_eq!(stored(), Some(0), "after the first save, state.yaml remembers the running source C at index 0");
+    assert_eq!(wm.full_config.devices[0].name, "C", "after the first save, C is at the front of the applied config");
 
     // Second save before restart: B, C, A. Still running on C.
     wm.settings_panel.working_mut().devices.rotate_right(1);
@@ -3609,9 +3609,12 @@ fn second_save_before_restart_remaps_against_the_running_order() {
     let names: Vec<_> = wm.settings_panel.working().devices.iter().map(|d| d.name.clone()).collect();
     assert_eq!(names, ["B", "C", "A"].map(String::from), "setup: C is in the middle");
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "second save");
+    // The StateSaver may still hold a write from either save. Stopping it, as
+    // the program does at its end, writes what is waiting: check what is left.
+    wm.state_saver.as_mut().expect("saver").stop();
     assert_eq!(stored(), Some(1), "state.yaml points at the running source C");
-    assert_eq!(wm.full_config.devices[1].name, "C");
+    assert_eq!(wm.full_config.devices[1].name, "C", "after the second save, C is in the middle of the applied config");
 }
 
 #[test]
@@ -3634,7 +3637,7 @@ fn save_from_a_window_without_a_state_saver_does_not_write_state_yaml() {
     wm.active_feed = 1;
 
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "save");
 
     assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
     assert_eq!(
@@ -3754,6 +3757,20 @@ fn live_apply_screenshot_directory() {
     // Cleared again.
     wm.apply_saved_config(&two_source_config());
     assert_eq!(wm.config.screenshot_directory, None);
+}
+
+#[test]
+fn live_apply_show_frame_rate() {
+    let mut wm = wm_running(two_source_config());
+    wm.overlay = Some(crate::overlay::Overlay::default());
+    let report = wm.apply_saved_config(&saved_with(|c| c.window.show_frame_rate = true));
+    assert_eq!(report.applied, vec!["frame rate display".to_string()]);
+    assert!(report.restart.is_empty());
+    assert!(wm.overlay.as_ref().unwrap().has_telemetry());
+    let report = wm.apply_saved_config(&saved_with(|c| c.window.show_frame_rate = false));
+    assert_eq!(report.applied, vec!["frame rate display".to_string()]);
+    assert!(report.restart.is_empty());
+    assert!(!wm.overlay.as_ref().unwrap().has_telemetry());
 }
 
 #[test]
@@ -4011,7 +4028,7 @@ fn hotkey_only_save_applies_without_a_restart_prompt() {
     wm.settings_panel.working_mut().input.feed_menu_key = "F4".into();
     wm.settings_panel.mark_edited();
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "save");
     assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
     assert!(!wm.settings_panel.restart_needed());
     assert_eq!(wm.settings_panel.apply_report().applied, vec!["hotkeys".to_string()]);
@@ -4031,14 +4048,14 @@ fn window_save_lists_its_reason_and_a_later_hotkey_save_keeps_it() {
     wm.settings_panel.working_mut().window.width = 800;
     wm.settings_panel.mark_edited();
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "window save");
     assert!(wm.settings_panel.restart_needed());
     assert_eq!(wm.settings_panel.apply_report().restart, vec!["window settings".to_string()]);
 
     wm.settings_panel.working_mut().input.feed_menu_key = "F4".into();
     wm.settings_panel.mark_edited();
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "hotkey save");
     assert_eq!(wm.settings_panel.apply_report().restart, vec!["window settings".to_string()]);
     assert_eq!(wm.settings_panel.apply_report().applied, vec!["hotkeys".to_string()]);
     assert_eq!(wm.menu_keys.feeds, key(KeyCode::F4));
@@ -4076,7 +4093,7 @@ fn external_edit_prompts_then_overwrite_saves() {
     wm.settings_panel.mark_edited();
 
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "save");
     assert!(wm.settings_panel.is_conflict());
     assert!(wm.settings_panel.is_dirty());
     assert_eq!(std::fs::read_to_string(&path).expect("read"), "devices: []\n# hand edit\n");
@@ -4084,7 +4101,7 @@ fn external_edit_prompts_then_overwrite_saves() {
     let action = wm.settings_panel.resolve_conflict(true);
     assert_eq!(action, crate::settings_panel::PanelAction::SaveOverwriteRequested);
     wm.apply_panel_action(action);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "overwrite save");
     assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
     let loaded = device_manager::load_config(path.to_str().expect("utf8")).expect("load");
     assert!(!loaded.devices[0].enabled);
@@ -4888,4 +4905,208 @@ fn triple_right_ctrl_still_switches_off_after_the_source_stops_taking_input() {
     assert!(wm.triple_ctrl_press());
     assert_eq!(wm.get_kvm_state(), KvmState::Passive);
     assert_eq!(fake.take(), vec![]);
+}
+
+// --- Control ("KVM Active") is per source: the pointer must follow it ---
+//
+// The pointer (confined + hidden) used to stay captured when a source change
+// (switch_feed, apply_sources) or a settings-panel close moved control to a
+// different source. These tests pin the pointer to the active source's
+// control state.
+
+/// A WindowManager with TWO separate RecordingSinks, both targets Passive,
+/// then control taken on the active source (feed 1) so the pointer is really
+/// captured. Both sinks are emptied before the test starts. `switch_feed`
+/// takes a 1-based number: `switch_feed(2)` selects source B (device index 1).
+fn wm_two_targets_control_on_first() -> (WindowManager, RecordingSink, RecordingSink) {
+    let (sink_a, sink_b) = (RecordingSink::default(), RecordingSink::default());
+    let mut wm = WindowManager::new(
+        WindowConfig::default(),
+        AppConfig::default(),
+        device_manager::YuvColorRange::default(),
+        0.0,
+        1.0,
+        2,
+    );
+    wm.set_kvm_manager(KvmManager::with_sinks(vec![
+        Box::new(sink_a.clone()),
+        Box::new(sink_b.clone()),
+    ]));
+    wm.set_app_config(two_source_config());
+    wm.set_device_names(vec!["A".into(), "B".into()]);
+    // Both targets are Passive (with_sinks starts Passive); taking control on
+    // the active one must capture the pointer for real.
+    wm.set_kvm_state(KvmState::Active);
+    assert!(wm.pointer_captured, "control is on: the pointer must be captured");
+    // Empty both sinks: the helper's own SetForwarding(true) is not the test's.
+    sink_a.take();
+    sink_b.take();
+    (wm, sink_a, sink_b)
+}
+
+#[test]
+fn switching_to_a_passive_source_releases_the_pointer() {
+    let (mut wm, sink_a, sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2); // source B is Passive
+    assert!(
+        !wm.pointer_captured,
+        "the pointer follows the new source's state: Passive means released"
+    );
+    assert!(
+        sink_a.take().contains(&Call::ReleaseAll),
+        "the old source is released before the switch"
+    );
+    assert!(sink_b.take().is_empty(), "nothing is sent to a Passive source");
+}
+
+#[test]
+fn switching_to_a_view_only_source_does_not_capture_the_pointer() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.kvm_manager.as_mut().unwrap().set_target_enabled(1, false);
+    wm.switch_feed(2);
+    assert!(
+        !wm.pointer_captured,
+        "a view-only source takes no control, so no pointer capture"
+    );
+}
+
+#[test]
+fn switching_back_to_the_controlled_source_captures_the_pointer_again() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2);
+    wm.switch_feed(1); // back to the Active source
+    assert!(
+        wm.pointer_captured,
+        "back on the controlled source the pointer is captured again"
+    );
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+}
+
+#[test]
+fn a_rejected_switch_back_keeps_control_and_the_pointer() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2);
+    // The capture thread rejects: the window restores the running feed (0).
+    assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+    assert!(wm.pointer_captured, "the restored source was Active: pointer captured");
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+}
+
+#[test]
+fn removing_the_controlled_source_releases_the_pointer() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    // The active source (A) leaves the list; the remaining source is Passive.
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+    }));
+    assert!(!wm.pointer_captured, "the pointer does not outlive its source");
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+}
+
+#[test]
+fn closing_settings_does_not_resume_control_of_a_disabled_source() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.open_settings_panel(Section::Sources);
+    // While the panel is open the source stops taking input.
+    wm.kvm_manager.as_mut().unwrap().set_target_enabled(0, false);
+    let action = wm.settings_panel.request_close();
+    wm.apply_panel_action(action);
+    assert!(!wm.settings_panel_open());
+    assert_eq!(
+        wm.get_kvm_state(),
+        KvmState::Passive,
+        "a view-only source is not taken control of on close"
+    );
+    assert!(!wm.pointer_captured);
+}
+
+#[test]
+fn closing_settings_after_a_feed_switch_does_not_control_the_new_source() {
+    let (mut wm, _sink_a, sink_b) = wm_two_targets_control_on_first();
+    wm.open_settings_panel(Section::Sources);
+    wm.switch_feed(2);
+    let action = wm.settings_panel.request_close();
+    wm.apply_panel_action(action);
+    assert!(!wm.settings_panel_open());
+    assert_eq!(
+        wm.get_kvm_state(),
+        KvmState::Passive,
+        "closing must not take control of a different computer"
+    );
+    assert!(!wm.pointer_captured);
+    assert!(
+        !sink_b.take().contains(&Call::SetForwarding(true)),
+        "the new source never got forwarding enabled"
+    );
+}
+
+#[test]
+fn switching_feed_while_settings_are_open_pauses_the_source_it_lands_on() {
+    let (mut wm, sink_a, _sink_b) = wm_two_targets_control_on_first();
+    // Control source 1, then move to source 2: source 1 stays Active in the
+    // background (control is per source).
+    wm.switch_feed(2);
+    wm.open_settings_panel(Section::Sources);
+    sink_a.take();
+    // Switch back to source 1 while the panel is open.
+    wm.switch_feed(1);
+    assert_eq!(
+        wm.get_kvm_state(),
+        KvmState::Passive,
+        "nothing is controlled while the settings are open"
+    );
+    assert!(!wm.pointer_captured);
+    let calls = sink_a.take();
+    assert!(
+        calls.contains(&Call::SetForwarding(false)),
+        "the landed source is paused: {calls:?}"
+    );
+    assert!(calls.contains(&Call::ReleaseAll), "the landed source is released: {calls:?}");
+    // Closing keeps it Passive: the pause was not a "resume on close".
+    let action = wm.settings_panel.request_close();
+    wm.apply_panel_action(action);
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(!wm.pointer_captured);
+}
+
+#[test]
+fn closing_settings_without_a_change_restores_control_and_the_pointer() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.open_settings_panel(Section::Sources);
+    assert!(!wm.kvm_active_state(), "the panel pauses control");
+    let action = wm.settings_panel.request_close();
+    wm.apply_panel_action(action);
+    assert!(wm.kvm_active_state(), "the same source keeps its control");
+    assert!(wm.pointer_captured, "control restored: the pointer is captured again");
+}
+
+/// A feed switch restarts the frame-rate window: the strip goes back to
+/// the dash instead of keeping the old source's rate.
+#[test]
+fn switching_feed_restarts_the_frame_rate_display() {
+    let mut wm = wm_with_devices(2);
+    wm.overlay = Some(crate::overlay::Overlay::default());
+    let now = Instant::now();
+    let overlay = wm.overlay.as_mut().expect("overlay installed");
+    overlay.set_show_frame_rate(true, now);
+    overlay.record_frames(40);
+    overlay.tick_frame_rate(now + Duration::from_secs(1));
+    assert_eq!(overlay.telemetry_text(), "40 fps");
+
+    wm.switch_feed(2);
+    let overlay = wm.overlay.as_ref().expect("overlay installed");
+    assert_eq!(overlay.telemetry_text(), "– fps");
+}
+
+/// A button held on the bar or a panel while the switch lands on a controlled
+/// source: its release goes to that source, so egui must be told now.
+#[test]
+fn switching_back_to_control_lets_go_of_a_button_held_in_the_window() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2);
+    wm.push_egui_button(egui::PointerButton::Primary, true, egui::pos2(10.0, 10.0));
+    assert!(wm.egui_buttons_down.contains(&true), "setup: the button is held");
+    wm.switch_feed(1);
+    assert!(wm.pointer_captured);
+    assert!(!wm.egui_buttons_down.contains(&true), "the held button is released for egui");
 }

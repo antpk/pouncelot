@@ -34,6 +34,10 @@ pub(crate) fn run_early_commands(args: &[String]) {
 
         #[cfg(feature = "benchmark")]
         {
+            // This branch always exits, so main's own set-up never runs twice.
+            core_pipeline::init_ffmpeg();
+            info!("V4L2 device support registered");
+
             let use_mock = crate::capture_loop::use_mock_capture();
             let target_fps: u32 = args
                 .iter()

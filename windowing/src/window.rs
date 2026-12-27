@@ -356,6 +356,8 @@ pub struct WindowManager {
     /// KVM forwarding was Active when the panel opened and must be restored
     /// when it closes.
     panel_resume_kvm: bool,
+    /// Whether the pointer is confined to the window and hidden for control.
+    pointer_captured: bool,
     /// Ticket 11: replaces actually spawning a new window when set (tests).
     new_window_spawner: Option<Box<dyn Fn(&str)>>,
 }
@@ -478,6 +480,7 @@ impl WindowManager {
             swallow_press_at: None,
             swallow_release: false,
             panel_resume_kvm: false,
+            pointer_captured: false,
         }
     }
 
@@ -563,6 +566,12 @@ impl WindowManager {
                 }
                 LiveChange::ScreenshotDir => {
                     self.config.screenshot_directory = merged.window.screenshot_directory.clone();
+                }
+                LiveChange::FrameRate => {
+                    self.config.show_frame_rate = merged.window.show_frame_rate;
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_show_frame_rate(self.config.show_frame_rate, Instant::now());
+                    }
                 }
                 LiveChange::ToggleWindow(secs) => match Duration::try_from_secs_f64(*secs) {
                     Ok(d) => self.set_toggle_window(d),
@@ -803,8 +812,7 @@ impl WindowManager {
             PanelAction::RestartRequested => self.restart_now(),
             PanelAction::Closed => {
                 self.last_edge_time = Some(Instant::now());
-                if self.panel_resume_kvm {
-                    self.panel_resume_kvm = false;
+                if std::mem::take(&mut self.panel_resume_kvm) && self.can_control() {
                     self.set_kvm_state(KvmState::Active);
                 }
                 // A modal closing invalidates any in-flight clipboard reply.
@@ -1629,21 +1637,7 @@ impl WindowManager {
         let has_manager = self.kvm_manager.is_some();
         let feed_idx = self.active_feed;
         info!("KVM: entering ACTIVE — forwarding enabled (has_manager={}, active_feed={:?})", has_manager, feed_idx);
-        // Capture cursor to window during KVM Active so mouse input reaches target.
-        if let Some(ref window) = self.window {
-            // winit pins a hidden confined pointer to the middle of the window
-            // on Windows, so there it only gets a see-through picture.
-            #[cfg(windows)]
-            {
-                window.set_cursor_visible(true);
-                if let Some(cursor) = &self.blank_cursor {
-                    window.set_cursor(cursor.clone());
-                }
-            }
-            let _ = window.set_cursor_grab(CursorGrabMode::Confined);
-            #[cfg(not(windows))]
-            window.set_cursor_visible(false);
-        }
+        self.capture_pointer();
         // Send ToggleForward(true) to the CH9329 worker thread (from active target).
         // If the channel is full, remember the value for retry in about_to_wait;
         // dropping it would leave the target with forwarding disabled.
@@ -1677,13 +1671,51 @@ impl WindowManager {
         self.update_kvm_connection_status();
     }
 
+    /// Capture cursor to window during KVM Active so mouse input reaches target.
+    fn capture_pointer(&mut self) {
+        self.pointer_captured = true;
+        if let Some(ref window) = self.window {
+            // winit pins a hidden confined pointer to the middle of the window
+            // on Windows, so there it only gets a see-through picture.
+            #[cfg(windows)]
+            {
+                window.set_cursor_visible(true);
+                if let Some(cursor) = &self.blank_cursor {
+                    window.set_cursor(cursor.clone());
+                }
+            }
+            let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+            #[cfg(not(windows))]
+            window.set_cursor_visible(false);
+        }
+    }
+
     /// Release cursor capture — mouse returns to host OS control.
-    fn release_pointer(&self) {
+    fn release_pointer(&mut self) {
+        self.pointer_captured = false;
         if let Some(ref window) = self.window {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             #[cfg(windows)]
             window.set_cursor(winit::window::CursorIcon::Default);
             window.set_cursor_visible(true);
+        }
+    }
+
+    /// Control is kept per source: after a change of source the pointer follows
+    /// the new one's state. While the settings are open nothing is controlled.
+    fn sync_pointer_to_control(&mut self) {
+        if self.settings_panel.is_open() {
+            self.set_kvm_state(KvmState::Passive);
+        }
+        let active = self.kvm_active_state();
+        if active && !self.pointer_captured {
+            // The release of a held button now goes to the source.
+            self.bar_press = BarPress::None;
+            self.release_egui_buttons();
+            self.capture_pointer();
+        }
+        if !active && self.pointer_captured {
+            self.release_pointer();
         }
     }
 
@@ -1749,8 +1781,7 @@ impl WindowManager {
             return false;
         };
         if new_state == KvmState::Active && !self.can_control() {
-            // Nothing to take control of. The pointer may still be hidden from a
-            // source switched away from while controlling: give it back.
+            // Nothing to take control of; make sure the pointer is free.
             self.release_pointer();
             return true;
         }
@@ -2109,6 +2140,9 @@ impl WindowManager {
             self.set_app_list(false, Vec::new(), None);
             self.panel_resume_kvm = false;
             self.hold_gesture.cancel();
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.restart_frame_rate(Instant::now());
+            }
         }
 
         // KVM: rebuild the target list around the new sources. A removed
@@ -2149,6 +2183,7 @@ impl WindowManager {
             }
         }
         // KVM state is per target: the new one may be Passive.
+        self.sync_pointer_to_control();
         self.sync_shortcut_inhibit();
         self.reclaim_pending_release_for_active();
 
@@ -2362,6 +2397,8 @@ impl WindowManager {
         debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, device_index + 1, device_index);
         // A hold was meant for the source it began on.
         self.hold_gesture.cancel();
+        // Closing the settings must not take control of a different computer.
+        self.panel_resume_kvm = false;
 
         // The pending must-deliver flags (ReleaseAll / ReleaseKeys /
         // mouse-button resend) belong to the OLD target: flush them to
@@ -2375,6 +2412,7 @@ impl WindowManager {
             }
         }
         // KVM state is per target: the new one may be Passive.
+        self.sync_pointer_to_control();
         self.sync_shortcut_inhibit();
 
         // Reset mouse tracking for the new target.
@@ -2425,6 +2463,11 @@ impl WindowManager {
             }
         }
         self.latency_tracker.record_transition(now);
+        // The new source counts from zero; show a dash until its first
+        // full second of pictures.
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.restart_frame_rate(now);
+        }
         // Update KVM connection status in overlay for the new target
         self.update_kvm_connection_status();
     }
@@ -2507,6 +2550,7 @@ impl WindowManager {
         if let (Some(counter), Some(ref mut overlay)) = (&self.drop_counter, &mut self.overlay) {
             // Read current drop count and reset for next measurement window
             let drops = counter.swap(0, Ordering::Relaxed);
+            overlay.add_replaced_frames(drops);
             // Show yellow border when more than 5 frames dropped in the last second
             // (at 60fps, this means >8% frame loss - clearly unstable)
             if drops > 5 {
@@ -2858,7 +2902,9 @@ impl WindowAppHandler {
         self.wm.sync_shortcut_inhibit();
         self.wm.window = Some(window);
         self.wm.renderer = Some(renderer);
-        self.wm.overlay = Some(crate::overlay::Overlay::default());
+        let mut overlay = crate::overlay::Overlay::default();
+        overlay.set_show_frame_rate(self.wm.config.show_frame_rate, Instant::now());
+        self.wm.overlay = Some(overlay);
         self.wm.visible = true;
 
         info!("Renderer initialized successfully - window visible, surface configured");
@@ -4465,6 +4511,12 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
 
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
+
+        // Before the generation is read below, so a new frame-rate text
+        // gives exactly one redraw.
+        if let Some(overlay) = self.wm.overlay.as_mut() {
+            overlay.tick_frame_rate(Instant::now());
+        }
 
         // Throttled overlay repaint scheduling: while a timed overlay element
         // is live (OSD fade, feedback flash, KVM toggle), request redraws at

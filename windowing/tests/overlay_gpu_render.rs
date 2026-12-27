@@ -1333,6 +1333,47 @@ fn source_notice_reaches_pixels() {
     assert_eq!(bright_pixels(&data, 0, 0, W / 2, H), 0, "only in the corner");
 }
 
+/// The frame-rate strip with the network and KVM pills stacked above it,
+/// bottom-left. Writes `frame-rate.png` when `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn frame_rate_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping frame rate GPU render test");
+        return;
+    };
+    let scene = |show_frame_rate: bool| {
+        let mut overlay = Overlay::default();
+        let now = std::time::Instant::now();
+        if show_frame_rate {
+            overlay.set_show_frame_rate(true, now);
+            overlay.record_frames(60);
+            overlay.tick_frame_rate(now + Duration::from_secs(1));
+        }
+        overlay.set_network_status(Some(NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 }));
+        overlay.backdate_network_animations(Duration::from_secs(1));
+        overlay.set_kvm_connection_status("Disconnected".to_string());
+        overlay
+    };
+    let data = render(&device, &queue, &scene(true));
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("frame-rate.png"), &data, W, H);
+    }
+    let without = render(&device, &queue, &scene(false));
+    // Bottom-left region holding the strip and both pills; the frame-rate
+    // strip must be visible, not just the pills shifting up.
+    let bottom_left = |data: &[u8]| -> Vec<u8> {
+        let y0 = (H - 200) * W * 4;
+        data[y0 as usize..].to_vec()
+    };
+    assert_ne!(
+        bottom_left(&data),
+        bottom_left(&without),
+        "the frame-rate strip produced no visible change"
+    );
+}
+
 /// The countdown of a hold, the hint after a tap and the control notices.
 /// Writes one PNG each when `OVERLAY_SNAPSHOT_DIR` is set.
 #[test]

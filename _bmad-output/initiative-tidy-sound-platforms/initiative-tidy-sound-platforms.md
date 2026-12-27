@@ -59,6 +59,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T3 | `refactor/split-window` | 7.3 | Welcome page, clipboard and, as the owner agreed, pointer and key forwarding are out of `window.rs` |
 | T4 | `refactor/source-errors` | 7.4, 7.5 | VNC, SPICE and RDP do not depend on `ffmpeg-next` |
 | T5 | `refactor/small-cleanups` | 4.1, 4.2, 4.5, 4.7 | One `timer_precision.rs`; no unused telemetry call; the mouse pointer always comes back; FFmpeg errors are logged with their text |
+| T5c | `fix/control-and-fps` | 4.8 to 4.12 | Holding Right Ctrl is one press; the pointer comes back after a source switch and after the settings close; `--benchmark` errors have their text; the frame rate can be switched on |
 | T5b | `refactor/fewer-tests` | 4.6 | The owner has seen the list, the agreed tests are gone, and no behaviour lost its only test |
 | T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6 | Crates are in `crates/`, leftovers are gone, all three systems build |
 | T6b | `refactor/source-folders` | 2.7 | The sources of `windowing` and `cli_interface` are in folders, one level deep; same tests, same behaviour |
@@ -152,6 +153,12 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
   - After T1 to T5, because those moves need the tests as a safety net; before T7, so that the updates have fewer tests to repair.
   - Also look at the 60 ignored tests: which ones still get run by anyone?
 - 4.7 Bug found by T4: FFmpeg errors are logged without their text (`CaptureThread ERROR (#1): ` and then nothing). `ffmpeg::Error` prints from a table that only `ffmpeg_next::init()` fills, and Pouncelot never calls that; `init_ffmpeg()` in `core_pipeline/src/lib.rs` only registers the devices. First check what else `init()` would do and whether filling only the table is enough. A test that shows the empty text, then the fix, in its own commit. **Done 2026-12-27.**
+- 4.8 to 4.12 were added by the owner on 2026-12-27 as thread T5c, after T5 and before T5b. For each bug first a test that fails because of it, then the fix.
+- 4.8 Bug: holding Right Ctrl down counts as pressing it three times, because `handle_keyboard_input` does not look at `event.repeat`. **Done 2026-12-27: not a bug, `event.repeat` is checked before the gestures.**
+- 4.9 Bug: the pointer stays hidden (a) when `feed N` switches to a source that cannot be controlled, and (b) when closing the settings takes control again without asking `can_control()`. Check every other place that sets Active directly. Every press still gets its release, at the source it was sent to. **Done 2026-12-27.**
+- 4.10 Bug: `--benchmark` runs before `init_ffmpeg()`, so its devices are not registered and its errors have no text. The other early commands stay as fast and quiet as now. **Done 2026-12-27.**
+- 4.11 New: a switch "Show frame rate" in the settings, off by default. It counts new pictures from the active source per second, not redraws, and uses the telemetry strip, which has no writer since T5. On: at most about one extra redraw per second. Off: nothing changes. **Done 2026-12-27.**
+- 4.12 `second_save_before_restart_remaps_against_the_running_order` failed once on GitHub's Mac. Find out whether saving twice can really go wrong; fix that, or make the test sturdier and let it say which step failed. **Done 2026-12-27: saving twice is safe, the race was in the test.**
 
 ## Step 5: Sound
 
