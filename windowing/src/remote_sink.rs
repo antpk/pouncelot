@@ -647,15 +647,23 @@ mod tests {
         assert_eq!(sink.set_forwarding(false), Ok(true));
     }
 
+    /// Matrix row *Unmapped key* and row K5: a key with no code in the
+    /// dialect sends nothing — `Ok(false)`, nothing queued — and its
+    /// release has nothing to settle. F25 exists in winit but the keysym
+    /// table stops at F24 (vnc_keysym notes); F13 has no set 1 make code.
     #[test]
     fn unmapped_keys_send_nothing() {
-        // Matrix row *Unmapped key*: nothing sent, Ok(false), no error.
-        let (mut sink, mut rx) = live_sink();
-        // F25 exists in winit but the table stops at F24 (vnc_keysym notes).
-        assert_eq!(sink.key_down(KeyCode::F25, 0), Ok(false));
-        assert!(rx.try_recv().is_err(), "an unmapped key must not queue anything");
-        // Release of a key that was never pressed: nothing to release.
-        assert_eq!(sink.key_up(KeyCode::F25, 0), Ok(true));
+        let (spice_sink, spice_rx, ..) = live_spice_sink(PointerMode::Absolute);
+        for (name, (mut sink, mut rx), key) in [
+            ("vnc", live_sink(), KeyCode::F25),
+            ("spice", (spice_sink, spice_rx), KeyCode::F13),
+        ] {
+            assert_eq!(sink.key_down(key, 0), Ok(false), "{name}: an unmapped key is refused");
+            assert!(rx.try_recv().is_err(), "{name}: an unmapped key must not queue anything");
+            // Release of a key that was never pressed: nothing to release.
+            assert_eq!(sink.key_up(key, 0), Ok(true), "{name}: the release settles");
+            assert!(rx.try_recv().is_err(), "{name}: nothing to settle after the release");
+        }
     }
 
     #[test]
@@ -1023,35 +1031,42 @@ mod tests {
         assert_eq!(sink.queue_load(), Some((0, 64)));
     }
 
+    /// Matrix row *Auto-repeat* and row K6: key_down twice without key_up
+    /// → one KeyEvent down on the wire (the guest repeats); the release
+    /// goes out once and the guard is free for the next press. The guard
+    /// resets on a new connection (see the next test).
     #[test]
     fn auto_repeat_sends_one_press() {
-        // Matrix row *Auto-repeat*: key_down twice without key_up → one
-        // KeyEvent down on the wire; the guard resets on a new connection
-        // (see the next test).
-        let (mut sink, mut rx) = live_sink();
-        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
-        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true), "the repeat is accepted");
-        let mut got = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            got.push(msg);
-        }
-        assert_eq!(got, vec![RemoteInput::Key { code: 0x61, down: true }]);
+        let (spice_sink, spice_rx, ..) = live_spice_sink(PointerMode::Absolute);
+        for (name, (mut sink, mut rx), code) in [
+            ("vnc", live_sink(), 0x61),
+            ("spice", (spice_sink, spice_rx), 0x1e),
+        ] {
+            assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true), "{name}: the press is accepted");
+            assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true), "{name}: the repeat is accepted");
+            let mut got = Vec::new();
+            while let Ok(msg) = rx.try_recv() {
+                got.push(msg);
+            }
+            assert_eq!(got, vec![RemoteInput::Key { code, down: true }], "{name}: one press on the wire");
 
-        // The release goes out once, and the guard is free for the next
-        // press.
-        assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true));
-        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
-        let mut got = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            got.push(msg);
+            // The release goes out once, and the guard is free for the next
+            // press.
+            assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true), "{name}: the release");
+            assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true), "{name}: the next press");
+            let mut got = Vec::new();
+            while let Ok(msg) = rx.try_recv() {
+                got.push(msg);
+            }
+            assert_eq!(
+                got,
+                vec![
+                    RemoteInput::Key { code, down: false },
+                    RemoteInput::Key { code, down: true },
+                ],
+                "{name}: up then down"
+            );
         }
-        assert_eq!(
-            got,
-            vec![
-                RemoteInput::Key { code: 0x61, down: false },
-                RemoteInput::Key { code: 0x61, down: true },
-            ]
-        );
     }
 
     #[test]
@@ -1112,27 +1127,32 @@ mod tests {
         assert!(!sink.same_channel(&other));
     }
 
+    /// Row R5 in both dialects: release-all — a held key and button are all
+    /// released, the local state clears, and nothing stays owed; a press
+    /// after it is a fresh edge.
     #[test]
     fn release_all_clears_the_local_state() {
-        let (mut sink, mut rx) = live_sink();
-        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
-        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
-        assert_eq!(sink.release_all(), Ok(true));
-        // Drain the press and the mask report, then ReleaseAll is next.
-        let _ = rx.try_recv();
-        let _ = rx.try_recv();
-        match rx.try_recv().expect("release_all") {
-            RemoteInput::ReleaseAll => {}
-            other => panic!("expected ReleaseAll, got {other:?}"),
-        }
-        // The owed key is settled and the mask is back to 0.
-        assert_eq!(sink.release_keys(), Ok(true));
-        assert!(rx.try_recv().is_err(), "nothing owed after release_all");
-        // A press after release_all is a fresh edge.
-        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
-        match rx.try_recv().expect("fresh press") {
-            RemoteInput::Buttons { rfb_mask, .. } => assert_eq!(rfb_mask, 0x01),
-            other => panic!("expected Buttons, got {other:?}"),
+        let (spice_sink, spice_rx, ..) = live_spice_sink(PointerMode::Relative);
+        for (name, (mut sink, mut rx)) in [("vnc", live_sink()), ("spice", (spice_sink, spice_rx))] {
+            assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true), "{name}: the press");
+            assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true), "{name}: the button report");
+            assert_eq!(sink.release_all(), Ok(true), "{name}: release_all");
+            // Drain the press and the mask report, then ReleaseAll is next.
+            let _ = rx.try_recv();
+            let _ = rx.try_recv();
+            match rx.try_recv().expect("release_all") {
+                RemoteInput::ReleaseAll => {}
+                other => panic!("{name}: expected ReleaseAll, got {other:?}"),
+            }
+            // The owed key is settled and the mask is back to 0.
+            assert_eq!(sink.release_keys(), Ok(true), "{name}: the owed key settles");
+            assert!(rx.try_recv().is_err(), "{name}: nothing owed after release_all");
+            // A press after release_all is a fresh edge.
+            assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true), "{name}: the fresh press");
+            match rx.try_recv().expect("fresh press") {
+                RemoteInput::Buttons { rfb_mask, .. } => assert_eq!(rfb_mask, 0x01, "{name}: the fresh mask"),
+                other => panic!("{name}: expected Buttons, got {other:?}"),
+            }
         }
     }
 
@@ -1173,44 +1193,6 @@ mod tests {
         assert_eq!(
             rx.try_recv().expect("press with text"),
             RemoteInput::Key { code: 0x1e, down: true }
-        );
-    }
-
-    /// Row K5: F13 has no set 1 make code — nothing sent, `Ok(false)`.
-    #[test]
-    fn spice_k5_unmapped_keys_send_nothing() {
-        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Absolute);
-        assert_eq!(sink.key_down(KeyCode::F13, 0), Ok(false));
-        assert!(rx.try_recv().is_err(), "an unmapped key must not queue anything");
-        // Its release has nothing to settle.
-        assert_eq!(sink.key_up(KeyCode::F13, 0), Ok(true));
-        assert!(rx.try_recv().is_err());
-    }
-
-    /// Row K6: auto-repeat — the held key presses once (the guest repeats);
-    /// the release goes out once and the guard frees for the next press.
-    #[test]
-    fn spice_k6_auto_repeat_is_dropped() {
-        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Absolute);
-        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
-        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true), "the repeat is accepted");
-        let mut got = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            got.push(msg);
-        }
-        assert_eq!(got, vec![RemoteInput::Key { code: 0x1e, down: true }]);
-        assert_eq!(sink.key_up(KeyCode::KeyA, 0), Ok(true));
-        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
-        let mut got = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            got.push(msg);
-        }
-        assert_eq!(
-            got,
-            vec![
-                RemoteInput::Key { code: 0x1e, down: false },
-                RemoteInput::Key { code: 0x1e, down: true },
-            ]
         );
     }
 
@@ -1415,28 +1397,5 @@ mod tests {
         assert_eq!(sink2.send_mouse_report(0x01, 0, 0, 0), Err(SinkError::Disconnected));
         // Motion-only report offline: dropped, no latch.
         assert_eq!(sink2.send_mouse_report(0x00, 3, 4, 0), Ok(true));
-    }
-
-    /// Row R5: release-all — a held key and button are all released, the
-    /// local state clears, and nothing stays owed.
-    #[test]
-    fn spice_r5_release_all() {
-        let (mut sink, mut rx, _slot, _gen) = live_spice_sink(PointerMode::Relative);
-        assert_eq!(sink.key_down(KeyCode::KeyA, 0), Ok(true));
-        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
-        assert_eq!(sink.release_all(), Ok(true));
-        // Drain the press and the mask report, then ReleaseAll is next.
-        let _ = rx.try_recv();
-        let _ = rx.try_recv();
-        match rx.try_recv().expect("release_all") {
-            RemoteInput::ReleaseAll => {}
-            other => panic!("expected ReleaseAll, got {other:?}"),
-        }
-        // The owed key is settled and the mask is back to 0.
-        assert_eq!(sink.release_keys(), Ok(true));
-        assert!(rx.try_recv().is_err(), "nothing owed after release_all");
-        // A press after release_all is a fresh edge.
-        assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true));
-        assert!(matches!(rx.try_recv(), Ok(RemoteInput::Buttons { rfb_mask: 0x01, .. })));
     }
 }

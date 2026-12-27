@@ -53,7 +53,7 @@ context:
 - [x] `windowing/tests/*.rs` -- listed entries
 - [x] `windowing/src/{settings_panel,source_editor,remote_editor,spice_editor,sources_list}.rs` -- listed entries
 - [x] `windowing/src/{overlay,network_status,renderer,gamestream_sink}.rs` -- listed entries
-- [ ] `windowing/src/{remote_sink,kvm_manager}.rs` -- protected merges
+- [x] `windowing/src/{remote_sink,kvm_manager}.rs` -- protected merges
 - [ ] `windowing/src/{app_menu,card_modes,clipboard,clipboard_flow_tests}.rs` -- listed entries
 - [ ] `windowing/src/{cursor_dot,feed_menu,frame_rate_tests,input}.rs` -- listed merges
 - [ ] `windowing/src/{new_window,video_rect,welcome}.rs` -- listed merges
