@@ -1709,6 +1709,9 @@ impl WindowManager {
         }
         let active = self.kvm_active_state();
         if active && !self.pointer_captured {
+            // The release of a held button now goes to the source.
+            self.bar_press = BarPress::None;
+            self.release_egui_buttons();
             self.capture_pointer();
         }
         if !active && self.pointer_captured {

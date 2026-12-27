@@ -5097,3 +5097,16 @@ fn switching_feed_restarts_the_frame_rate_display() {
     let overlay = wm.overlay.as_ref().expect("overlay installed");
     assert_eq!(overlay.telemetry_text(), "– fps");
 }
+
+/// A button held on the bar or a panel while the switch lands on a controlled
+/// source: its release goes to that source, so egui must be told now.
+#[test]
+fn switching_back_to_control_lets_go_of_a_button_held_in_the_window() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2);
+    wm.push_egui_button(egui::PointerButton::Primary, true, egui::pos2(10.0, 10.0));
+    assert!(wm.egui_buttons_down.contains(&true), "setup: the button is held");
+    wm.switch_feed(1);
+    assert!(wm.pointer_captured);
+    assert!(!wm.egui_buttons_down.contains(&true), "the held button is released for egui");
+}

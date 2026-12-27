@@ -2895,13 +2895,17 @@ mod tests {
         // pill, then the KVM pill.
         assert!(strip_pos.y > net_pos.y, "the strip must be below the network pill: {texts:?}");
         assert!(net_pos.y > kvm_pos.y, "the network pill must be below the KVM pill: {texts:?}");
-        // No vertical overlap, including the strip's padding: the network
-        // text must clear the strip's text AND its top padding.
+        // The boxes must not overlap, so each text counts with its padding.
+        let net_pad = pill_padding(viewport, NETWORK_PILL_TEXT_SIZE).y;
+        let kvm_pad = pill_padding(viewport, PILL_TEXT_SIZE).y;
         assert!(
-            bottom(net_pos, net_size) < strip_pos.y - TELEMETRY_PAD_Y * s,
+            bottom(net_pos, net_size) + net_pad < strip_pos.y - TELEMETRY_PAD_Y * s,
             "the network pill overlaps the frame-rate strip: {texts:?}"
         );
-        assert!(net_pos.y > bottom(kvm_pos, kvm_size), "the network pill overlaps the KVM pill: {texts:?}");
+        assert!(
+            bottom(kvm_pos, kvm_size) + kvm_pad < net_pos.y - net_pad,
+            "the network pill overlaps the KVM pill: {texts:?}"
+        );
         assert!(strip_size.y > 0.0 && net_size.y > 0.0 && kvm_size.y > 0.0, "empty text shape: {texts:?}");
     }
 
