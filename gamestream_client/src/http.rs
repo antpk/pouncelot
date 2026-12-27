@@ -620,7 +620,8 @@ mod tests {
         for (name, pin, port, want) in rows {
             let req = PairRequest {
                 path: "/servercertificate",
-                query: Some("uniqueid=abc"),
+                // Only the accepted request carries a query.
+                query: (want == "Ok").then_some("uniqueid=abc"),
                 use_https: true,
                 unverified_cert_pem: pin.as_deref(),
                 timeout: TIMEOUT,
