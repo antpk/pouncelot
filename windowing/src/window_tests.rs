@@ -5121,3 +5121,189 @@ fn switching_back_to_control_lets_go_of_a_button_held_in_the_window() {
     assert!(wm.pointer_captured);
     assert!(!wm.egui_buttons_down.contains(&true), "the held button is released for egui");
 }
+
+// --- Headroom, removed-target releases and the pointer on a list change ---
+
+/// Mouse motion is best-effort: while the CH9329 channel is half full it
+/// must wait for headroom — must-deliver commands (key releases,
+/// ReleaseAll) need room — but `force` (motion ordered before a button
+/// report) bypasses the gate and must not lose the delta either.
+#[test]
+fn mouse_motion_waits_for_room_but_force_pushes_through() {
+    // Capacity 8, half filled: the four fillers leave no room for the
+    // best-effort motion.
+    let (tx, rx) = crossbeam_channel::bounded(8);
+    let filler = || input_forwarder::CH9329Message {
+        id: 0,
+        command: input_forwarder::Command::ReleaseKeys,
+    };
+    for _ in 0..4 {
+        tx.try_send(filler()).expect("filler send");
+    }
+    let mut wm = wm_with_devices(1);
+    wire_ch9329(&mut wm, tx);
+    assert_eq!(rx.len(), 4, "the channel starts half full");
+
+    wm.kvm_pending_mouse_dx = 5;
+    wm.flush_kvm_mouse(false);
+    assert_eq!(rx.len(), 4, "a half-full channel defers best-effort motion");
+    assert_eq!(wm.kvm_pending_mouse_dx, 5, "the deferred motion stays pending");
+
+    wm.flush_kvm_mouse(true);
+    assert_eq!(rx.len(), 5, "force sends the motion despite the half-full channel");
+    // The four fillers are still ahead in the queue; the forced report is last.
+    for _ in 0..4 {
+        let filler = rx.try_recv().expect("filler message");
+        assert!(matches!(filler.command, input_forwarder::Command::ReleaseKeys));
+    }
+    match rx.try_recv() {
+        Ok(msg) => assert!(
+            matches!(
+                msg.command,
+                input_forwarder::Command::SendMouse { buttons: 0, dx: 5, dy: 0, wheel: 0 }
+            ),
+            "the forced report carries the pending delta: {:?}",
+            msg.command
+        ),
+        Err(e) => panic!("expected the forced SendMouse: {:?}", e),
+    }
+    assert_eq!(wm.kvm_pending_mouse_dx, 0, "the sent motion is no longer pending");
+}
+
+/// A source removed from the list lets go of its keys: the removed target's
+/// sink gets a ReleaseAll. When that channel is Full the release is kept in
+/// pending_old_target_releases and the retry delivers it.
+///
+/// Control stays per source: the tests switch to the other feed first, so
+/// the list change has no busy flush of its own and the only call to the
+/// removed sink is the removed-target release under test.
+#[test]
+fn a_removed_source_lets_go_of_its_keys() {
+    // Case 1: the removed source's sink gets its ReleaseAll.
+    let (mut wm, sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2); // B active; A keeps its control state in the background
+    sink_a.take(); // the switch's flush release is not the test's
+
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+    }));
+    assert_eq!(
+        sink_a.take(),
+        vec![Call::ReleaseAll],
+        "the removed source is released exactly once"
+    );
+
+    // Case 2: the channel is Full — one entry waits in the pending list and
+    // the retry delivers it.
+    let (mut wm, sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2);
+    sink_a.take();
+    sink_a.fail_next(SinkError::Full);
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+    }));
+    assert_eq!(
+        wm.pending_old_target_releases.len(),
+        1,
+        "the refused release waits for retry instead of being dropped"
+    );
+    wm.retry_pending_kvm_must_deliver();
+    assert!(wm.pending_old_target_releases.is_empty(), "the retry delivered the release");
+    assert!(
+        sink_a.take().contains(&Call::ReleaseAll),
+        "the retry delivers the removed source's ReleaseAll"
+    );
+}
+
+/// The KVM block `KvmManager::with_sinks` built feed 1's target with. A
+/// device carrying this block matches that target's connection kind, so a
+/// live list change carries the target over instead of rebuilding it.
+fn b_kvm() -> pouncelot_config::KvmConfig {
+    pouncelot_config::KvmConfig {
+        enabled: true,
+        serial_port: Some("test-sink-1".to_string()),
+        baud_rate: 9_600,
+        ..pouncelot_config::KvmConfig::default()
+    }
+}
+
+/// Like [`wm_two_targets_control_on_first`], but feed 1's device carries
+/// [`b_kvm`], so the list changes below land on a carried-over B that keeps
+/// its control state instead of a rebuilt one.
+fn wm_two_targets_kvm_named() -> (WindowManager, RecordingSink, RecordingSink) {
+    let (sink_a, sink_b) = (RecordingSink::default(), RecordingSink::default());
+    let mut wm = WindowManager::new(
+        WindowConfig::default(),
+        AppConfig::default(),
+        device_manager::YuvColorRange::default(),
+        0.0,
+        1.0,
+        2,
+    );
+    wm.set_kvm_manager(KvmManager::with_sinks(vec![
+        Box::new(sink_a.clone()),
+        Box::new(sink_b.clone()),
+    ]));
+    let mut cfg = two_source_config();
+    cfg.devices[1].kvm = Some(b_kvm());
+    wm.set_app_config(cfg);
+    wm.set_device_names(vec!["A".into(), "B".into()]);
+    wm.set_kvm_state(KvmState::Active);
+    assert!(wm.pointer_captured, "control is on: the pointer must be captured");
+    sink_a.take();
+    sink_b.take();
+    (wm, sink_a, sink_b)
+}
+
+/// A source-list change that lands on another source: the pointer follows
+/// the NEW active source's control state (KVM state is per target), and the
+/// open settings panel always wins over the state.
+#[test]
+fn a_changed_list_lands_the_pointer_on_the_new_sources_control() {
+    // Case 1: B has control on (state Active) and the settings are closed —
+    // the pointer is captured for the source the list lands on.
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_kvm_named();
+    wm.switch_feed(2); // B is active and Passive: the pointer is released
+    assert!(!wm.pointer_captured);
+    set_kvm(&mut wm, true); // B's control state is Active (manager only)
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+        c.devices[0].kvm = Some(b_kvm());
+    }));
+    assert!(
+        wm.pointer_captured,
+        "the list lands on a controlled source: the pointer is captured"
+    );
+
+    // Case 2: B has control on but the settings panel is open — nothing is
+    // controlled while the panel is open, so the pointer is not captured.
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_kvm_named();
+    wm.open_settings_panel(Section::Sources); // pauses A's control, frees the pointer
+    wm.switch_feed(2); // B becomes active
+    wm.set_kvm_state(KvmState::Active); // B takes control — even while the panel is open
+    assert!(wm.pointer_captured, "setup: control captures the pointer");
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+        c.devices[0].kvm = Some(b_kvm());
+    }));
+    assert!(
+        !wm.pointer_captured,
+        "the open settings panel wins: the pointer is not captured"
+    );
+    assert_eq!(
+        wm.get_kvm_state(),
+        KvmState::Passive,
+        "the open panel forces the landed source Passive"
+    );
+
+    // Case 3: A had control on and B has not — the pointer is freed.
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_kvm_named();
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+        c.devices[0].kvm = Some(b_kvm());
+    }));
+    assert!(
+        !wm.pointer_captured,
+        "the pointer does not outlive the controlled source it was captured for"
+    );
+}
