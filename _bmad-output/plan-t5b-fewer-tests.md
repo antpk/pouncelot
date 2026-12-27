@@ -3,7 +3,7 @@ title: 'T5b: fewer tests (item 4.6, part 2)'
 type: refactor
 ticket: ''
 created: '2026-12-27'
-status: in-review
+status: built
 baseline_revision: 'ce50d52'
 route: full
 route_source: auto
@@ -108,3 +108,5 @@ Adv = adversarial, Gap = verification gap (both Gemini Helium high), Edge = edge
 **Commands:**
 - `CARGO_TARGET_DIR=target/host cargo test -p <crate> -- --test-threads=1` -- after each task, all pass
 - `CARGO_TARGET_DIR=target/host cargo test --workspace -- --list` -- name comparison at the end
+
+Results 2026-12-27: the `make ci-local` steps in `pouncelot-build-public` (1,783 passed, 0 failed, 57 ignored), `make check-windows` and `make check-macos` passed.
