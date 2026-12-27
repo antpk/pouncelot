@@ -400,6 +400,4 @@ mod tests {
         let sink = GameStreamSink::new();
         assert!(!sink.send_key(KeyCode::NumpadComma, 3, 0));
     }
-
-
 }
