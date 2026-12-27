@@ -90,75 +90,35 @@ fn cycle_out_of_range_active_feed_is_clamped() {
 }
 
 #[test]
-fn test_clamp_to_i8_with_remainder_zero() {
-    let (clamped, remainder) = clamp_to_i8_with_remainder(0);
-    assert_eq!(clamped, 0);
-    assert_eq!(remainder, 0);
-}
-
-#[test]
-fn test_clamp_to_i8_with_remainder_within_range() {
-    let (clamped, remainder) = clamp_to_i8_with_remainder(50);
-    assert_eq!(clamped, 50);
-    assert_eq!(remainder, 0);
-
-    let (clamped, remainder) = clamp_to_i8_with_remainder(-50);
-    assert_eq!(clamped, -50);
-    assert_eq!(remainder, 0);
-}
-
-#[test]
-fn test_clamp_to_i8_with_remainder_positive_overflow() {
-    // 200 exceeds MAX (127) by 73
-    let (clamped, remainder) = clamp_to_i8_with_remainder(200);
-    assert_eq!(clamped, 127);
-    assert_eq!(remainder, 73);
-
-    // 128 is just over the boundary
-    let (clamped, remainder) = clamp_to_i8_with_remainder(128);
-    assert_eq!(clamped, 127);
-    assert_eq!(remainder, 1);
-
-    // 255 exceeds by 128
-    let (clamped, remainder) = clamp_to_i8_with_remainder(255);
-    assert_eq!(clamped, 127);
-    assert_eq!(remainder, 128);
-}
-
-#[test]
-fn test_clamp_to_i8_with_remainder_negative_overflow() {
-    // -200 exceeds MIN (-127) by -73
-    let (clamped, remainder) = clamp_to_i8_with_remainder(-200);
-    assert_eq!(clamped, -127);
-    assert_eq!(remainder, -73);
-
-    // -129 is just under the boundary
-    let (clamped, remainder) = clamp_to_i8_with_remainder(-129);
-    assert_eq!(clamped, -127);
-    assert_eq!(remainder, -2);
-
-    // -256 exceeds by -129
-    let (clamped, remainder) = clamp_to_i8_with_remainder(-256);
-    assert_eq!(clamped, -127);
-    assert_eq!(remainder, -129);
-}
-
-#[test]
-fn test_clamp_to_i8_with_remainder_at_boundaries() {
-    // Exactly at MAX
-    let (clamped, remainder) = clamp_to_i8_with_remainder(127);
-    assert_eq!(clamped, 127);
-    assert_eq!(remainder, 0);
-
-    // Exactly at MIN
-    let (clamped, remainder) = clamp_to_i8_with_remainder(-127);
-    assert_eq!(clamped, -127);
-    assert_eq!(remainder, 0);
-
-    // One below MIN: clamps to MIN, remainder carries the overflow
-    let (clamped, remainder) = clamp_to_i8_with_remainder(-128);
-    assert_eq!(clamped, -127);
-    assert_eq!(remainder, -1);
+fn test_clamp_to_i8_with_remainder() {
+    // Rows: (name, input, expected clamped, expected remainder). CH9329
+    // relative deltas are symmetric: -127..=127, not the full i8 range.
+    let cases: &[(&str, i32, i8, i32)] = &[
+        ("zero", 0, 0, 0),
+        ("within range 50", 50, 50, 0),
+        ("within range -50", -50, -50, 0),
+        // 200 exceeds MAX (127) by 73.
+        ("positive overflow 200", 200, 127, 73),
+        // 128 is just over the boundary.
+        ("just over positive boundary 128", 128, 127, 1),
+        // 255 exceeds by 128.
+        ("positive overflow 255", 255, 127, 128),
+        // -200 exceeds MIN (-127) by -73.
+        ("negative overflow -200", -200, -127, -73),
+        // -129 is just under the boundary.
+        ("just under negative boundary -129", -129, -127, -2),
+        // -256 exceeds by -129.
+        ("negative overflow -256", -256, -127, -129),
+        ("exactly at max 127", 127, 127, 0),
+        ("exactly at min -127", -127, -127, 0),
+        // One below MIN: clamps to MIN, remainder carries the overflow.
+        ("one below min -128", -128, -127, -1),
+    ];
+    for &(name, input, expect_clamped, expect_remainder) in cases {
+        let (clamped, remainder) = clamp_to_i8_with_remainder(input);
+        assert_eq!(clamped, expect_clamped, "{}: clamped value", name);
+        assert_eq!(remainder, expect_remainder, "{}: remainder", name);
+    }
 }
 
 fn wm_with_devices(n: usize) -> WindowManager {
@@ -1326,123 +1286,31 @@ fn test_wheel_during_pending_button_delivered_after_button() {
 }
 
 #[test]
-fn test_mouse_coalescing_remainder_carry() {
-    // Simulate accumulating a large delta over multiple events.
-    // First event: accumulate 200px rightward.
-    let mut pending_dx: i32 = 200;
-    
-    // First send attempt: clamp to 127, carry 73.
-    let (dx1, remainder1) = clamp_to_i8_with_remainder(pending_dx);
-    assert_eq!(dx1, 127);
-    assert_eq!(remainder1, 73);
-    
-    // Carry the remainder back for the next send.
-    pending_dx = remainder1;
-    
-    // Second send attempt: send the remaining 73.
-    let (dx2, remainder2) = clamp_to_i8_with_remainder(pending_dx);
-    assert_eq!(dx2, 73);
-    assert_eq!(remainder2, 0);
-    
-    // Total sent: 127 + 73 = 200 ✓
-    assert_eq!(dx1 as i32 + dx2 as i32, 200);
-}
-
-#[test]
-fn test_mouse_coalescing_multiple_clamped_sends() {
-    // Simulate a very large delta requiring multiple sends.
-    let mut pending_dx: i32 = 400;
-    let mut total_sent: i32 = 0;
-    
-    // First send: 127, carry 273.
-    let (dx1, rem1) = clamp_to_i8_with_remainder(pending_dx);
-    pending_dx = rem1;
-    total_sent += dx1 as i32;
-    
-    // Second send: 127, carry 146.
-    let (dx2, rem2) = clamp_to_i8_with_remainder(pending_dx);
-    pending_dx = rem2;
-    total_sent += dx2 as i32;
-    
-    // Third send: 127, carry 19.
-    let (dx3, rem3) = clamp_to_i8_with_remainder(pending_dx);
-    pending_dx = rem3;
-    total_sent += dx3 as i32;
-    
-    // Fourth send: 19, done.
-    let (dx4, rem4) = clamp_to_i8_with_remainder(pending_dx);
-    pending_dx = rem4;
-    total_sent += dx4 as i32;
-    
-    // Verify all sent correctly
-    assert_eq!(total_sent, 400);
-    assert_eq!(pending_dx, 0);
-    assert_eq!(dx1, 127);
-    assert_eq!(dx2, 127);
-    assert_eq!(dx3, 127);
-    assert_eq!(dx4, 19);
-}
-
-#[test]
-fn test_mouse_coalescing_negative_delta() {
-    // Simulate accumulating a large negative delta. CH9329 relative
-    // deltas are symmetric, so each step clamps at -127, never -128.
-    let mut pending_dx: i32 = -300;
-    
-    // First send: -127, carry -173.
-    let (dx1, rem1) = clamp_to_i8_with_remainder(pending_dx);
-    assert_eq!(dx1, -127);
-    assert_eq!(rem1, -173);
-    
-    pending_dx = rem1;
-    
-    // Second send: -127, carry -46.
-    let (dx2, rem2) = clamp_to_i8_with_remainder(pending_dx);
-    assert_eq!(dx2, -127);
-    assert_eq!(rem2, -46);
-    
-    pending_dx = rem2;
-    
-    // Third send: -46, done.
-    let (dx3, rem3) = clamp_to_i8_with_remainder(pending_dx);
-    assert_eq!(dx3, -46);
-    assert_eq!(rem3, 0);
-    
-    // Verify total
-    assert_eq!(dx1 as i32 + dx2 as i32 + dx3 as i32, -300);
-}
-
-#[test]
-fn test_next_mouse_report_zero_returns_none() {
-    assert_eq!(next_mouse_report(0, 0), None);
-}
-
-#[test]
-fn test_next_mouse_report_small_values_pass_through() {
-    assert_eq!(next_mouse_report(10, -20), Some((10, -20, 0, 0)));
-}
-
-#[test]
-fn test_next_mouse_report_positive_overflow_carries_remainder() {
-    // 300 sends 127 now, carries 173 for the next flush.
-    assert_eq!(next_mouse_report(300, 0), Some((127, 0, 173, 0)));
-    // One past the boundary: sends 127, carries 1.
-    assert_eq!(next_mouse_report(128, 0), Some((127, 0, 1, 0)));
-}
-
-#[test]
-fn test_next_mouse_report_negative_overflow_carries_remainder() {
-    // -300 sends -127 now, carries -173 for the next flush (CH9329
-    // relative deltas are symmetric: the floor is -127, not -128).
-    assert_eq!(next_mouse_report(0, -300), Some((0, -127, 0, -173)));
-    // One past the negative boundary: sends -127, carries -2.
-    assert_eq!(next_mouse_report(0, -129), Some((0, -127, 0, -2)));
-}
-
-#[test]
-fn test_next_mouse_report_mixed_axes() {
-    // Both axes overflow independently.
-    assert_eq!(next_mouse_report(200, -200), Some((127, -127, 73, -73)));
+fn test_next_mouse_report() {
+    // Rows: (name, pending dx, pending dy, expected report).
+    let cases: &[(&str, i32, i32, Option<(i8, i8, i32, i32)>)] = &[
+        ("zero returns None", 0, 0, None),
+        ("small values pass through", 10, -20, Some((10, -20, 0, 0))),
+        // 300 sends 127 now, carries 173 for the next flush.
+        ("positive overflow 300", 300, 0, Some((127, 0, 173, 0))),
+        // One past the boundary: sends 127, carries 1.
+        ("just over positive boundary 128", 128, 0, Some((127, 0, 1, 0))),
+        // -300 sends -127 now, carries -173 for the next flush (CH9329
+        // relative deltas are symmetric: the floor is -127, not -128).
+        ("negative overflow -300", 0, -300, Some((0, -127, 0, -173))),
+        // One past the negative boundary: sends -127, carries -2.
+        ("just under negative boundary -129", 0, -129, Some((0, -127, 0, -2))),
+        // Both axes overflow independently.
+        ("mixed axes", 200, -200, Some((127, -127, 73, -73))),
+    ];
+    for &(name, dx, dy, expect) in cases {
+        assert_eq!(
+            next_mouse_report(dx, dy),
+            expect,
+            "{}: next_mouse_report({}, {})",
+            name, dx, dy
+        );
+    }
 }
 
 #[test]
@@ -1494,27 +1362,30 @@ fn test_flush_kvm_mouse_drains_large_pending_delta() {
 }
 
 #[test]
-fn test_mouse_send_allowed_capacity_one_still_sends_when_empty() {
-    // Capacity 1: half would be 0, which would block forever — the floor
-    // of 1 lets an empty capacity-1 channel send.
-    assert!(mouse_send_allowed(0, 1));
-    assert!(!mouse_send_allowed(1, 1));
-}
-
-#[test]
-fn test_mouse_send_allowed_capacity_two() {
-    // Capacity 2: limit is max(1, 1) = 1 — only an empty channel sends.
-    assert!(mouse_send_allowed(0, 2));
-    assert!(!mouse_send_allowed(1, 2));
-}
-
-#[test]
-fn test_mouse_send_allowed_capacity_32() {
-    // Capacity 32: limit is 16 — send while less than half full.
-    assert!(mouse_send_allowed(0, 32));
-    assert!(mouse_send_allowed(15, 32));
-    assert!(!mouse_send_allowed(16, 32));
-    assert!(!mouse_send_allowed(32, 32));
+fn test_mouse_send_allowed() {
+    // Rows: (name, queued length, channel capacity, expected allowed).
+    let cases: &[(&str, usize, usize, bool)] = &[
+        // Capacity 1: half would be 0, which would block forever — the floor
+        // of 1 lets an empty capacity-1 channel send.
+        ("capacity 1 empty sends", 0, 1, true),
+        ("capacity 1 full blocks", 1, 1, false),
+        // Capacity 2: limit is max(1, 1) = 1 — only an empty channel sends.
+        ("capacity 2 empty sends", 0, 2, true),
+        ("capacity 2 one queued blocks", 1, 2, false),
+        // Capacity 32: limit is 16 — send while less than half full.
+        ("capacity 32 empty sends", 0, 32, true),
+        ("capacity 32 15 queued sends", 15, 32, true),
+        ("capacity 32 16 queued blocks", 16, 32, false),
+        ("capacity 32 full blocks", 32, 32, false),
+    ];
+    for &(name, len, capacity, expect) in cases {
+        assert_eq!(
+            mouse_send_allowed(len, capacity),
+            expect,
+            "{}: mouse_send_allowed({}, {})",
+            name, len, capacity
+        );
+    }
 }
 
 #[test]
