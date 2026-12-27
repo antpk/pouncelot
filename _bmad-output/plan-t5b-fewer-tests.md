@@ -57,7 +57,7 @@ context:
 - [x] `windowing/src/{app_menu,card_modes,clipboard,clipboard_flow_tests}.rs` -- listed entries
 - [x] `windowing/src/{cursor_dot,feed_menu,frame_rate_tests,input}.rs` -- listed merges
 - [x] `windowing/src/{new_window,video_rect,welcome}.rs` -- listed merges
-- [ ] `cli_interface/src/main.rs`, `device_manager/src/config.rs` -- move the seven tests; delete the listed ones and their unused helpers
+- [x] `cli_interface/src/main.rs`, `device_manager/src/config.rs` -- move the seven tests; delete the listed ones and their unused helpers
 - [ ] `cli_interface/src/driver_feed.rs` -- two tables
 - [ ] `device_manager`, `pouncelot-config`, `pouncelot-types` -- listed entries
 - [ ] `gamestream_client`, `incus_client`, `rdp_client` -- listed entries
