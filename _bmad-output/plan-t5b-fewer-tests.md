@@ -78,6 +78,8 @@ context:
 - Kept, not merged (window_tests.rs): `hold_right_ctrl_toggles_kvm_after_the_hold_time` / `..._again_toggles_back_to_passive` and `settings_open_pauses_kvm_and_close_restores_it` / `..._with_kvm_off_leaves_kvm_off_on_close`: as tables they needed `if` branches per row, grew longer and read worse (stuck-key guards).
 - Kept, not merged: `test_mock_capture_source_frame` and `..._different_frames` (core_pipeline/src/mock_capture.rs): the table needed a loop with a "previous frame" to fit both and read worse.
 - Kept, not merged: `test_copy_plane_padded_src_and_dst` (v4l2_capture.rs): checks every cell and padding byte, does not fit the table.
+- Name comparison (Linux `--list`, plus test attributes in source for feature-, Windows- and macOS-only tests): nothing disappeared that the list does not name; every listed test still present is noted above or its merged test reuses the name. Test functions in source: 2,151 before, 1,863 after.
+- Spot checks: breaking `cycle_feed_index` clamping, `mouse_send_allowed`'s floor, a `vk_for_key` entry, `device_aware_priority`, the auto-repeat guard and the password reset on discard each made the merged test fail and name the row.
 
 ## Plan Change Log
 
