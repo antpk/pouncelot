@@ -714,6 +714,30 @@ pub(crate) fn idle_sleep_after_no_frame(waits_for_frames: bool) -> Option<Durati
     }
 }
 
+/// How long to wait after a frame that took `elapsed`, to keep the frame
+/// rate limit.
+///
+/// Instead of naive `frame_interval - elapsed` (which resets every iteration
+/// and lets small timing errors compound), a running total is kept so that
+/// slow frames borrow from future sleep time. The total is capped at twice
+/// the interval.
+pub(crate) fn pace(accumulator: &mut Duration, elapsed: Duration, frame_interval: Duration) -> Option<Duration> {
+    let max_accumulator = Duration::from_millis(2 * (frame_interval.as_millis() as u64));
+    if *accumulator > max_accumulator {
+        *accumulator = max_accumulator;
+    }
+    *accumulator += elapsed;
+    let wait = frame_interval.saturating_sub(*accumulator);
+    if wait > Duration::from_millis(1) {
+        // Reset only after spending credit — keeps accumulated drift
+        // available for future slow frames to consume.
+        *accumulator = Duration::ZERO;
+        Some(wait)
+    } else {
+        None
+    }
+}
+
 /// Wait until the window can receive messages, or the app is ending.
 ///
 /// A source can fail at once, for example because its password is missing.
@@ -885,11 +909,6 @@ pub(crate) fn spawn_capture_thread(
             }
 
             let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
-            // Adaptive pacing accumulator: tracks total frame time across iterations.
-            // sleep_time = target_interval - accumulated_frame_time, which corrects systematic
-            // drift over time — unlike naive `frame_interval - elapsed` that resets every iteration.
-            // Capped at 2× frame_interval to prevent unbounded growth from sustained slow frames.
-            let max_accumulator = Duration::from_millis(2 * (frame_interval.as_millis() as u64));
             let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
             let mut send_count: u64 = 0;   // Increments only on successful channel sends
             // No drop tracking needed here — frames are swapped, never blocked
@@ -1318,29 +1337,12 @@ pub(crate) fn spawn_capture_thread(
                     }
                 }
 
-                // Adaptive FPS throttling with drift-accumulating accumulator.
-                // Instead of naive `frame_interval - elapsed` (which resets every iteration and
-                // lets small timing errors compound), we maintain a running total so that
-                // slow frames borrow from future sleep time and fast frames accumulate spare sleep.
-                // Cap accumulator growth to prevent permanent sleep starvation.
-                // Without this cap, sustained slow frames (e.g., GC pauses) cause the
-                // accumulator to grow monotonically — once it exceeds frame_interval,
-                // sleep_time is always zero and throttling never recovers.
-                if current.frame_accumulator > max_accumulator {
-                    current.frame_accumulator = max_accumulator;
-                }
-
                 let elapsed = frame_start.elapsed();
                 if capture_count % 60 == 0 {
                     debug!("CaptureLoop: frame {} took {:.2}ms (target {:.2}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
                 }
-                current.frame_accumulator += elapsed;
-                let sleep_time = frame_interval.saturating_sub(current.frame_accumulator);
-                if sleep_time > Duration::from_millis(1) {
-                    std::thread::sleep(sleep_time);
-                    // Reset only after spending credit — keeps accumulated drift
-                    // available for future slow frames to consume.
-                    current.frame_accumulator = Duration::ZERO;
+                if let Some(wait) = pace(&mut current.frame_accumulator, elapsed, frame_interval) {
+                    std::thread::sleep(wait);
                 }
             }
 
