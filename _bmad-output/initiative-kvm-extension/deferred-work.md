@@ -93,3 +93,6 @@
 - source_plan: `_bmad-output/initiative-tidy-sound-platforms/review-t3-t4-t5c.md` (D6)
   summary: YUYV pictures: two small lists are made for every picture, only for a debug line.
   evidence: Found by reading (`capture_and_split_planes`, `core_pipeline/src/lib.rs`). A `log_enabled!` check around the block would do.
+- source_plan: `_bmad-output/plan-t5d-review-and-two-bugs.md`
+  summary: Moving the mouse over a visible system pointer keeps the window redrawing for a second, though no pointer dot is drawn.
+  evidence: Found by reading. `CursorDot::is_animating` (`windowing/src/cursor_dot.rs`) calls `should_show` with a hidden system pointer, so the event loop goes on redrawing until the fade would be over. Only extra work; it shows when no pictures arrive.

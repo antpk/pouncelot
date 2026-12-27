@@ -88,6 +88,42 @@ Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing t
 
 ## Review Triage Log
 
+Review of this branch on 2026-12-27. H = Gemini Helium (high), Q = Qwen (medium). Lenses: A = adversarial (`blind-hunter`), E = edge-case, V = verification-gap, I = intent-alignment.
+
+| Finding | From | Verdict | Evidence and route |
+|---|---|---|---|
+| `ConfigDevice` and `SourceKind` are imported only with the `audio` feature | V, A H | medium | True: no build without `audio`. **Patched** (`98157dd`); `cargo check -p cli_interface --no-default-features` passes |
+| A waiting switch is sent before the newer one that replaces it | E H | medium | True when the queue gets room in between: a source the user has left is opened first. **Patched** with a test (`c19e9db`) |
+| The decoder test never sees a picture | V, I, A H | medium | True: the video held one picture. **Patched** (`7fa481b`): ten pictures out of order, eight read |
+| Restarts of the limit after errors, a pause and a new session are untested | V H | medium | True. **Patched** (`98157dd`): `after_errors_or_a_pause_no_time_is_made_up` fails when either line is removed. A new session starts with the same line; not tested on its own |
+| No SPICE and RDP rows for the rule of the limit | V, I H | low | True. **Patched** (`98157dd`) |
+| The frame rate switched on in the settings, and no source left, are untested | V H | low | True. **Patched** (`c19e9db`). `window_is_ready` needs a real window and stays untested |
+| The docs give `target_fps` a default of 60 | I, A H | low | True since new sources have none. **Patched** (`98157dd`) |
+| Comment "its rate is lowered" in a loop test | V H | low | True: the general limit of 5 holds. **Patched** (`98157dd`) |
+| The slow-frame test does not look at the waits right after it | V H | low | True, but the 2-second test fails when lateness is not made up; a threshold for short delays is nothing the code has. Rejected |
+| Mouse moves over a visible pointer keep redrawing for a second though no dot is drawn | A H | low | True, older: `is_animating` does not ask whether the system pointer is visible. **Deferred** |
+| Emptying the count of replaced pictures also hides them from the yellow border | V, E, I, A H; A Q | low | True for less than a second after a switch or a click in the settings. A second counter is not worth it. Rejected |
+| Pictures of the old source replaced after the switch count for the new one | E H | low | True until the capture thread has switched; a small error in one second of display. Rejected |
+| `RetrySource` can overtake a waiting command, or is dropped when the queue is full | E, I, A H; A Q | low | As before. Overtaking does no harm: the password is read when the source is opened. Rejected |
+| `release_everything` keeps the flags when the target is gone | E, I, A H | false | Only the CH9329 sink can report that, and for it taking control clears the flags; GameStream only reports a full queue, the other network sources answer with success |
+| `flush_pending_key_releases` still tries ReleaseKeys behind a refused ReleaseAll | E H | false | As before, and only releases what is owed |
+| `frame_rate_limit` of 0 | E H | false | Validation allows 1 to 120 and 1 to 240; the old code divided by the same value |
+| A card opened at 60 and held at 30 builds up a queue | E H | false | `dqbuf` drops all but the newest picture |
+| `Instant` underflow in `pace` | I H | false | `now` minus the lateness is never before `due`, which existed |
+| A source on time collects 250 ms of lateness, then a burst is let through | A H | low | True and wanted (P4, P6): a queue must be worked off. Rejected |
+| 2 ms shortest wait at 240 per second gives uneven waits | A H | low | Only for a source faster than its own limit; the average is right. Rejected |
+| 2% margin too small at 240 per second | A Q | false | The margin grows with the rate: 1% too fast is still inside it, 3% is held back |
+| The 250 ms cap means a long stall is never made up and the source stays slow | A Q | false | Wanted (P4); the tests show the limit comes back |
+| `pipeline.fps: 30` does not hold a GameStream source without `fps` | A H | false | The owner's rule: `fps` of a GameStream source is 60 when not set. Named in the report |
+| Source list changed while the limit is asked | A Q | false | One thread does both |
+| Loop tests with wide time limits | A H | false | Wide on purpose for slow computers; each failed before its fix |
+| `dot_is_shown` differs from `cursor_dot::should_show` | I H | false | On purpose, see Plan Change Log |
+| `Ok` from `release_all` though nothing was released | A Q | false | `Ok` means the worker has the command; the worker sends the frames and waits for the answer |
+| Dot stays for a frame when control ends during its fade | A Q | false | `cursor_dot_was_live` asks for one more redraw, which draws no dot |
+| Folded switch without a rejection | A Q | false | As before: a list whose active source cannot be opened reports the problem itself |
+| Busy loop on an idle network source | A Q | false | `waits_for_frames` sources wait inside `next_frame` |
+| P1 to P6 are tested on the function, not in the loop | I H | false | Wanted: no real waiting. `the_limit_follows_the_active_source` runs the loop |
+
 ## Design Notes
 
 **Keys.** Bindings with a modifier are tried first (next, then previous), then the plain ones (next, then previous). A plain key keeps working with any modifier held, as long as no more exact binding wants that press: a user may hold Shift or Ctrl by habit, and strict matching would take that away.
