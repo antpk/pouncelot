@@ -2,6 +2,23 @@
 
 Written 2026-12-27. No test was changed or deleted. Qwen read the tests batch by batch; the thread's agent checked the deletions in the code and part of the merges. The counts come from the test attributes in the source, so they include tests that are only built on Windows or macOS, or behind a feature.
 
+## Owner's decision (2026-12-27)
+
+Put to the owner as four questions by the planning thread; the answer, in the owner's words: "Yes to all".
+
+1. Do all merges and deletions of the list (256 tests into 76 tables, 98 deleted), and move the seven `test_load_config_*` tests to `device_manager/src/config.rs`.
+2. The 62 tests under "Owner to decide":
+   - **Merge (42):** everything under "Merges in protected areas". Every case and assertion stays, and each table row carries a name that shows up when it fails.
+   - **Delete (10):** `custom_preset_value_stays_custom_in_ui_state`; `test_mouse_coalescing_remainder_carry`, `test_mouse_coalescing_multiple_clamped_sends`, `test_mouse_coalescing_negative_delta`; `test_ack_result_equality`, `test_input_report_clone_copy`, `test_input_report_equality`, `test_mouse_report_clone_copy`, `test_mouse_report_equality`, `test_input_key_repr_is_u8`.
+   - **Keep (10):** `drag_through_preset_keeps_custom_mode_visible`, `settings_key_opens_with_kvm_on_while_waiting_for_a_password`, `shift_tab_triggers_cycle_prev`, the four AppImage guards in `appimage_env.rs`, `spice_config_refuses_unknown_keys`, `test_mock_port_fixture_round_trip`, `scale_pointer_saturates_instead_of_overflowing`.
+   - In `input_forwarder` only those six tests go; no production line changes there.
+3. The Shift+Tab and frame-rate limit bugs are fixed in T5d, not here. The 8 pacing tests are deleted here; T5d writes tests on the real code.
+4. Production code that only tests use is removed in T6, not here. It stays, even if a deletion leaves it without any test.
+
+The ignored tests stay, except the 2 swscale benchmarks on the list.
+
+While building, each merge is checked in its diff. A merge that turns out worse to read, or a deletion whose cover does not hold, keeps the test and is noted.
+
 ## Summary
 
 - There are **2,151 tests** (996 in `windowing`).
