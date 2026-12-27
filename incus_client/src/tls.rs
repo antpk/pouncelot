@@ -277,19 +277,19 @@ mod tests {
     }
 
     #[test]
-    fn right_files_give_ok_and_the_pin_connects() {
-        let cert = self_signed();
-        let dir = folder(&cert);
+    fn only_the_pinned_certificate_connects() {
+        let pinned = self_signed();
+        let dir = folder(&pinned);
         let config = client_config(dir.path(), REMOTE).expect("right files");
-        assert!(handshake(config, server_config(&cert)).is_ok());
-    }
-
-    #[test]
-    fn another_certificate_for_the_same_name_is_refused() {
-        let cert = self_signed();
-        let dir = folder(&cert);
-        let config = client_config(dir.path(), REMOTE).expect("right files");
-        assert!(handshake(config, server_config(&self_signed())).is_err());
+        // Rows: (name, certificate the server presents, expected to connect).
+        let cases = [
+            ("the pin connects", pinned, true),
+            ("another certificate for the same name is refused", self_signed(), false),
+        ];
+        for (name, presented, connects) in cases {
+            let ok = handshake(config.clone(), server_config(&presented)).is_ok();
+            assert_eq!(ok, connects, "{name}");
+        }
     }
 
     #[test]

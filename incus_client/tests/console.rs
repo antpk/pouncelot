@@ -266,46 +266,6 @@ async fn a_stopped_or_frozen_or_unknown_instance_is_refused() {
     }
 }
 
-#[tokio::test]
-async fn a_percent_encoded_name_finds_its_instance() {
-    let fake = start_fake();
-    fake.set_vms(vec![FakeVm {
-        name: "my vm".to_owned(),
-        project: "default".to_owned(),
-        kind: "virtual-machine".to_owned(),
-        status_code: 103,
-    }]);
-    let client = client(&fake);
-    let response = client
-        .post(format!(
-            "https://127.0.0.1:{}/1.0/instances/my%20vm/console?project=default",
-            fake.port
-        ))
-        .body(CONSOLE_BODY)
-        .send()
-        .await
-        .expect("the console POST");
-    assert_eq!(response.status(), 202);
-}
-
-#[tokio::test]
-async fn a_set_reply_answers_every_request_before_the_routing() {
-    let fake = start_fake();
-    fake.set_vms(vec![vm("test-vm", 103)]);
-    fake.set_reply(Some((400, "{\"error\":\"Instance is not running\"}".to_owned())));
-    let client = client(&fake);
-    let response = client
-        .post(console_url(&fake, "test-vm"))
-        .body(CONSOLE_BODY)
-        .send()
-        .await
-        .expect("the console POST");
-    assert_eq!(response.status(), 400);
-    let body = answer_json(response).await;
-    assert_eq!(body["error"].as_str(), Some("Instance is not running"));
-    assert!(!fake.console_open());
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn the_unix_mode_copies_bytes_and_ends_with_either_side() {

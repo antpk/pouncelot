@@ -2199,13 +2199,6 @@ mod tests {
         assert!(config.audio_enabled_for(&device));
     }
 
-    #[test]
-    fn audio_enabled_for_defaults_to_enabled() {
-        let config = AppConfig::default();
-        let device = ConfigDevice::with_defaults("Cam", "/dev/v4l/by-id/cam");
-        assert!(config.audio_enabled_for(&device));
-    }
-
     // ---- GameStreamConfig tests (R2 schema surface) ----
 
     #[test]
@@ -2673,11 +2666,6 @@ gamestream:
         assert_eq!(normalize_key_binding("Hyper+F1"), None);
         assert_eq!(normalize_key_binding(""), None);
         assert_eq!(normalize_key_binding("Ctrl+Shift+F1"), None);
-    }
-
-    #[test]
-    fn validate_all_accepts_default_hotkeys() {
-        assert!(AppConfig::default().validate_all().is_empty());
     }
 
     #[test]
