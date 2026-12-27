@@ -3,14 +3,14 @@ title: 'T5c: control bugs, --benchmark errors and the frame rate display'
 type: bugfix
 ticket: ''
 created: '2026-12-27'
-status: in-review
+status: built
 baseline_revision: '750b63a'
 route: full
 route_source: auto
 risk: medium
 review: quick
 review_source: pinned
-lenses_ran: []
+lenses_ran: [quick]
 review_loop_iteration: 0
 context:
   - _bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md
@@ -90,6 +90,24 @@ One Qwen job each unless said otherwise; commits as numbered.
 ## Plan Change Log
 
 ## Review Triage Log
+
+Quick lens, run twice: Gemini Helium (G) and Qwen (Q).
+
+| # | Finding | Verdict | Evidence and route |
+|---|---|---|---|
+| G1 | Landing on a dead source with the settings open shows the wrong name and clears the latch | false | `set_kvm_state` sets Passive first, and `mark_target_unavailable` shows the notice only while Active. The latch only holds back sending until control starts again. |
+| G2 | A source that gets another address under the same name keeps `panel_resume_kvm` | medium | Real, was so before: a source is the same by its name. Deferred. |
+| G3 | Switching back to a controlled source with a button held leaves it held for egui | low | Real. Patched, with a test seen failing. |
+| G4 | Control can start behind an open feeds or apps list | medium | Real, was so before (triple Right Ctrl). Deferred. |
+| G5 | On Linux and macOS a screen edge shows the pointer while controlling | low | Real, was so before: `apply_cursor_visibility` checks control only on Windows. Deferred. |
+| G6 | A lost connection leaves control on and the pointer hidden | medium | Was so before; the notice "Control lost" is shown. Deferred. |
+| G7 | After losing the focus the pointer may be free while control is on | maybe-false | Was so before; depends on the window manager, needs a try on a real desktop. Deferred. |
+| G8, Q3 | Pictures of the old source count in the first second after a switch | low | Real for the few until the capture thread has switched; right after one second. A fix needs the source's number on every picture. Rejected. |
+| G9 | `frame_rate_reaches_pixels` would pass if only the pills moved | low | The text "60 fps" is checked by `the_status_pills_sit_above_the_frame_rate`; the picture was looked at. Rejected. |
+| G10 | The test of the pills left out their padding | low | Real, no overlap in fact. Patched. |
+| G11 | The benchmark test only sees the log line | low | As planned; the line stands directly below the call, as in `main`. Rejected. |
+| Q1 | Switching away and back with the settings open does not take control again | false | As planned: any switch clears it. Not taking control is the safe side. |
+| Q2 | Pictures swapped out before the window opens count in the first second | low | Right after one second. Rejected. |
 
 ## Design Notes
 

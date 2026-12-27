@@ -51,3 +51,18 @@
   summary: `--benchmark` with real hardware opens devices before `init_ffmpeg()`, so its FFmpeg errors have no text and its devices are not registered.
   evidence: Found by reading. `run_early_commands` runs before `init_ffmpeg()` in `cli_interface/src/main.rs`.
   status: done 2026-12-27 — fixed in T5c (4.10): the benchmark sets FFmpeg up itself.
+- source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
+  summary: Closing the settings takes control again of a source that got another address under the same name.
+  evidence: `apply_sources` calls a source the same when its name is the same, so `panel_resume_kvm` stays set. Was so before T5c. A fix has to compare what the source connects to; the key of a network source is its id and does not change with the address.
+- source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
+  summary: Control can start while the feeds or apps list is open; the pointer is then hidden while the mouse still goes to the list.
+  evidence: Found by reading. `handle_keyboard_input` checks `modal_open()` but not `list_open()` before triple Right Ctrl; `feed N` to a source left controlled does the same.
+- source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
+  summary: On Linux and macOS the pointer appears over the picture while controlling when it touches a screen edge.
+  evidence: Found by reading. `apply_cursor_visibility` returns early while controlling only on Windows.
+- source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
+  summary: When the connection of a controlled source is lost, control stays on and the pointer stays hidden.
+  evidence: `mark_target_unavailable` shows "Control lost" but does not switch control off. Perhaps wanted, because control goes on after a reconnect: decide first.
+- source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
+  summary: After losing and getting back the focus the pointer may be free while control is on.
+  evidence: Not verified. `Focused(false)` releases the keys but `Focused(true)` does not confine the pointer again. To settle: try it on X11, Wayland, Windows and macOS.
