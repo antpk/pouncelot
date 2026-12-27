@@ -78,12 +78,30 @@ context:
 - Kept, not merged (window_tests.rs): `hold_right_ctrl_toggles_kvm_after_the_hold_time` / `..._again_toggles_back_to_passive` and `settings_open_pauses_kvm_and_close_restores_it` / `..._with_kvm_off_leaves_kvm_off_on_close`: as tables they needed `if` branches per row, grew longer and read worse (stuck-key guards).
 - Kept, not merged: `test_mock_capture_source_frame` and `..._different_frames` (core_pipeline/src/mock_capture.rs): the table needed a loop with a "previous frame" to fit both and read worse.
 - Kept, not merged: `test_copy_plane_padded_src_and_dst` (v4l2_capture.rs): checks every cell and padding byte, does not fit the table.
-- Name comparison (Linux `--list`, plus test attributes in source for feature-, Windows- and macOS-only tests): nothing disappeared that the list does not name; every listed test still present is noted above or its merged test reuses the name. Test functions in source: 2,151 before, 1,863 after.
+- Name comparison (Linux `--list`, plus test attributes in source for feature-, Windows- and macOS-only tests): nothing disappeared that the list does not name; every listed test still present is noted above or its merged test reuses the name. Test functions in source: 2,151 before, 1,859 after.
 - Spot checks: breaking `cycle_feed_index` clamping, `mouse_send_allowed`'s floor, a `vk_for_key` entry, `device_aware_priority`, the auto-repeat guard and the password reset on discard each made the merged test fail and name the row.
 
 ## Plan Change Log
 
 ## Review Triage Log
+
+Adv = adversarial, Gap = verification gap (both Gemini Helium high), Edge = edge cases (Qwen medium), Intent = intent alignment (Gemini Helium medium). All patches were applied by the build thread.
+
+| Lens | Finding | Verdict | Evidence / action |
+|---|---|---|---|
+| Intent | Listed deletes missing in capture_loop.rs (2), incus_wait.rs (1), cli_interface/src/lib.rs (1) | medium, patch | Real, the build missed them. Deleted. The name script had missed their `DELETE:` spelling; fixed and re-run |
+| Intent | mock_capture, vnc screen, clipboard_flow, feed_menu and other listed merges are absent | false | Each is noted as kept in Implementation Notes |
+| Intent | Two integration_test.rs telemetry tests deleted although triage #1 of the list says both stay | false | "Both stay" are the two that still call `record_with_frame_id` (frame correlation, dropped frames); the body list was updated to match |
+| Adv, Gap | Custom-mode reset table no longer sets the two flags, so it cannot fail | high, patch | Real. Setup restored; removing the reset now fails the test |
+| Adv, Gap | Toggle indicator rows use `contains`, the passive original used equality | low, patch | Both rows compare the whole text |
+| Adv | `release_all`, reconcile and builder `expect`s in merged tables do not name the row | low, patch | Messages name the row |
+| Adv | Pairing table sends a query on the two error rows, which sent none | low, patch | Query only on the accepted row again |
+| Adv | Negotiate rows call `select_best_format`, not `negotiate_format`; the 50% rejection is untested | false | The list moves them into that table; no removed test checked the rejection; the wrapper's error and MacroSilicon tests stay |
+| Adv | No-video-node save/load row uses `register`, not `register_from_by_id` | false | The latter only forwards to the same function with `None` (registry.rs:89) |
+| Adv | `ensure_frames` table does not check the destination format | false | The old format-change test asserted nothing; the table asserts more than before |
+| Adv | Removed `use std::time::Duration` in main.rs is not test-gated | false | Only the deleted helpers used it; builds with and without `telemetry` |
+| Adv, Edge | Audio config, `PipelineConfig` round trip, `write_to_file`, monitor.rs, `generate_device_name`, `auto_register_all` lose their tests | false | Each is a listed deletion with its reason (no production caller or derived code) |
+| Edge | GameStream button and mask constants, status equality, default pool size are no longer pinned | false | Listed deletions: constants of our own, derived equality (list triage #15), a tautology |
 
 ## Verification
 
