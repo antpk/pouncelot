@@ -13,6 +13,10 @@ pub struct SourceCaps {
     /// The session settles its input when it opens, so turning keyboard and
     /// mouse on or off needs a new session.
     pub reopen_on_kvm_switch: bool,
+    /// The frame rate set for the source itself; `None` when it has none or
+    /// a capture card's is not set. Higher than `pipeline.fps`, it lifts the
+    /// frame-rate limit.
+    pub own_frame_rate: Option<u32>,
     pub input: InputRoute,
 }
 
@@ -37,13 +41,15 @@ impl ConfigDevice {
                 app_list: false,
                 saved_password: false,
                 reopen_on_kvm_switch: false,
+                own_frame_rate: self.target_fps,
                 input: InputRoute::Serial,
             },
-            SourceKind::GameStream(_) => SourceCaps {
+            SourceKind::GameStream(stream) => SourceCaps {
                 local_device: false,
                 app_list: true,
                 saved_password: false,
                 reopen_on_kvm_switch: false,
+                own_frame_rate: Some(stream.fps),
                 input: InputRoute::GameStream,
             },
             SourceKind::Vnc(_) => SourceCaps {
@@ -51,6 +57,7 @@ impl ConfigDevice {
                 app_list: false,
                 saved_password: true,
                 reopen_on_kvm_switch: false,
+                own_frame_rate: None,
                 input: InputRoute::Slot(InputDialect::Keysyms),
             },
             SourceKind::Spice(_) => SourceCaps {
@@ -58,6 +65,7 @@ impl ConfigDevice {
                 app_list: false,
                 saved_password: true,
                 reopen_on_kvm_switch: true,
+                own_frame_rate: None,
                 input: InputRoute::Slot(InputDialect::Scancodes),
             },
             // Takes input at any time, so nothing to reopen.
@@ -66,6 +74,7 @@ impl ConfigDevice {
                 app_list: false,
                 saved_password: true,
                 reopen_on_kvm_switch: false,
+                own_frame_rate: None,
                 input: InputRoute::Slot(InputDialect::Scancodes),
             },
         }

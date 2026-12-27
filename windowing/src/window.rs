@@ -150,9 +150,9 @@ pub struct WindowManager {
     /// honoured while its `seq` still equals this counter (review fix: a
     /// late rejection must not revert a newer switch).
     switch_seq: u64,
-    /// An `ApplySources` command a full capture channel refused. Retried from
-    /// `about_to_wait`; `switch_feed` folds its target into this command
-    /// instead of overtaking it.
+    /// An `ApplySources` or `Switch` command a full capture channel refused.
+    /// Retried from `about_to_wait`; `switch_feed` folds its target into this
+    /// command instead of overtaking it.
     pending_capture_apply: Option<crate::live_apply::CaptureCommand>,
     /// Number of configured capture devices (for cycling bounds).
     device_count: usize,
@@ -569,6 +569,7 @@ impl WindowManager {
                 }
                 LiveChange::FrameRate => {
                     self.config.show_frame_rate = merged.window.show_frame_rate;
+                    self.discard_replaced_frames();
                     if let Some(overlay) = self.overlay.as_mut() {
                         overlay.set_show_frame_rate(self.config.show_frame_rate, Instant::now());
                     }
@@ -1406,6 +1407,15 @@ impl WindowManager {
         self.kvm_manager.as_ref().map_or(KvmState::Passive, |m| m.active_kvm_state())
     }
 
+    /// Whether the pointer dot is drawn right now: the master switch off
+    /// means never; while controlling, `enabled_in_kvm` decides (the dot
+    /// shows even over a visible system pointer); otherwise it only stands
+    /// in for the hidden system pointer.
+    fn dot_is_shown(&self) -> bool {
+        let dot = &self.cursor_dot;
+        dot.enabled && if self.kvm_active_state() { dot.enabled_in_kvm } else { !self.cursor_visible }
+    }
+
     /// The active target's input sink; None when there is no target or it is
     /// view only.
     fn get_kvm_sink(&self) -> Option<&dyn InputSink> {
@@ -1745,23 +1755,8 @@ impl WindowManager {
                 }
             }
         }
-        // Send ReleaseAll to clear any stuck keys on the target (safety net).
-        // This is a must-deliver command: if Full, set pending flag for retry.
-        if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.release_all()) {
-            match result {
-                Ok(_) => {
-                    debug!("KVM: ReleaseAll sent on toggle to passive");
-                }
-                Err(SinkError::Full) => {
-                    debug!("KVM: ReleaseAll channel FULL — will retry");
-                    self.pending_release_all = true;
-                }
-                Err(SinkError::Disconnected) => {
-                    warn!("KVM: channel DISCONNECTED — target unavailable");
-                    self.mark_target_unavailable();
-                }
-            }
-        }
+        // Clear any stuck keys on the target (safety net).
+        self.release_everything("control off");
         // Forwarding is going away: drop all tracked mouse state so nothing
         // stale (button mask, deltas, position) leaks into the next session.
         self.reset_kvm_mouse_state();
@@ -1771,6 +1766,31 @@ impl WindowManager {
             overlay.show_toggle_indicator(false);
         }
         self.update_kvm_connection_status();
+    }
+
+    /// Let go of all keys and buttons on the target. This must arrive: a
+    /// full channel is tried again from `about_to_wait`.
+    fn release_everything(&mut self, reason: &str) {
+        let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.release_all()) else {
+            return;
+        };
+        match result {
+            Ok(_) => {
+                debug!("KVM: ReleaseAll sent ({reason})");
+                // Older releases are settled by this one. Sent later, they
+                // could let go of a key pressed since.
+                self.pending_release_all = false;
+                self.pending_key_release = false;
+            }
+            Err(SinkError::Full) => {
+                debug!("KVM: ReleaseAll channel FULL ({reason}) — will retry");
+                self.pending_release_all = true;
+            }
+            Err(SinkError::Disconnected) => {
+                warn!("KVM: channel DISCONNECTED — target unavailable");
+                self.mark_target_unavailable();
+            }
+        }
     }
 
     /// Process the triple-Ctrl gesture — if it completes, toggle KVM state.
@@ -2140,9 +2160,7 @@ impl WindowManager {
             self.set_app_list(false, Vec::new(), None);
             self.panel_resume_kvm = false;
             self.hold_gesture.cancel();
-            if let Some(overlay) = self.overlay.as_mut() {
-                overlay.restart_frame_rate(Instant::now());
-            }
+            self.restart_frame_rate(Instant::now());
         }
 
         // KVM: rebuild the target list around the new sources. A removed
@@ -2215,6 +2233,10 @@ impl WindowManager {
         self.set_device_names(new_names.clone());
         // The OSD name follows the active source; an empty list has none.
         self.set_device_name(new_names.get(new_active).map(String::as_str).unwrap_or(""));
+        // The control status belongs to the active target too: it may be a
+        // different source now (or none), so the overlay must not keep the
+        // old one's status.
+        self.update_kvm_connection_status();
         if new_rt.is_empty() {
             self.last_frame = None;
         }
@@ -2269,6 +2291,9 @@ impl WindowManager {
         if let crate::live_apply::CaptureCommand::ApplySources { epoch, .. } = cmd {
             debug!("Capture: applying source list (epoch {})", epoch);
         }
+        // The new list also replaces a command that still waits: a switch's
+        // number belongs to the old list.
+        self.pending_capture_apply = None;
         let Some(ref tx) = self.feed_switch_tx else {
             return;
         };
@@ -2284,8 +2309,8 @@ impl WindowManager {
         }
     }
 
-    /// Retry the pending [`crate::live_apply::CaptureCommand::ApplySources`]
-    /// a full capture channel refused. Delivered or disconnected: dropped.
+    /// Retry the pending `ApplySources` or `Switch` command a full capture
+    /// channel refused. Delivered or disconnected: dropped.
     /// Still full: kept for the next tick. Called from `about_to_wait` and
     /// before any other capture command is sent, so an apply is never
     /// overtaken.
@@ -2299,23 +2324,23 @@ impl WindowManager {
         };
         match tx.try_send(cmd) {
             Ok(()) => {
-                debug!("Capture: pending ApplySources delivered");
+                debug!("Capture: pending command delivered");
             }
             Err(crossbeam_channel::TrySendError::Full(kept)) => {
                 self.pending_capture_apply = Some(kept);
             }
             Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                warn!("Capture channel DISCONNECTED — pending ApplySources dropped");
+                warn!("Capture channel DISCONNECTED — pending command dropped");
             }
         }
     }
 
     /// Send a capture-thread command without blocking, never overtaking a
-    /// pending [`crate::live_apply::CaptureCommand::ApplySources`]: flush it
-    /// first; if the channel is still full, fold a `Switch` into the pending
-    /// apply's `active` index instead of queueing it — the apply carries the
-    /// new source list, so the switch's index refers to that list, and the
-    /// capture thread honours the apply's `active` when it delivers it.
+    /// pending one: flush it first. If the channel is still full, a `Switch`
+    /// replaces a pending `Switch`, or is folded into a pending
+    /// `ApplySources`' `active` index — the apply carries the new source list,
+    /// so the switch's index refers to that list, and the capture thread
+    /// honours the apply's `active` when it delivers it.
     fn send_capture_command(&mut self, mut cmd: crate::live_apply::CaptureCommand) {
         use crate::live_apply::CaptureCommand;
         // Every switch carries a fresh sequence number: a rejection is only
@@ -2323,6 +2348,10 @@ impl WindowManager {
         if let CaptureCommand::Switch { seq, .. } = &mut cmd {
             self.switch_seq += 1;
             *seq = self.switch_seq;
+            // The user has left the source of a switch that still waits.
+            if matches!(self.pending_capture_apply, Some(CaptureCommand::Switch { .. })) {
+                self.pending_capture_apply = None;
+            }
         }
         if self.pending_capture_apply.is_some() {
             self.retry_pending_capture_apply();
@@ -2334,17 +2363,24 @@ impl WindowManager {
                     return;
                 }
             }
-            // Otherwise the pending apply was delivered (or the command is
-            // not a Switch): fall through and send normally.
+            // Otherwise the pending command was delivered, or this is a
+            // RetrySource, whose order does not matter.
         }
+        let is_switch = matches!(cmd, CaptureCommand::Switch { .. });
         if let Some(ref tx) = self.feed_switch_tx {
             match tx.try_send(cmd) {
+                // The channel may have got room since the retry above.
+                Ok(()) if is_switch => self.pending_capture_apply = None,
                 Ok(()) => {}
+                // The keyboard already goes to the new source: the picture
+                // must follow, so a switch is kept and sent later.
+                Err(crossbeam_channel::TrySendError::Full(kept)) if is_switch => {
+                    debug!("Capture channel full — Switch kept pending for retry");
+                    self.pending_capture_apply = Some(kept);
+                }
                 Err(crossbeam_channel::TrySendError::Full(_)) => {
-                    // Only ApplySources is kept pending; a full Switch or
-                    // RetrySource is dropped, as before (the next password
-                    // save signals again).
-                    debug!("Capture channel full — Switch/RetrySource dropped");
+                    // The next password save signals again.
+                    debug!("Capture channel full — RetrySource dropped");
                 }
                 Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                     warn!("Capture channel DISCONNECTED — command dropped");
@@ -2465,9 +2501,7 @@ impl WindowManager {
         self.latency_tracker.record_transition(now);
         // The new source counts from zero; show a dash until its first
         // full second of pictures.
-        if let Some(overlay) = self.overlay.as_mut() {
-            overlay.restart_frame_rate(now);
-        }
+        self.restart_frame_rate(now);
         // Update KVM connection status in overlay for the new target
         self.update_kvm_connection_status();
     }
@@ -2532,6 +2566,23 @@ impl WindowManager {
     /// The capture thread increments this when frames are dropped due to channel overflow.
     pub fn set_drop_counter(&mut self, counter: Arc<AtomicU64>) {
         self.drop_counter = Some(counter);
+    }
+
+    /// Restart the frame-rate display for a new source: the strip shows a
+    /// dash until the new source has a full second of pictures.
+    fn restart_frame_rate(&mut self, now: Instant) {
+        self.discard_replaced_frames();
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.restart_frame_rate(now);
+        }
+    }
+
+    /// Empty the replaced-frames counter: pictures replaced before the new
+    /// counting window opened must not inflate its first rate.
+    fn discard_replaced_frames(&self) {
+        if let Some(counter) = &self.drop_counter {
+            counter.swap(0, Ordering::Relaxed);
+        }
     }
 
     /// Set the telemetry recorder callback for PipelineEnd timestamp recording.
@@ -2903,6 +2954,7 @@ impl WindowAppHandler {
         self.wm.window = Some(window);
         self.wm.renderer = Some(renderer);
         let mut overlay = crate::overlay::Overlay::default();
+        self.wm.discard_replaced_frames();
         overlay.set_show_frame_rate(self.wm.config.show_frame_rate, Instant::now());
         self.wm.overlay = Some(overlay);
         self.wm.visible = true;
@@ -2936,8 +2988,7 @@ impl WindowAppHandler {
         // it; the KVM gate decides whether it shows while KVM is on).
         // Capture before the renderer is borrowed below.
         let kvm_active_at_draw = self.wm.kvm_active_state();
-        let dot_in_kvm = kvm_active_at_draw && self.wm.cursor_dot.enabled_in_kvm;
-        let dot_shown = !kvm_active_at_draw && !self.wm.cursor_visible || dot_in_kvm;
+        let dot_shown = self.wm.dot_is_shown();
         let dot_alpha_at_draw =
             if dot_shown { self.wm.cursor_dot.alpha_at(Instant::now(), kvm_active_at_draw) } else { 0.0 };
         let dot_live_at_draw = dot_alpha_at_draw > 0.0;
@@ -4142,22 +4193,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 
                 // Bug 3: Release keys on focus loss while KVM is Active to prevent stuck modifiers.
                 if !*focused && self.wm.kvm_active_state() {
-                    debug!("KVM: focus lost while Active — queuing ReleaseAll to prevent stuck keys");
-                    if let Some(result) = self.wm.get_kvm_sink_mut().map(|sink| sink.release_all()) {
-                        match result {
-                            Ok(_) => {
-                                debug!("KVM: ReleaseAll sent on focus loss");
-                            }
-                            Err(SinkError::Full) => {
-                                debug!("KVM: ReleaseAll channel FULL — will retry");
-                                self.wm.pending_release_all = true;
-                            }
-                            Err(SinkError::Disconnected) => {
-                                warn!("KVM: channel DISCONNECTED — target unavailable");
-                                self.wm.mark_target_unavailable();
-                            }
-                        }
-                    }
+                    self.wm.release_everything("focus lost");
                 }
                 // Focus loss ends KVM mouse control: drop the tracked button
                 // mask and deltas so nothing stale leaks into the next session
@@ -4264,12 +4300,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // mark the frame dirty and request a redraw (the dot's own
                 // hold/fade tail keeps frames coming until it goes invisible).
                 self.wm.cursor_dot.on_motion(Instant::now());
-                let kvm_active = self.wm.kvm_active_state();
-                let dot_visible = (kvm_active && self.wm.cursor_dot.enabled_in_kvm)
-                    || (!kvm_active && !self.wm.cursor_visible);
                 // An open list or panel shows hover feedback (and a combo
                 // popup tracks the pointer), so moves must reach egui.
-                if dot_visible || self.wm.list_open() {
+                if self.wm.dot_is_shown() || self.wm.list_open() {
                     self.frame_dirty = true;
                     if let Some(window) = &self.wm.window {
                         window.request_redraw();

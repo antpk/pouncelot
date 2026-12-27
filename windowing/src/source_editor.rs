@@ -1503,6 +1503,15 @@ mod tests {
         assert_eq!(dev.name, "Other");
     }
 
+    /// "Auto" in the editor: a rate nobody chose must not lift the limit.
+    #[test]
+    fn new_capture_source_has_no_frame_rate_of_its_own() {
+        let dev = new_capture_source(&candidate("/dev/v4l/by-id/usb-cam-x", "Elgato", None), &[]);
+        assert_eq!(dev.target_fps, None);
+        assert_eq!(fps_from_option(dev.target_fps), FpsChoice::Auto);
+        assert_eq!(dev.to_target_spec().fps, 60, "still opened at 60");
+    }
+
     #[test]
     fn new_capture_source_passes_validation() {
         let mut cfg = pouncelot_config::AppConfig::default();

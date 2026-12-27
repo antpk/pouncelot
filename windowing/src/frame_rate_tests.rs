@@ -100,3 +100,28 @@ fn when_off_nothing_moves_the_generation() {
     overlay.set_show_frame_rate(false, now); // already off — no-op
     assert_eq!(overlay.state_generation(), gen);
 }
+
+/// After a restart the dash must go again, also when the new source runs at
+/// the rate shown before; and the strip is only redrawn when the generation
+/// moves.
+#[test]
+fn the_same_rate_after_a_restart_is_shown_and_redrawn() {
+    let mut overlay = Overlay::default();
+    let now = Instant::now();
+    let second = |n: u64| now + Duration::from_secs(n);
+    overlay.set_show_frame_rate(true, now);
+    let mut generation = overlay.state_generation();
+    let mut step = |overlay: &mut Overlay, text: &str| {
+        assert_eq!(overlay.telemetry_text(), text);
+        assert_ne!(overlay.state_generation(), generation, "{text}: a redraw");
+        generation = overlay.state_generation();
+    };
+    overlay.record_frames(30);
+    overlay.tick_frame_rate(second(1));
+    step(&mut overlay, "30 fps");
+    overlay.restart_frame_rate(second(1));
+    step(&mut overlay, "– fps");
+    overlay.record_frames(30);
+    overlay.tick_frame_rate(second(2));
+    step(&mut overlay, "30 fps");
+}

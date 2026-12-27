@@ -10,11 +10,10 @@ use device_manager::app_paths;
 use log::{debug, error, info, warn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windowing::NetworkFeedStatus;
 
 use crossbeam::channel::Receiver;
-#[cfg(feature = "audio")]
 use pouncelot_config::ConfigDevice;
 use remote_input::InputRegistry;
 use windowing::live_apply::CaptureCommand;
@@ -506,7 +505,8 @@ pub(crate) struct Current {
     /// Automatic reconnecting gave up. Any (re)start by the user clears it.
     pub(crate) parked: bool,
     pub(crate) backoff: ReconnectBackoff,
-    pub(crate) frame_accumulator: Duration,
+    /// When the next frame is due, see [`pace`].
+    pub(crate) next_due: Option<Instant>,
     /// Errors in a row; too many end the thread.
     pub(crate) errors: u64,
 }
@@ -518,7 +518,7 @@ impl Current {
             parked: source.parks,
             source,
             backoff: ReconnectBackoff::default(),
-            frame_accumulator: Duration::ZERO,
+            next_due: None,
             errors: 0,
         }
     }
@@ -528,7 +528,7 @@ impl Current {
         self.source.claimed.capture = capture;
         self.source.live = true;
         self.source.streaming_shown = streams;
-        self.frame_accumulator = Duration::ZERO;
+        self.next_due = None;
         self.errors = 0;
     }
 
@@ -537,7 +537,7 @@ impl Current {
         self.source.claimed.capture = idle;
         self.source.live = false;
         self.source.streaming_shown = false;
-        self.frame_accumulator = Duration::ZERO;
+        self.next_due = None;
     }
 
     fn take_news(&mut self, news: crate::source_driver::News, window: &WindowProxy) {
@@ -714,6 +714,44 @@ pub(crate) fn idle_sleep_after_no_frame(waits_for_frames: bool) -> Option<Durati
     }
 }
 
+/// How far the frame-rate limit may fall behind and still make up for it.
+/// Longer than the longest queue that has to be read in full: 8 pictures of
+/// GameStream are 133 ms at 60 per second.
+const MAX_LATENESS: Duration = Duration::from_millis(250);
+
+/// Waits shorter than this are skipped; the next frame makes up for them.
+/// A source that is on time, give or take 1 ms, then never waits.
+const SHORTEST_WAIT: Duration = Duration::from_millis(2);
+
+/// The most pictures per second for a source: `pipeline.fps`, or the rate set
+/// for the source itself if that is higher.
+pub(crate) fn frame_rate_limit(pipeline_fps: u32, source: Option<&ConfigDevice>) -> u32 {
+    let own = source.and_then(|source| source.caps().own_frame_rate);
+    own.map_or(pipeline_fps, |own| own.max(pipeline_fps))
+}
+
+/// The time per frame that [`pace`] works with, 2% shorter than the limit
+/// asks for. The clocks of source and computer never agree exactly: without
+/// the margin, a source that sends 60.02 pictures per second would slowly
+/// fill its queue.
+pub(crate) fn pacing_interval(frame_interval: Duration) -> Duration {
+    frame_interval.mul_f64(0.98)
+}
+
+/// The frame-rate limit: how long to wait after a frame that was finished at
+/// `now`, and when the next one is due. `due` is `None` for the first frame.
+///
+/// The due times are a fixed `interval` apart, so a late frame, or a sleep
+/// that took too long, shortens the waits after it until the time is made up.
+pub(crate) fn pace(due: Option<Instant>, now: Instant, interval: Duration) -> (Duration, Instant) {
+    let due = due.unwrap_or(now);
+    let early = due.saturating_duration_since(now);
+    let wait = if early < SHORTEST_WAIT { Duration::ZERO } else { early };
+    let late = now.saturating_duration_since(due).min(MAX_LATENESS);
+    // `now` plus how early, or minus how late, the frame was.
+    (wait, now + early + interval - late)
+}
+
 /// Wait until the window can receive messages, or the app is ending.
 ///
 /// A source can fail at once, for example because its password is missing.
@@ -884,12 +922,6 @@ pub(crate) fn spawn_capture_thread(
                 switch_audio(&audio_pipeline, device);
             }
 
-            let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
-            // Adaptive pacing accumulator: tracks total frame time across iterations.
-            // sleep_time = target_interval - accumulated_frame_time, which corrects systematic
-            // drift over time — unlike naive `frame_interval - elapsed` that resets every iteration.
-            // Capped at 2× frame_interval to prevent unbounded growth from sustained slow frames.
-            let max_accumulator = Duration::from_millis(2 * (frame_interval.as_millis() as u64));
             let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
             let mut send_count: u64 = 0;   // Increments only on successful channel sends
             // No drop tracking needed here — frames are swapped, never blocked
@@ -899,7 +931,10 @@ pub(crate) fn spawn_capture_thread(
             // briefly (~3 s) while the old feed keeps playing; startup
             // problems persist until the next attempt clears them.
             let mut problem_clear_at: Option<std::time::Instant> = None;
-            info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
+            info!(
+                "Capture thread started (frame rate limit: {})",
+                frame_rate_limit(app_config.pipeline.fps, app_config.devices.get(next_feed))
+            );
 
             loop {
                 // Ticket 10: expire the brief capture-problem line.
@@ -1260,7 +1295,7 @@ pub(crate) fn spawn_capture_thread(
                         // reads — sleeping on top would only add latency, so
                         // skip it (E09-REQ-02). A card without signal keeps the
                         // sleep as before (INV-4).
-                        current.frame_accumulator = Duration::ZERO;
+                        current.next_due = None;
                         if let Some(sleep) = idle_sleep_after_no_frame(current.source.claimed.capture.waits_for_frames()) {
                             std::thread::sleep(sleep);
                         }
@@ -1310,37 +1345,23 @@ pub(crate) fn spawn_capture_thread(
                             break;
                         }
                         // Brief pause before retry to avoid busy-looping on persistent errors.
-                        // Reset accumulator to prevent error-retry sleep (100ms) from corrupting
-                        // pacing when the next frame succeeds — the 100ms would otherwise be
-                        // added as elapsed time, causing sleep starvation.
-                        current.frame_accumulator = Duration::ZERO;
+                        // The frame-rate limit starts anew: this pause is nothing to make up for.
+                        current.next_due = None;
                         std::thread::sleep(Duration::from_millis(100));
                     }
                 }
 
-                // Adaptive FPS throttling with drift-accumulating accumulator.
-                // Instead of naive `frame_interval - elapsed` (which resets every iteration and
-                // lets small timing errors compound), we maintain a running total so that
-                // slow frames borrow from future sleep time and fast frames accumulate spare sleep.
-                // Cap accumulator growth to prevent permanent sleep starvation.
-                // Without this cap, sustained slow frames (e.g., GC pauses) cause the
-                // accumulator to grow monotonically — once it exceeds frame_interval,
-                // sleep_time is always zero and throttling never recovers.
-                if current.frame_accumulator > max_accumulator {
-                    current.frame_accumulator = max_accumulator;
-                }
-
+                // Asked every time: the source on screen or its settings may have changed.
+                let limit = frame_rate_limit(app_config.pipeline.fps, app_config.devices.get(current.feed));
+                let frame_interval = Duration::from_secs_f64(1.0 / limit as f64);
                 let elapsed = frame_start.elapsed();
                 if capture_count % 60 == 0 {
                     debug!("CaptureLoop: frame {} took {:.2}ms (target {:.2}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
                 }
-                current.frame_accumulator += elapsed;
-                let sleep_time = frame_interval.saturating_sub(current.frame_accumulator);
-                if sleep_time > Duration::from_millis(1) {
-                    std::thread::sleep(sleep_time);
-                    // Reset only after spending credit — keeps accumulated drift
-                    // available for future slow frames to consume.
-                    current.frame_accumulator = Duration::ZERO;
+                let (wait, next_due) = pace(current.next_due, Instant::now(), pacing_interval(frame_interval));
+                current.next_due = Some(next_due);
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
                 }
             }
 

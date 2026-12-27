@@ -376,7 +376,8 @@ impl ConfigDevice {
                 width: 1920,
                 height: 1080,
             }),
-            target_fps: Some(60),
+            // Not chosen by anyone, so not set: a rate set here lifts the limit.
+            target_fps: None,
             audio_enabled: None,
             audio_input_device: None,
             controls: None,

@@ -75,3 +75,24 @@
 - source_plan: `_bmad-output/plan-t5b-fewer-tests.md`
   summary: `cargo test -p gamestream_client` alone does not compile.
   evidence: winit stops with "platform not supported": the crate takes it with no default features, so no platform is enabled unless another workspace crate is built with it. Older than the T5b branch.
+- source_plan: `_bmad-output/initiative-tidy-sound-platforms/review-t3-t4-t5c.md` (D1)
+  summary: VNC: held keys are not released when the driver is stopped while it waits to send a refresh request.
+  evidence: Found by reading. Rare; the timeout next to it does release. A test needs a server that stops reading.
+- source_plan: `_bmad-output/initiative-tidy-sound-platforms/review-t3-t4-t5c.md` (D2)
+  summary: Quitting while a key release for an earlier source still waits for a full queue leaves the key down there.
+  evidence: Found by reading. Rare: the queue must be full at that moment. The same holds for a source just switched to passive.
+- source_plan: `_bmad-output/initiative-tidy-sound-platforms/review-t3-t4-t5c.md` (D3)
+  summary: "Control lost" can name the source before.
+  evidence: Found by reading. Rare: a switch behind the open settings must land on a controlled source whose worker is gone.
+- source_plan: `_bmad-output/initiative-tidy-sound-platforms/review-t3-t4-t5c.md` (D4)
+  summary: RDP: a password saved while a login breaks off does not start a new try.
+  evidence: Found by reading. Rare; the message says to choose the source again.
+- source_plan: `_bmad-output/initiative-tidy-sound-platforms/review-t3-t4-t5c.md` (D5)
+  summary: Every redraw makes a new list for the received pictures, and the slow-redraw log line counts one picture too few.
+  evidence: Found by reading (`windowing/src/window.rs`). Small; no test can show it.
+- source_plan: `_bmad-output/initiative-tidy-sound-platforms/review-t3-t4-t5c.md` (D6)
+  summary: YUYV pictures: two small lists are made for every picture, only for a debug line.
+  evidence: Found by reading (`capture_and_split_planes`, `core_pipeline/src/lib.rs`). A `log_enabled!` check around the block would do.
+- source_plan: `_bmad-output/plan-t5d-review-and-two-bugs.md`
+  summary: Moving the mouse over a visible system pointer keeps the window redrawing for a second, though no pointer dot is drawn.
+  evidence: Found by reading. `CursorDot::is_animating` (`windowing/src/cursor_dot.rs`) calls `should_show` with a hidden system pointer, so the event loop goes on redrawing until the fade would be over. Only extra work; it shows when no pictures arrive.

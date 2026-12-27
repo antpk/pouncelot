@@ -1481,16 +1481,51 @@ fn test_flush_pending_key_releases_sends_and_clears() {
 
     assert!(!wm.pending_release_all);
     assert!(!wm.pending_key_release);
-    // ReleaseAll goes out first, then ReleaseKeys (same priority as the
-    // about_to_wait retry path) — the target sees the old key state
-    // released before the new press lands.
+    // The target sees the old key state released before the new press
+    // lands. ReleaseAll covers the keys: no ReleaseKeys follows it.
     let mut commands = Vec::new();
     while let Ok(msg) = rx.try_recv() {
         commands.push(msg.command);
     }
-    assert_eq!(commands.len(), 2);
+    assert_eq!(commands.len(), 1);
     assert!(matches!(commands[0], input_forwarder::Command::ReleaseAll));
-    assert!(matches!(commands[1], input_forwarder::Command::ReleaseKeys));
+}
+
+/// Once everything is released, an older owed key release is settled too.
+/// Sent later, it could let go of a key pressed since.
+#[test]
+fn a_delivered_release_all_settles_the_owed_key_release() {
+    type Step = fn(&mut WindowManager);
+    let rows: [(&str, bool, Step); 4] = [
+        ("retry", true, |wm| wm.retry_pending_kvm_must_deliver()),
+        ("before a key press", true, |wm| wm.flush_pending_key_releases()),
+        ("control off", false, |wm| wm.toggle_to_passive()),
+        ("focus lost", false, |wm| wm.release_everything("focus lost")),
+    ];
+    for (name, release_all_waits, step) in rows {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.pending_release_all = release_all_waits;
+        wm.pending_key_release = true;
+        step(&mut wm);
+        wm.retry_pending_kvm_must_deliver();
+        let releases: Vec<Call> =
+            fake.take().into_iter().filter(|c| matches!(c, Call::ReleaseAll | Call::ReleaseKeys)).collect();
+        assert_eq!(releases, [Call::ReleaseAll], "{name}");
+        assert!(!wm.pending_release_all && !wm.pending_key_release, "{name}");
+    }
+}
+
+/// A refused ReleaseAll keeps both: nothing was released yet.
+#[test]
+fn a_refused_release_all_is_sent_later_and_then_settles_both() {
+    let (mut wm, fake) = wm_with_fake_sink();
+    wm.pending_key_release = true;
+    fake.fail_next(SinkError::Full);
+    wm.release_everything("focus lost");
+    assert!(wm.pending_release_all && wm.pending_key_release);
+    wm.retry_pending_kvm_must_deliver();
+    assert!(!wm.pending_release_all && !wm.pending_key_release);
+    assert_eq!(fake.take(), [Call::ReleaseAll, Call::ReleaseAll]);
 }
 
 #[test]
@@ -1615,7 +1650,7 @@ fn sink_pending_releases_precede_key_down() {
     wm.forward_kvm_key_press(KeyCode::KeyB, KeyText::NoCharacter);
     assert_eq!(
         fake.take(),
-        vec![Call::ReleaseAll, Call::ReleaseKeys, Call::KeyDown(KeyCode::KeyB, 0)]
+        vec![Call::ReleaseAll, Call::KeyDown(KeyCode::KeyB, 0)]
     );
 }
 
@@ -3590,6 +3625,37 @@ fn live_apply_cursor_dot_flags() {
     assert!(!wm.cursor_dot.enabled_in_kvm);
 }
 
+/// The pointer dot's visibility: the master switch off means never; while
+/// controlling, the in-kvm switch decides (whatever the system pointer
+/// does); otherwise the dot stands in for the hidden system pointer.
+#[test]
+fn dot_is_shown_follows_the_switches_and_the_control_state() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    // (name, dot on, dot in KVM, controlling, system pointer visible, shown)
+    let rows: &[(&str, bool, bool, bool, bool, bool)] = &[
+        // Master switch off: never shown, whatever else says.
+        ("off, not controlling, pointer hidden", false, true, false, false, false),
+        ("off, not controlling, pointer visible", false, true, false, true, false),
+        ("off, controlling, in-kvm on, pointer hidden", false, true, true, false, false),
+        ("off, controlling, in-kvm off, pointer visible", false, false, true, true, false),
+        // On and not controlling: only while the system pointer is hidden.
+        ("on, not controlling, pointer hidden", true, false, false, false, true),
+        ("on, not controlling, pointer visible", true, true, false, true, false),
+        // Controlling: the in-kvm switch decides, whatever the pointer is.
+        ("on, controlling, in-kvm on, pointer hidden", true, true, true, false, true),
+        ("on, controlling, in-kvm on, pointer visible", true, true, true, true, true),
+        ("on, controlling, in-kvm off, pointer hidden", true, false, true, false, false),
+        ("on, controlling, in-kvm off, pointer visible", true, false, true, true, false),
+    ];
+    for (name, enabled, in_kvm, controlling, cursor_visible, expected) in rows {
+        wm.cursor_dot.enabled = *enabled;
+        wm.cursor_dot.enabled_in_kvm = *in_kvm;
+        set_kvm(&mut wm, *controlling);
+        wm.cursor_visible = *cursor_visible;
+        assert_eq!(wm.dot_is_shown(), *expected, "{name}");
+    }
+}
+
 #[test]
 fn live_apply_screenshot_directory() {
     let mut wm = wm_running(two_source_config());
@@ -3606,10 +3672,16 @@ fn live_apply_screenshot_directory() {
 fn live_apply_show_frame_rate() {
     let mut wm = wm_running(two_source_config());
     wm.overlay = Some(crate::overlay::Overlay::default());
+    // Replaced before the display was switched on: not counted.
+    wm.set_drop_counter(Arc::new(std::sync::atomic::AtomicU64::new(40)));
     let report = wm.apply_saved_config(&saved_with(|c| c.window.show_frame_rate = true));
     assert_eq!(report.applied, vec!["frame rate display".to_string()]);
     assert!(report.restart.is_empty());
     assert!(wm.overlay.as_ref().unwrap().has_telemetry());
+    wm.update_instability_indicator();
+    let overlay = wm.overlay.as_mut().unwrap();
+    overlay.tick_frame_rate(Instant::now() + Duration::from_millis(1500));
+    assert_eq!(overlay.telemetry_text(), "0 fps");
     let report = wm.apply_saved_config(&saved_with(|c| c.window.show_frame_rate = false));
     assert_eq!(report.applied, vec!["frame rate display".to_string()]);
     assert!(report.restart.is_empty());
@@ -3791,6 +3863,44 @@ fn live_source_removal_of_all_clears_the_list() {
 }
 
 #[test]
+fn apply_sources_moves_the_control_status_to_the_new_active_source() {
+    // Source A is a GameStream feed with control on, B is a plain capture
+    // card (see-only). A is active, so the overlay shows "Connected".
+    // Removing A makes B the active source: the status must follow the
+    // new source instead of keeping the removed one's.
+    let mut cfg = two_source_config();
+    cfg.devices[0].gamestream =
+        Some(pouncelot_config::GameStreamConfig { host: "h".into(), ..Default::default() });
+    cfg.devices[0].kvm = Some(pouncelot_config::KvmConfig { enabled: true, ..Default::default() });
+    let mut wm = wm_running(cfg.clone());
+    wm.overlay = Some(crate::overlay::Overlay::default());
+    let mut manager = KvmManager::new(&cfg.devices, Arc::new(InputRegistry::new()));
+    manager.switch_target(0).expect("the first target is valid");
+    wm.set_kvm_manager(manager);
+    wm.update_kvm_connection_status();
+    assert_eq!(
+        wm.overlay.as_ref().unwrap().kvm_connection_status.as_deref(),
+        Some("Connected"),
+        "the controllable source shows Connected"
+    );
+
+    wm.apply_saved_config(&saved_with(|c| c.devices.retain(|d| d.name != "A")));
+
+    assert_eq!(
+        wm.overlay.as_ref().unwrap().kvm_connection_status.as_deref(),
+        Some("See-only"),
+        "the overlay must show the new active source's control status"
+    );
+
+    wm.apply_saved_config(&saved_with(|c| c.devices.clear()));
+    assert_eq!(
+        wm.overlay.as_ref().unwrap().kvm_connection_status.as_deref(),
+        Some("Disconnected"),
+        "no source is left"
+    );
+}
+
+#[test]
 fn pending_apply_sources_is_retried_from_the_event_loop() {
     let (mut wm, _sink) = wm_with_fake_sink();
     set_kvm(&mut wm, false);
@@ -3826,6 +3936,67 @@ fn pending_apply_sources_is_retried_from_the_event_loop() {
         }
         other => panic!("expected ApplySources, got {other:?}"),
     }
+}
+
+/// A window with sources A, B and C on the first one, whose capture queue has
+/// room for one command and is full.
+fn wm_with_full_capture_queue() -> (WindowManager, crossbeam::channel::Receiver<crate::live_apply::CaptureCommand>) {
+    let mut wm = wm_with_devices(3);
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    tx.try_send(crate::live_apply::CaptureCommand::Switch { feed: 0, seq: 0 }).expect("fill");
+    wm.set_feed_switch_tx(tx);
+    (wm, rx)
+}
+
+/// The keyboard already goes to the new source, so the picture must follow,
+/// however long the capture thread is busy.
+#[test]
+fn a_switch_that_finds_the_queue_full_is_sent_later() {
+    let (mut wm, rx) = wm_with_full_capture_queue();
+    wm.switch_feed(2);
+    wm.retry_pending_capture_apply(); // still full
+    wm.switch_feed(3); // the newer switch wins
+    let latest = wm.switch_seq;
+    rx.try_recv().expect("the command that filled the queue");
+    wm.retry_pending_capture_apply();
+    match rx.try_recv() {
+        Ok(crate::live_apply::CaptureCommand::Switch { feed, seq }) => {
+            assert_eq!((feed, seq), (wm.active_feed, latest));
+            assert_eq!(feed, 2);
+        }
+        other => panic!("expected the last switch, got {other:?}"),
+    }
+    wm.retry_pending_capture_apply();
+    assert!(rx.try_recv().is_err(), "sent once");
+}
+
+/// The user has left the source of the waiting switch: it is not opened first.
+#[test]
+fn a_newer_switch_replaces_a_waiting_one_when_there_is_room_again() {
+    let (mut wm, rx) = wm_with_full_capture_queue();
+    wm.switch_feed(2);
+    rx.try_recv().expect("the command that filled the queue");
+    wm.switch_feed(3);
+    match rx.try_recv() {
+        Ok(crate::live_apply::CaptureCommand::Switch { feed, .. }) => assert_eq!(feed, 2),
+        other => panic!("expected the newer switch, got {other:?}"),
+    }
+    wm.retry_pending_capture_apply();
+    assert!(rx.try_recv().is_err(), "the older switch is gone");
+}
+
+/// The number of a waiting switch belongs to the old list; the new list
+/// brings its own active source.
+#[test]
+fn a_new_source_list_drops_a_waiting_switch() {
+    let (mut wm, rx) = wm_with_full_capture_queue();
+    wm.switch_feed(2);
+    rx.try_recv().expect("the command that filled the queue");
+    let devices = two_source_config().devices;
+    wm.send_capture_apply(crate::live_apply::CaptureCommand::ApplySources { epoch: 1, devices, active: Some(0) });
+    assert!(matches!(rx.try_recv(), Ok(crate::live_apply::CaptureCommand::ApplySources { .. })));
+    wm.retry_pending_capture_apply();
+    assert!(rx.try_recv().is_err(), "nothing follows the list");
 }
 
 #[test]
@@ -4941,6 +5112,31 @@ fn switching_feed_restarts_the_frame_rate_display() {
     assert_eq!(overlay.telemetry_text(), "– fps");
 }
 
+/// The replaced pictures were counted on the old source: the restart of
+/// the display empties the shared counter too, so the first rate of the
+/// new source leaves them out.
+#[test]
+fn the_first_frame_rate_leaves_out_pictures_replaced_before() {
+    let mut wm = wm_with_devices(2);
+    wm.overlay = Some(crate::overlay::Overlay::default());
+    let now = Instant::now();
+    wm.overlay.as_mut().expect("overlay installed").set_show_frame_rate(true, now);
+    // The capture thread already replaced 40 pictures of the old source.
+    wm.set_drop_counter(Arc::new(std::sync::atomic::AtomicU64::new(40)));
+
+    // A source switch restarts the frame-rate window ...
+    wm.restart_frame_rate(now);
+    // ... and the event loop then moves the replaced pictures into it.
+    wm.update_instability_indicator();
+    wm.overlay.as_mut().expect("overlay installed").tick_frame_rate(now + Duration::from_millis(1500));
+
+    assert_eq!(
+        wm.overlay.as_ref().expect("overlay installed").telemetry_text(),
+        "0 fps",
+        "the 40 pictures replaced before the switch must not count toward the new source's first rate"
+    );
+}
+
 /// A button held on the bar or a panel while the switch lands on a controlled
 /// source: its release goes to that source, so egui must be told now.
 #[test]
@@ -4952,4 +5148,190 @@ fn switching_back_to_control_lets_go_of_a_button_held_in_the_window() {
     wm.switch_feed(1);
     assert!(wm.pointer_captured);
     assert!(!wm.egui_buttons_down.contains(&true), "the held button is released for egui");
+}
+
+// --- Headroom, removed-target releases and the pointer on a list change ---
+
+/// Mouse motion is best-effort: while the CH9329 channel is half full it
+/// must wait for headroom — must-deliver commands (key releases,
+/// ReleaseAll) need room — but `force` (motion ordered before a button
+/// report) bypasses the gate and must not lose the delta either.
+#[test]
+fn mouse_motion_waits_for_room_but_force_pushes_through() {
+    // Capacity 8, half filled: the four fillers leave no room for the
+    // best-effort motion.
+    let (tx, rx) = crossbeam_channel::bounded(8);
+    let filler = || input_forwarder::CH9329Message {
+        id: 0,
+        command: input_forwarder::Command::ReleaseKeys,
+    };
+    for _ in 0..4 {
+        tx.try_send(filler()).expect("filler send");
+    }
+    let mut wm = wm_with_devices(1);
+    wire_ch9329(&mut wm, tx);
+    assert_eq!(rx.len(), 4, "the channel starts half full");
+
+    wm.kvm_pending_mouse_dx = 5;
+    wm.flush_kvm_mouse(false);
+    assert_eq!(rx.len(), 4, "a half-full channel defers best-effort motion");
+    assert_eq!(wm.kvm_pending_mouse_dx, 5, "the deferred motion stays pending");
+
+    wm.flush_kvm_mouse(true);
+    assert_eq!(rx.len(), 5, "force sends the motion despite the half-full channel");
+    // The four fillers are still ahead in the queue; the forced report is last.
+    for _ in 0..4 {
+        let filler = rx.try_recv().expect("filler message");
+        assert!(matches!(filler.command, input_forwarder::Command::ReleaseKeys));
+    }
+    match rx.try_recv() {
+        Ok(msg) => assert!(
+            matches!(
+                msg.command,
+                input_forwarder::Command::SendMouse { buttons: 0, dx: 5, dy: 0, wheel: 0 }
+            ),
+            "the forced report carries the pending delta: {:?}",
+            msg.command
+        ),
+        Err(e) => panic!("expected the forced SendMouse: {:?}", e),
+    }
+    assert_eq!(wm.kvm_pending_mouse_dx, 0, "the sent motion is no longer pending");
+}
+
+/// A source removed from the list lets go of its keys: the removed target's
+/// sink gets a ReleaseAll. When that channel is Full the release is kept in
+/// pending_old_target_releases and the retry delivers it.
+///
+/// Control stays per source: the tests switch to the other feed first, so
+/// the list change has no busy flush of its own and the only call to the
+/// removed sink is the removed-target release under test.
+#[test]
+fn a_removed_source_lets_go_of_its_keys() {
+    // Case 1: the removed source's sink gets its ReleaseAll.
+    let (mut wm, sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2); // B active; A keeps its control state in the background
+    sink_a.take(); // the switch's flush release is not the test's
+
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+    }));
+    assert_eq!(
+        sink_a.take(),
+        vec![Call::ReleaseAll],
+        "the removed source is released exactly once"
+    );
+
+    // Case 2: the channel is Full — one entry waits in the pending list and
+    // the retry delivers it.
+    let (mut wm, sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2);
+    sink_a.take();
+    sink_a.fail_next(SinkError::Full);
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+    }));
+    assert_eq!(
+        wm.pending_old_target_releases.len(),
+        1,
+        "the refused release waits for retry instead of being dropped"
+    );
+    wm.retry_pending_kvm_must_deliver();
+    assert!(wm.pending_old_target_releases.is_empty(), "the retry delivered the release");
+    assert!(
+        sink_a.take().contains(&Call::ReleaseAll),
+        "the retry delivers the removed source's ReleaseAll"
+    );
+}
+
+/// The KVM block `KvmManager::with_sinks` built feed 1's target with. A
+/// device carrying this block matches that target's connection kind, so a
+/// live list change carries the target over instead of rebuilding it.
+fn b_kvm() -> pouncelot_config::KvmConfig {
+    pouncelot_config::KvmConfig {
+        enabled: true,
+        serial_port: Some("test-sink-1".to_string()),
+        baud_rate: 9_600,
+        ..pouncelot_config::KvmConfig::default()
+    }
+}
+
+/// Like [`wm_two_targets_control_on_first`], but feed 1's device carries
+/// [`b_kvm`], so the list changes below land on a carried-over B that keeps
+/// its control state instead of a rebuilt one.
+fn wm_two_targets_kvm_named() -> (WindowManager, RecordingSink, RecordingSink) {
+    let (sink_a, sink_b) = (RecordingSink::default(), RecordingSink::default());
+    let mut wm = WindowManager::new(
+        WindowConfig::default(),
+        AppConfig::default(),
+        device_manager::YuvColorRange::default(),
+        0.0,
+        1.0,
+        2,
+    );
+    wm.set_kvm_manager(KvmManager::with_sinks(vec![
+        Box::new(sink_a.clone()),
+        Box::new(sink_b.clone()),
+    ]));
+    let mut cfg = two_source_config();
+    cfg.devices[1].kvm = Some(b_kvm());
+    wm.set_app_config(cfg);
+    wm.set_device_names(vec!["A".into(), "B".into()]);
+    wm.set_kvm_state(KvmState::Active);
+    assert!(wm.pointer_captured, "control is on: the pointer must be captured");
+    sink_a.take();
+    sink_b.take();
+    (wm, sink_a, sink_b)
+}
+
+/// A source-list change that lands on another source: the pointer follows
+/// the NEW active source's control state (KVM state is per target), and the
+/// open settings panel always wins over the state.
+#[test]
+fn a_changed_list_lands_the_pointer_on_the_new_sources_control() {
+    // Case 1: B has control on (state Active) and the settings are closed —
+    // the pointer is captured for the source the list lands on.
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_kvm_named();
+    wm.switch_feed(2); // B is active and Passive: the pointer is released
+    assert!(!wm.pointer_captured);
+    set_kvm(&mut wm, true); // B's control state is Active (manager only)
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+        c.devices[0].kvm = Some(b_kvm());
+    }));
+    assert!(
+        wm.pointer_captured,
+        "the list lands on a controlled source: the pointer is captured"
+    );
+
+    // Case 2: B has control on but the settings panel is open — nothing is
+    // controlled while the panel is open, so the pointer is not captured.
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_kvm_named();
+    wm.open_settings_panel(Section::Sources); // pauses A's control, frees the pointer
+    wm.switch_feed(2); // B becomes active
+    wm.set_kvm_state(KvmState::Active); // B takes control — even while the panel is open
+    assert!(wm.pointer_captured, "setup: control captures the pointer");
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+        c.devices[0].kvm = Some(b_kvm());
+    }));
+    assert!(
+        !wm.pointer_captured,
+        "the open settings panel wins: the pointer is not captured"
+    );
+    assert_eq!(
+        wm.get_kvm_state(),
+        KvmState::Passive,
+        "the open panel forces the landed source Passive"
+    );
+
+    // Case 3: A had control on and B has not — the pointer is freed.
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_kvm_named();
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+        c.devices[0].kvm = Some(b_kvm());
+    }));
+    assert!(
+        !wm.pointer_captured,
+        "the pointer does not outlive the controlled source it was captured for"
+    );
 }

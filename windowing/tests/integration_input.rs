@@ -78,8 +78,7 @@ fn shift_tab_triggers_cycle_prev() {
         modifiers,
         Some("\t"),
     );
-    assert!(event.is_some(), "Shift+Tab should produce CyclePrev event");
-    if let InputEvent::CyclePrev = event.unwrap() {}
+    assert_eq!(event, Some(InputEvent::CyclePrev));
 }
 
 /// Verify that cycling is disabled when config flag is false.
@@ -127,8 +126,7 @@ fn custom_cycling_keys_work() {
             modifiers,
             None,
         );
-        assert!(event.is_some(), "Right arrow should produce CycleNext");
-        if let InputEvent::CycleNext = event.unwrap() {}
+        assert_eq!(event, Some(InputEvent::CycleNext));
     }
 
     // Left arrow should trigger CyclePrev (use fresh manager to avoid debounce)
@@ -139,8 +137,7 @@ fn custom_cycling_keys_work() {
             modifiers,
             None,
         );
-        assert!(event.is_some(), "Left arrow should produce CyclePrev");
-        if let InputEvent::CyclePrev = event.unwrap() {}
+        assert_eq!(event, Some(InputEvent::CyclePrev));
     }
 }
 

@@ -47,6 +47,8 @@ struct Script {
     idle_status: Option<NetworkFeedStatus>,
     end: (bool, Option<NetworkFeedStatus>),
     calls: Vec<String>,
+    /// Pictures read so far.
+    pictures: usize,
 }
 
 static SCRIPT: Mutex<Script> = Mutex::new(Script {
@@ -57,6 +59,7 @@ static SCRIPT: Mutex<Script> = Mutex::new(Script {
     idle_status: None,
     end: (false, None),
     calls: Vec::new(),
+    pictures: 0,
 });
 
 fn script() -> MutexGuard<'static, Script> {
@@ -90,10 +93,12 @@ impl VideoCaptureProvider for FakeVideo {
                     script.video = Video::Broken(left - 1);
                     return RgbaOutcome::Failed("scripted".to_string());
                 }
+                script.pictures += 1;
                 return RgbaOutcome::Frame(1, 1, vec![255; 4]);
             }
         }
         if script().video == Video::Pictures {
+            script().pictures += 1;
             return RgbaOutcome::Frame(1, 1, vec![255; 4]);
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -184,6 +189,10 @@ fn desk() -> ConfigDevice {
 
 /// Starts the loop on the first of `devices`; `prepare` sets the script.
 fn start(devices: Vec<ConfigDevice>, prepare: impl FnOnce(&mut Script)) -> TestLoop {
+    start_config(AppConfig { devices, ..Default::default() }, prepare)
+}
+
+fn start_config(config: AppConfig, prepare: impl FnOnce(&mut Script)) -> TestLoop {
     std::env::remove_var("POUNCELOT_MOCK");
     {
         let mut script = script();
@@ -195,10 +204,11 @@ fn start(devices: Vec<ConfigDevice>, prepare: impl FnOnce(&mut Script)) -> TestL
             idle_status: None,
             end: (false, None),
             calls: Vec::new(),
+            pictures: 0,
         };
         prepare(&mut script);
     }
-    TestLoop::start_with(AppConfig { devices, ..Default::default() }, 0, fake_for)
+    TestLoop::start_with(config, 0, fake_for)
 }
 
 fn wait(what: &str, running: &TestLoop, done: impl Fn() -> bool) {
@@ -601,4 +611,199 @@ fn the_eleventh_error_in_a_row_ends_the_thread() {
     assert_eq!(running.frames.try_iter().count(), 0);
     assert_eq!(calls("desk open -"), 1);
     running.stop();
+}
+
+/// The frame-rate limit is that of the source on screen: it changes with a
+/// switch and with a rate that is applied while the source runs.
+#[test]
+fn the_limit_follows_the_active_source() {
+    let mut config = AppConfig { devices: vec![desk(), game()], ..Default::default() };
+    config.pipeline.fps = 5;
+    let running = start_config(config, |script| script.video = Video::Pictures);
+    let time_for = |count: usize| {
+        let (began, before) = (Instant::now(), script().pictures);
+        wait("pictures", &running, || script().pictures >= before + count);
+        began.elapsed()
+    };
+    // VNC follows the general limit: three more pictures take 0.6 s.
+    time_for(1);
+    assert!(time_for(3) > Duration::from_millis(400));
+
+    // GameStream asks for 60 itself. At 5 per second 20 would take 4 s.
+    switch(&running, 1);
+    wait_calls(&running, "game open -", 1);
+    assert!(time_for(20) < Duration::from_secs(2));
+
+    // Its rate is lowered while it runs: the general limit holds again.
+    let mut slow = game();
+    slow.gamestream.as_mut().expect("a GameStream source").fps = 1;
+    apply(&running, vec![slow]);
+    wait_calls(&running, "game open -", 2);
+    time_for(1);
+    assert!(time_for(3) > Duration::from_millis(400));
+    running.stop();
+}
+
+// ---------------------------------------------------------------------
+// The frame-rate limit, with made-up times instead of waiting
+// ---------------------------------------------------------------------
+
+/// What reading a list of pictures came to. All times are in ms.
+struct Paced {
+    /// When each picture was finished.
+    done: Vec<f64>,
+    /// How long the loop waited after each.
+    waits: Vec<f64>,
+    /// How many pictures were queued after each.
+    queued: Vec<usize>,
+}
+
+impl Paced {
+    /// Pictures per second from picture `from` to the last.
+    fn rate(&self, from: usize) -> f64 {
+        let last = self.done.len() - 1;
+        (last - from) as f64 * 1000.0 / (self.done[last] - self.done[from])
+    }
+}
+
+/// A pause without a picture is nothing to make up for: the limit starts anew
+/// instead of letting the next pictures through in a burst.
+#[test]
+fn after_errors_or_a_pause_no_time_is_made_up() {
+    let pauses: [(&str, fn()); 2] = [
+        ("three errors", || script().video = Video::Broken(3)),
+        ("no picture", || {
+            script().video = Video::Nothing;
+            std::thread::sleep(Duration::from_millis(400));
+            script().video = Video::Pictures;
+        }),
+    ];
+    for (name, pause) in pauses {
+        let mut config = AppConfig { devices: vec![desk()], ..Default::default() };
+        config.pipeline.fps = 20;
+        let running = start_config(config, |script| script.video = Video::Pictures);
+        wait("a picture", &running, || script().pictures > 0);
+        pause();
+        let before = script().pictures;
+        wait("the next picture", &running, || script().pictures > before);
+        let began = Instant::now();
+        wait("six more", &running, || script().pictures > before + 6);
+        // About 250 ms; with 250 ms made up, about 50 ms.
+        assert!(began.elapsed() > Duration::from_millis(150), "{name}: {:?}", began.elapsed());
+        running.stop();
+    }
+}
+
+/// The higher of `pipeline.fps` and the source's own rate, if it has one.
+#[test]
+fn a_higher_rate_of_the_source_lifts_the_limit() {
+    let stream = |fps| {
+        let mut device = game();
+        device.gamestream = Some(GameStreamConfig { fps, ..Default::default() });
+        device
+    };
+    let card = |target_fps| ConfigDevice { target_fps, ..ConfigDevice::with_defaults("card", "/dev/null") };
+    let rows = [
+        ("no source", 60, None, 60),
+        ("stream, higher", 60, Some(stream(120)), 120),
+        ("stream, lower", 60, Some(stream(30)), 60),
+        ("card, higher", 30, Some(card(Some(60))), 60),
+        ("card, lower", 60, Some(card(Some(30))), 60),
+        ("card, not set", 30, Some(card(None)), 30),
+        // Sources saved before December 2026 carry a 60 that nobody chose.
+        ("VNC", 30, Some(ConfigDevice { target_fps: Some(60), ..desk() }), 30),
+        ("SPICE", 30, Some(ConfigDevice { spice: Some(Default::default()), ..card(Some(60)) }), 30),
+        ("RDP", 30, Some(ConfigDevice { rdp: Some(Default::default()), ..card(Some(60)) }), 30),
+    ];
+    for (name, pipeline_fps, source, expected) in rows {
+        assert_eq!(crate::capture_loop::frame_rate_limit(pipeline_fps, source.as_ref()), expected, "{name}");
+    }
+}
+
+const LIMIT_60: Duration = Duration::from_nanos(16_666_667);
+
+/// Read pictures that arrive at the given times, like the capture loop does:
+/// wait for the picture, work `work(n)` ms on it, then wait as `pace` says,
+/// `oversleep` ms too long each time.
+fn read_paced(arrivals: &[f64], work: impl Fn(usize) -> f64, oversleep: f64) -> Paced {
+    let mut due = None;
+    let start = Instant::now();
+    let mut now = 0.0f64;
+    let mut out = Paced { done: Vec::new(), waits: Vec::new(), queued: Vec::new() };
+    for (n, arrival) in arrivals.iter().enumerate() {
+        now = now.max(*arrival) + work(n);
+        let wait = pace_step(&mut due, start, now);
+        out.done.push(now);
+        if wait > 0.0 {
+            now += wait + oversleep;
+        }
+        out.waits.push(wait);
+        out.queued.push(arrivals[n + 1..].iter().take_while(|a| **a <= now).count());
+    }
+    out
+}
+
+/// Pictures that are all there from the start.
+fn all_ready(count: usize) -> Vec<f64> {
+    vec![0.0; count]
+}
+
+#[test]
+fn a_fast_source_is_held_at_the_limit() {
+    let paced = read_paced(&all_ready(600), |_| 5.0, 0.0);
+    let rate = paced.rate(0);
+    assert!((59.9..62.0).contains(&rate), "{rate}");
+}
+
+#[test]
+fn the_limit_comes_back_after_one_slow_frame() {
+    let paced = read_paced(&all_ready(600), |n| if n == 10 { 40.0 } else { 5.0 }, 0.0);
+    let rate = paced.rate(30);
+    assert!((59.9..62.0).contains(&rate), "{rate}");
+}
+
+#[test]
+fn only_250_ms_of_a_very_long_frame_are_made_up() {
+    let paced = read_paced(&all_ready(600), |n| if n == 10 { 2000.0 } else { 5.0 }, 0.0);
+    // 250 ms at 11 ms saved per picture are 22 or 23 pictures.
+    let without_wait = paced.waits[10..].iter().take_while(|w| **w == 0.0).count();
+    assert!((15..=25).contains(&without_wait), "{without_wait}");
+    let rate = paced.rate(40);
+    assert!((59.9..62.0).contains(&rate), "{rate}");
+}
+
+#[test]
+fn a_source_on_time_never_waits() {
+    // Up to 1 ms early or late, starting with the worst pair.
+    let jitter = [1.0, -1.0, 0.0, 0.7, -0.4, 1.0, 1.0, -1.0, -1.0, 0.2];
+    let arrivals: Vec<f64> = (0..3000).map(|n| 20.0 + n as f64 * 1000.0 / 60.0 + jitter[n % 10]).collect();
+    let paced = read_paced(&arrivals, |_| 3.0, 0.0);
+    assert_eq!(paced.waits.iter().position(|w| *w > 0.0), None);
+}
+
+#[test]
+fn sleeping_too_long_does_not_lower_the_rate() {
+    let paced = read_paced(&all_ready(600), |_| 5.0, 0.2);
+    let rate = paced.rate(0);
+    assert!((59.9..62.0).contains(&rate), "{rate}");
+}
+
+/// GameStream keeps 8 pictures; one more and the picture breaks.
+#[test]
+fn a_source_slightly_above_the_limit_never_fills_its_queue() {
+    let mut arrivals: Vec<f64> = (0..20_000).map(|n| 20.0 + n as f64 * 1000.0 / 60.02).collect();
+    // One early picture, and a hiccup of 100 ms while reading another.
+    arrivals[50] -= 6.0;
+    let paced = read_paced(&arrivals, |n| if n == 5000 { 100.0 } else { 3.0 }, 0.1);
+    let most = paced.queued.iter().max().copied();
+    assert!(most <= Some(8), "{most:?}");
+    assert!(paced.queued[5100..].iter().all(|q| *q == 0), "the queue stays filled");
+}
+
+/// One call of the real calculation, in ms since `start`.
+fn pace_step(due: &mut Option<Instant>, start: Instant, now: f64) -> f64 {
+    let now = start + Duration::from_secs_f64(now / 1000.0);
+    let (wait, next) = crate::capture_loop::pace(*due, now, crate::capture_loop::pacing_interval(LIMIT_60));
+    *due = Some(next);
+    wait.as_secs_f64() * 1000.0
 }

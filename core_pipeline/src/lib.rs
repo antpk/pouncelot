@@ -210,6 +210,8 @@ impl VideoCaptureProvider for FfmpegProvider {
                         return Ok(Some(PoolBuffer::from_video(0, frame)));
                     }
                     Err(ffmpeg::Error::Eof) => continue,
+                    // The decoder needs more data before the next picture.
+                    Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => continue,
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -1063,6 +1065,27 @@ debug!("YUYV422 packed: {} bytes, stride={} (expected_row_bytes={} = w*2)", yuyv
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    /// The pictures of this video arrive out of order, so the decoder asks
+    /// for more data before it gives out the first one. Only on Linux, where
+    /// a capture card may be opened this way: FFmpeg of the Mac app is built
+    /// without the part that reads video files.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_decoder_that_needs_more_data_is_not_an_error() {
+        ffmpeg::init().expect("FFmpeg starts");
+        let video = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/h264_b_frames_64x48.h264");
+        let mut capture = VideoCapture::new_ffmpeg(video).expect("the test video opens");
+        let mut pictures = 0;
+        while !capture.is_end_of_stream() {
+            match capture.next_frame() {
+                Ok(picture) => pictures += usize::from(picture.is_some()),
+                Err(e) => panic!("next_frame failed: {e}"),
+            }
+        }
+        // Ten are in the file; the last two stay in the decoder at its end.
+        assert_eq!(pictures, 8);
+    }
 
     #[test]
     fn test_mock_capture_flow() {

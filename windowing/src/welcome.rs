@@ -753,6 +753,8 @@ mod tests {
         assert_eq!(config.devices[0].by_id, "/dev/v4l/by-id/aaaa");
         assert_eq!(config.devices[1].name, "Card C");
         assert_eq!(config.devices[1].by_id, "/dev/v4l/by-id/cccc");
+        // Nobody chose a frame rate, so none is saved.
+        assert!(config.devices.iter().all(|device| device.target_fps.is_none()));
         assert_eq!(config.devices[2].by_id, "");
         let gamestream = config.devices[2].gamestream.as_ref().expect("gamestream block");
         assert_eq!(gamestream.host, "pc.local");
