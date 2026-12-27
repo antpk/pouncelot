@@ -2131,6 +2131,9 @@ impl WindowManager {
             self.set_app_list(false, Vec::new(), None);
             self.panel_resume_kvm = false;
             self.hold_gesture.cancel();
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.restart_frame_rate(Instant::now());
+            }
         }
 
         // KVM: rebuild the target list around the new sources. A removed
@@ -2451,6 +2454,11 @@ impl WindowManager {
             }
         }
         self.latency_tracker.record_transition(now);
+        // The new source counts from zero; show a dash until its first
+        // full second of pictures.
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.restart_frame_rate(now);
+        }
         // Update KVM connection status in overlay for the new target
         self.update_kvm_connection_status();
     }
@@ -2533,6 +2541,7 @@ impl WindowManager {
         if let (Some(counter), Some(ref mut overlay)) = (&self.drop_counter, &mut self.overlay) {
             // Read current drop count and reset for next measurement window
             let drops = counter.swap(0, Ordering::Relaxed);
+            overlay.add_replaced_frames(drops);
             // Show yellow border when more than 5 frames dropped in the last second
             // (at 60fps, this means >8% frame loss - clearly unstable)
             if drops > 5 {
@@ -4491,6 +4500,12 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
 
         // Update instability indicator based on recent frame drop rate
         self.wm.update_instability_indicator();
+
+        // Before the generation is read below, so a new frame-rate text
+        // gives exactly one redraw.
+        if let Some(overlay) = self.wm.overlay.as_mut() {
+            overlay.tick_frame_rate(Instant::now());
+        }
 
         // Throttled overlay repaint scheduling: while a timed overlay element
         // is live (OSD fade, feedback flash, KVM toggle), request redraws at

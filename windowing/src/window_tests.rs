@@ -5065,3 +5065,21 @@ fn closing_settings_without_a_change_restores_control_and_the_pointer() {
     assert!(wm.kvm_active_state(), "the same source keeps its control");
     assert!(wm.pointer_captured, "control restored: the pointer is captured again");
 }
+
+/// A feed switch restarts the frame-rate window: the strip goes back to
+/// the dash instead of keeping the old source's rate.
+#[test]
+fn switching_feed_restarts_the_frame_rate_display() {
+    let mut wm = wm_with_devices(2);
+    wm.overlay = Some(crate::overlay::Overlay::default());
+    let now = Instant::now();
+    let overlay = wm.overlay.as_mut().expect("overlay installed");
+    overlay.set_show_frame_rate(true, now);
+    overlay.record_frames(40);
+    overlay.tick_frame_rate(now + Duration::from_secs(1));
+    assert_eq!(overlay.telemetry_text(), "40 fps");
+
+    wm.switch_feed(2);
+    let overlay = wm.overlay.as_ref().expect("overlay installed");
+    assert_eq!(overlay.telemetry_text(), "– fps");
+}
