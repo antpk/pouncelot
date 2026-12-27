@@ -72,3 +72,6 @@
 - source_plan: `_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md` (item 4.6)
   summary: Unconfirmed: with the default keys, Shift+Tab goes to the next source instead of the previous one.
   evidence: Found by reading, not tried. `InputManager::process_key` (`windowing/src/input.rs`) checks `next_key` first, and a binding without a modifier ("Tab") matches whatever modifiers are held, so "Shift+Tab" is never reached. No test asserts `CyclePrev`: `test_cycle_prev_shift_tab` swaps the two bindings and expects `CycleNext`, and the two tests in `integration_input.rs` only check that some event came.
+- source_plan: `_bmad-output/plan-t5b-fewer-tests.md`
+  summary: `cargo test -p gamestream_client` alone does not compile.
+  evidence: winit stops with "platform not supported": the crate takes it with no default features, so no platform is enabled unless another workspace crate is built with it. Older than the T5b branch.
