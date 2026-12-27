@@ -210,6 +210,8 @@ impl VideoCaptureProvider for FfmpegProvider {
                         return Ok(Some(PoolBuffer::from_video(0, frame)));
                     }
                     Err(ffmpeg::Error::Eof) => continue,
+                    // The decoder needs more data before the next picture.
+                    Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => continue,
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -1063,6 +1065,20 @@ debug!("YUYV422 packed: {} bytes, stride={} (expected_row_bytes={} = w*2)", yuyv
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    /// The pictures of this video arrive out of order, so the decoder asks
+    /// for more data before it gives out the first one.
+    #[test]
+    fn a_decoder_that_needs_more_data_is_not_an_error() {
+        ffmpeg::init().expect("FFmpeg starts");
+        let video = concat!(env!("CARGO_MANIFEST_DIR"), "/../gamestream_client/tests/fixtures/h265_64x48.265");
+        let mut capture = VideoCapture::new_ffmpeg(video).expect("the test video opens");
+        while !capture.is_end_of_stream() {
+            if let Err(e) = capture.next_frame() {
+                panic!("next_frame failed: {e}");
+            }
+        }
+    }
 
     #[test]
     fn test_mock_capture_flow() {
