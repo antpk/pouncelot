@@ -1140,7 +1140,7 @@ mod tests {
             // Drain the press and the mask report, then ReleaseAll is next.
             let _ = rx.try_recv();
             let _ = rx.try_recv();
-            match rx.try_recv().expect("release_all") {
+            match rx.try_recv().unwrap_or_else(|e| panic!("{name}: release_all: {e}")) {
                 RemoteInput::ReleaseAll => {}
                 other => panic!("{name}: expected ReleaseAll, got {other:?}"),
             }
@@ -1149,7 +1149,7 @@ mod tests {
             assert!(rx.try_recv().is_err(), "{name}: nothing owed after release_all");
             // A press after release_all is a fresh edge.
             assert_eq!(sink.send_mouse_report(0x01, 0, 0, 0), Ok(true), "{name}: the fresh press");
-            match rx.try_recv().expect("fresh press") {
+            match rx.try_recv().unwrap_or_else(|e| panic!("{name}: fresh press: {e}")) {
                 RemoteInput::Buttons { rfb_mask, .. } => assert_eq!(rfb_mask, 0x01, "{name}: the fresh mask"),
                 other => panic!("{name}: expected Buttons, got {other:?}"),
             }

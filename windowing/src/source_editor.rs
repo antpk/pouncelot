@@ -1532,7 +1532,7 @@ mod tests {
             assert!(build("", 5900, &[]).is_none(), "{kind}: empty host is refused");
             assert!(build("   ", 5900, &[]).is_none(), "{kind}: whitespace host is refused");
             let dev = build("  pc.local  ", 5901, &["pc.local".to_string()])
-                .expect("trimmed non-empty host adds");
+                .unwrap_or_else(|| panic!("{kind}: trimmed non-empty host adds"));
             assert_eq!(dev.name, "pc.local (2)", "{kind}: name takes the ' (2)' suffix");
             assert!(dev.enabled, "{kind}: enabled");
             assert!(dev.kvm.as_ref().is_some_and(|kvm| kvm.enabled), "{kind}: kvm enabled");

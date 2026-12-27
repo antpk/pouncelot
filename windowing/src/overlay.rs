@@ -2126,12 +2126,12 @@ mod tests {
 
     #[test]
     fn toggle_indicator_shows_label_for_state() {
-        // active=true shows "Control on", active=false shows "Control off"
-        for (active, expected) in [(true, "Control on"), (false, "Control off")] {
+        // active=true shows "Control on" with the way out, active=false "Control off"
+        for (active, expected) in [(true, "Control on — hold Right Ctrl for 1 s to stop"), (false, "Control off")] {
             let mut overlay = Overlay::default();
             overlay.show_toggle_indicator(active);
             let texts = rendered_texts(&overlay);
-            assert!(joined(&texts).contains(expected), "toggle_indicator({active}): shapes {texts:?}");
+            assert_eq!(joined(&texts), expected, "toggle_indicator({active}): shapes {texts:?}");
         }
     }
 

@@ -1748,7 +1748,7 @@ mod tests {
             // The removed target's sink still reaches the slot, speaking the
             // dialect's code for 'a'.
             assert_eq!(removed[0].sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true), "{name}: the press");
-            match rx.try_recv().expect("the press on the old slot") {
+            match rx.try_recv().unwrap_or_else(|e| panic!("{name}: the press on the old slot: {e}")) {
                 remote_input::RemoteInput::Key { code: pressed, down: true } => {
                     assert_eq!(pressed, code, "{name}: the dialect's code for 'a'")
                 }
@@ -1820,7 +1820,7 @@ mod tests {
             // it, with the dialect's code for 'a'.
             let mut sink = m.targets[0].sender.clone_sink();
             assert_eq!(sink.key_down(winit::keyboard::KeyCode::KeyA, 0), Ok(true), "{name}: the press");
-            match rx.try_recv().expect("the press on the live slot") {
+            match rx.try_recv().unwrap_or_else(|e| panic!("{name}: the press on the live slot: {e}")) {
                 remote_input::RemoteInput::Key { code: pressed, down: true } => {
                     assert_eq!(pressed, code, "{name}: the dialect's code for 'a'")
                 }

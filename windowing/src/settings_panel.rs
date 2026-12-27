@@ -3483,6 +3483,8 @@ mod tests {
     fn open_discard_and_sources_edit_reset_custom_editor_state() {
         for (name, trigger) in RESET_TRIGGERS {
             let mut panel = opened_abc();
+            panel.editor_ui.custom_resolution = true;
+            panel.editor_ui.custom_fps = true;
             trigger(&mut panel);
             assert!(!panel.editor_ui.custom_resolution, "{name}: custom resolution is reset");
             assert!(!panel.editor_ui.custom_fps, "{name}: custom fps is reset");
