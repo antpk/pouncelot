@@ -62,13 +62,14 @@ context:
 - [x] P1 `cli_interface/src/capture_loop.rs` -- pure move: the calculation becomes a function that takes times as values and is called by the loop; behaviour unchanged, in its own commit (about 40 lines)
 - [x] P2 same file and `loop_tests.rs` -- tests for P1 to P5 without real waiting, the slow-frame one failing first, then the fix (about 120 lines)
 - [x] P3 `capture_loop.rs`, `loop_tests.rs`, `sample_config.yaml`, `config_start.rs`, `docs/configuration.md` -- the limit is the higher of `pipeline.fps` and the own rate of the source on screen (GameStream `fps`; a card's `target_fps` if set) (about 100 lines)
+- [x] P4 `pouncelot-config/src/lib.rs` (`with_defaults`), tests in `source_editor.rs` and `welcome.rs` -- new sources are saved without a `target_fps` (about 25 lines)
 
 Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing test first and in its own commit:
 - [ ] F1 `windowing/src/window.rs`, `window_tests.rs` -- a `Switch` that the full capture queue refuses is kept and sent on a later tick, like `ApplySources`. `pending_capture_apply` then holds either command: a newer switch replaces a waiting one, and a new source list drops a waiting switch (its number belongs to the old list). `RetrySource` stays as it is (about 90 lines)
 - [ ] F2 `windowing/src/forward_flow.rs`, `window.rs`, `window_tests.rs` -- a delivered `ReleaseAll` also settles `pending_release_all` and `pending_key_release`: in `retry_pending_kvm_must_deliver`, `flush_pending_key_releases`, `toggle_to_passive` and on focus loss (about 80 lines)
-- [ ] F3 `windowing/src/window.rs`, `window_tests.rs` -- `apply_sources` refreshes the control status like `change_feed_state` (about 30 lines)
-- [ ] F4 `windowing/src/window.rs`, `window_tests.rs` -- starting or restarting the frame-rate count also empties `drop_counter` (about 50 lines)
-- [ ] F5 `windowing/src/window.rs`, `window_tests.rs` -- a mouse move redraws for the dot only when `cursor_dot::should_show` says it is drawn (about 40 lines)
+- [x] F3 `windowing/src/window.rs`, `window_tests.rs` -- `apply_sources` refreshes the control status like `change_feed_state` (about 30 lines)
+- [x] F4 `windowing/src/window.rs`, `window_tests.rs` -- starting or restarting the frame-rate count also empties `drop_counter` (about 50 lines)
+- [x] F5 `windowing/src/window.rs`, `window_tests.rs` -- a mouse move redraws for the dot only when `cursor_dot::should_show` says it is drawn (about 40 lines)
 - [x] F6 `core_pipeline/src/lib.rs` -- `FfmpegProvider::next_frame` reads on when the decoder asks for more data (`EAGAIN`) (about 40 lines)
 - [ ] F7 `windowing/src/window_tests.rs`, `frame_rate_tests.rs` -- the missing tests of row F7; each must fail when the line it protects is removed (about 150 lines)
 
@@ -82,6 +83,8 @@ Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing t
 ## Plan Change Log
 
 - 2026-12-27: P3 added. The owner decided that a source's own rate wins when it is higher (item 4.15).
+- 2026-12-27: P4 added. The owner decided that new cards are saved without a rate.
+- 2026-12-27: F5 does not use `cursor_dot::should_show`: while controlling, the dot is drawn over a visible system pointer too, and that stays. Drawing and mouse moves share `dot_is_shown` instead.
 
 ## Review Triage Log
 

@@ -167,6 +167,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 4.14 Bug found by T5b, by reading: with the default keys, Shift+Tab goes to the next source. `process_key` (`windowing/src/input.rs`) tries the next key first, and a key without a modifier matches with any modifier. First a test that fails, then the fix; it replaces the weak `shift_tab_triggers_cycle_prev`. (Owner, 2026-12-27.)
 - 4.15 Bug found by T5b, by reading: after one frame that takes longer than the frame interval, `frame_accumulator` (`cli_interface/src/capture_loop.rs`) is never spent, so the limit stays off until the source changes or an error resets it. Move the calculation into a function of its own, with tests on the real code, the first of which fails; then the fix. (Owner, 2026-12-27.)
   - Decided by the owner on 2026-12-27, because a limit that works again would hold back a faster source: a source's own rate wins when it is higher than `pipeline.fps`. GameStream: its `fps`. Capture cards: `target_fps`, only if it is set. VNC, SPICE and RDP follow `pipeline.fps`. The limit is that of the source on screen.
+  - Decided by the owner on 2026-12-27: a new source is saved without a `target_fps` ("Auto" in the settings) instead of 60, a rate nobody chose. Cards are still opened at 60. Sources already saved keep what they have.
 
 ## Step 5: Sound
 

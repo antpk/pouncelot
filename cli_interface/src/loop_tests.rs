@@ -681,8 +681,8 @@ fn a_higher_rate_of_the_source_lifts_the_limit() {
         ("card, higher", 30, Some(card(Some(60))), 60),
         ("card, lower", 60, Some(card(Some(30))), 60),
         ("card, not set", 30, Some(card(None)), 30),
-        // `desk()` carries the 60 that every new source gets.
-        ("VNC has no rate of its own", 30, Some(desk()), 30),
+        // Sources saved before December 2026 carry a 60 that nobody chose.
+        ("VNC has no rate of its own", 30, Some(ConfigDevice { target_fps: Some(60), ..desk() }), 30),
     ];
     for (name, pipeline_fps, source, expected) in rows {
         assert_eq!(crate::capture_loop::frame_rate_limit(pipeline_fps, source.as_ref()), expected, "{name}");
