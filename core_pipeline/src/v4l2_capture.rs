@@ -3718,149 +3718,141 @@ mod tests {
     // ---- Task 11.7: ctrl_class_for_id tests ----
 
     #[test]
-    fn test_ctrl_class_for_user_brightness() {
-        // V4L2_CID_BRIGHTNESS = 0x00980900 — user class
-        assert_eq!(ctrl_class_for_id(V4L2_CID_BRIGHTNESS), V4L2_CTRL_CLASS_USER);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_user_contrast() {
-        // V4L2_CID_CONTRAST = 0x00980901 — user class
-        assert_eq!(ctrl_class_for_id(V4L2_CID_CONTRAST), V4L2_CTRL_CLASS_USER);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_user_saturation() {
-        // V4L2_CID_SATURATION = 0x00980902 — user class
-        assert_eq!(ctrl_class_for_id(V4L2_CID_SATURATION), V4L2_CTRL_CLASS_USER);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_user_hue() {
-        // V4L2_CID_HUE = 0x00980903 — user class
-        assert_eq!(ctrl_class_for_id(V4L2_CID_HUE), V4L2_CTRL_CLASS_USER);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_any_user_range() {
-        // Any control ID with upper 16 bits == 0x0098 (USER class)
-        assert_eq!(ctrl_class_for_id(0x00980A00), V4L2_CTRL_CLASS_USER);
-        assert_eq!(ctrl_class_for_id(0x0098FFFF), V4L2_CTRL_CLASS_USER);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_uvc_power_line() {
-        // UVC class controls (0x00990xxx) → UVC class
-        // V4L2_CID_UVC_POWER_LINE_FREQUENCY = 0x00990001
-        assert_eq!(ctrl_class_for_id(0x00990001), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_for_any_uvc_range() {
-        // Any control ID with top 16 bits == 0x00990000 → UVC class
-        assert_eq!(ctrl_class_for_id(0x00990A00), V4L2_CTRL_CLASS_UVC);
-        assert_eq!(ctrl_class_for_id(0x0099FFFF), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_unknown_defaults_to_uvc() {
-        // Unknown control IDs (vendor-specific, other classes) default to UVC
-        // since these devices are UVC capture cards and vendor extensions live in UVC namespace.
-        assert_eq!(ctrl_class_for_id(0xDEAD0000), V4L2_CTRL_CLASS_UVC);
-        assert_eq!(ctrl_class_for_id(0x00000000), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_vendor_default_to_uvc() {
-        // Vendor-specific control IDs (e.g., 0x009AXXXX, FM_RX 0x0097XXXX) default to UVC.
-        assert_eq!(ctrl_class_for_id(0x009A1234), V4L2_CTRL_CLASS_UVC);
-        assert_eq!(ctrl_class_for_id(0x00970001), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_boundary_exact_user_base() {
-        // The literal V4L2_CTRL_CLASS_USER value itself should return USER class
-        assert_eq!(ctrl_class_for_id(V4L2_CTRL_CLASS_USER), V4L2_CTRL_CLASS_USER);
-        // Sub-user-range ID (FM_RX is 0x97, just below USER)
-        assert_eq!(ctrl_class_for_id(0x0097FFFF), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_boundary_exact_uvc_base() {
-        // The literal V4L2_CTRL_CLASS_UVC value itself should return UVC class
-        assert_eq!(ctrl_class_for_id(V4L2_CTRL_CLASS_UVC), V4L2_CTRL_CLASS_UVC);
-    }
-
-    #[test]
-    fn test_ctrl_class_zero_id() {
-        // Control ID 0 has no upper 16 bits matching USER or UVC → defaults to UVC
-        assert_eq!(ctrl_class_for_id(0x00000000), V4L2_CTRL_CLASS_UVC);
+    fn test_ctrl_class_for_id_table() {
+        // Each row: (name, control id, expected class).
+        let cases: &[(&str, u32, u32)] = &[
+            // V4L2_CID_BRIGHTNESS = 0x00980900 — user class
+            ("user_brightness", V4L2_CID_BRIGHTNESS, V4L2_CTRL_CLASS_USER),
+            // V4L2_CID_CONTRAST = 0x00980901 — user class
+            ("user_contrast", V4L2_CID_CONTRAST, V4L2_CTRL_CLASS_USER),
+            // V4L2_CID_SATURATION = 0x00980902 — user class
+            ("user_saturation", V4L2_CID_SATURATION, V4L2_CTRL_CLASS_USER),
+            // V4L2_CID_HUE = 0x00980903 — user class
+            ("user_hue", V4L2_CID_HUE, V4L2_CTRL_CLASS_USER),
+            // Any control ID with upper 16 bits == 0x0098 (USER class)
+            ("user_range_mid", 0x00980A00, V4L2_CTRL_CLASS_USER),
+            ("user_range_top", 0x0098FFFF, V4L2_CTRL_CLASS_USER),
+            // UVC class controls (0x00990xxx) → UVC class
+            // V4L2_CID_UVC_POWER_LINE_FREQUENCY = 0x00990001
+            ("uvc_power_line", 0x00990001, V4L2_CTRL_CLASS_UVC),
+            // Any control ID with top 16 bits == 0x00990000 → UVC class
+            ("uvc_range_mid", 0x00990A00, V4L2_CTRL_CLASS_UVC),
+            ("uvc_range_top", 0x0099FFFF, V4L2_CTRL_CLASS_UVC),
+            // Unknown control IDs (vendor-specific, other classes) default to UVC
+            // since these devices are UVC capture cards and vendor extensions live in UVC namespace.
+            ("unknown_vendor_class", 0xDEAD0000, V4L2_CTRL_CLASS_UVC),
+            // Vendor-specific control IDs (e.g., 0x009AXXXX, FM_RX 0x0097XXXX) default to UVC.
+            ("vendor_009A", 0x009A1234, V4L2_CTRL_CLASS_UVC),
+            ("fm_rx_0097", 0x00970001, V4L2_CTRL_CLASS_UVC),
+            // The literal V4L2_CTRL_CLASS_USER value itself should return USER class
+            ("boundary_exact_user_base", V4L2_CTRL_CLASS_USER, V4L2_CTRL_CLASS_USER),
+            // Sub-user-range ID (FM_RX is 0x97, just below USER)
+            ("boundary_just_below_user", 0x0097FFFF, V4L2_CTRL_CLASS_UVC),
+            // The literal V4L2_CTRL_CLASS_UVC value itself should return UVC class
+            ("boundary_exact_uvc_base", V4L2_CTRL_CLASS_UVC, V4L2_CTRL_CLASS_UVC),
+            // Control ID 0 has no upper 16 bits matching USER or UVC → defaults to UVC
+            ("zero_id", 0x00000000, V4L2_CTRL_CLASS_UVC),
+        ];
+        for (name, id, expected) in cases {
+            assert_eq!(
+                ctrl_class_for_id(*id),
+                *expected,
+                "ctrl_class_for_id({:#010X}) [{}]",
+                id,
+                name
+            );
+        }
     }
 
     // ---- MJPEG raw-YUV fallback: buffer layout classification ----
 
     #[test]
-    fn test_classify_raw_buffer_layout_yuyv422() {
-        // 4x4: YUYV422 needs 4*4*2 = 32 bytes
-        assert_eq!(
-            classify_raw_buffer_layout(32, 4, 4),
-            RawBufferLayout::Yuyv422
-        );
-        // Larger-than-needed buffer still classifies as YUYV422 (>= check)
-        assert_eq!(
-            classify_raw_buffer_layout(1024, 4, 4),
-            RawBufferLayout::Yuyv422
-        );
-    }
-
-    #[test]
-    fn test_classify_raw_buffer_layout_nv12() {
-        // 4x4: NV12 needs 4*4 + (4/2 * 4/2 * 2) = 16 + 8 = 24 bytes.
-        // Anything in [24, 32) is too small for YUYV422 but big enough for NV12.
-        for len in 24..32 {
-            assert_eq!(
-                classify_raw_buffer_layout(len, 4, 4),
-                RawBufferLayout::Nv12,
-                "len {} should classify as NV12 for 4x4",
-                len
-            );
-        }
-    }
-
-    #[test]
-    fn test_classify_raw_buffer_layout_too_small() {
-        // Below the NV12 requirement for 4x4 (24 bytes)
-        for len in 0..24 {
-            assert_eq!(
-                classify_raw_buffer_layout(len, 4, 4),
-                RawBufferLayout::TooSmall,
-                "len {} should classify as TooSmall for 4x4",
-                len
-            );
-        }
-    }
-
-    #[test]
-    fn test_classify_raw_buffer_layout_1080p_boundaries() {
+    fn test_classify_raw_buffer_layout_table() {
         // 1920x1080: YUYV422 = 4,147,200 bytes; NV12 = 2,073,600 + 1,036,800 = 3,110,400
         const YUYV: usize = 1920 * 1080 * 2;
         const NV12: usize = 1920 * 1080 + (1920 / 2) * 1080 / 2 * 2;
         assert_eq!(NV12, 3_110_400);
         assert_eq!(YUYV, 4_147_200);
 
-        assert_eq!(classify_raw_buffer_layout(YUYV - 1, 1920, 1080), RawBufferLayout::Nv12);
-        assert_eq!(classify_raw_buffer_layout(NV12, 1920, 1080), RawBufferLayout::Nv12);
-        assert_eq!(classify_raw_buffer_layout(NV12 - 1, 1920, 1080), RawBufferLayout::TooSmall);
-        assert_eq!(classify_raw_buffer_layout(YUYV, 1920, 1080), RawBufferLayout::Yuyv422);
-        assert_eq!(classify_raw_buffer_layout(YUYV + 1, 1920, 1080), RawBufferLayout::Yuyv422);
+        // Each row: (name, buffer sizes to try, width, height, expected layout).
+        let cases: Vec<(&str, Vec<usize>, u32, u32, RawBufferLayout)> = vec![
+            // 4x4: YUYV422 needs 4*4*2 = 32 bytes
+            ("yuyv422_exact_4x4", vec![32], 4, 4, RawBufferLayout::Yuyv422),
+            // Larger-than-needed buffer still classifies as YUYV422 (>= check)
+            ("yuyv422_oversized_4x4", vec![1024], 4, 4, RawBufferLayout::Yuyv422),
+            // 4x4: NV12 needs 4*4 + (4/2 * 4/2 * 2) = 16 + 8 = 24 bytes.
+            // Anything in [24, 32) is too small for YUYV422 but big enough for NV12.
+            ("nv12_window_4x4", (24..32).collect(), 4, 4, RawBufferLayout::Nv12),
+            // Below the NV12 requirement for 4x4 (24 bytes)
+            ("too_small_4x4", (0..24).collect(), 4, 4, RawBufferLayout::TooSmall),
+            // 1080p boundaries: one byte under/over each layout's requirement.
+            ("1080p_just_under_yuyv422_is_nv12", vec![YUYV - 1], 1920, 1080, RawBufferLayout::Nv12),
+            ("1080p_exact_nv12_is_nv12", vec![NV12], 1920, 1080, RawBufferLayout::Nv12),
+            ("1080p_just_under_nv12_is_too_small", vec![NV12 - 1], 1920, 1080, RawBufferLayout::TooSmall),
+            ("1080p_exact_yuyv422_is_yuyv422", vec![YUYV], 1920, 1080, RawBufferLayout::Yuyv422),
+            ("1080p_just_over_yuyv422_is_yuyv422", vec![YUYV + 1], 1920, 1080, RawBufferLayout::Yuyv422),
+            // A zero width or height describes no pixels: never match a layout,
+            // even when the buffer is large enough to "fit" an expected size of 0.
+            ("zero_dims_all_zero", vec![0], 0, 0, RawBufferLayout::TooSmall),
+            ("zero_width_480", vec![1_000_000], 0, 480, RawBufferLayout::TooSmall),
+            ("zero_height_640", vec![1_000_000], 640, 0, RawBufferLayout::TooSmall),
+        ];
+        for (name, lens, w, h, expected) in &cases {
+            for &len in lens {
+                assert_eq!(
+                    classify_raw_buffer_layout(len, *w, *h),
+                    *expected,
+                    "{}: len {} for {}x{}",
+                    name,
+                    len,
+                    w,
+                    h
+                );
+            }
+        }
     }
 
     #[test]
-    fn test_copy_plane_equal_strides() {
-        let src = [1u8, 2, 3, 4, 5, 6];
-        let mut dst = [0u8; 6];
-        copy_plane(&src, 3, &mut dst, 3, 3, 2);
-        assert_eq!(dst, [1u8, 2, 3, 4, 5, 6]);
+    fn test_copy_plane_table() {
+        // Each row: (name, src, src_stride, dst_stride, row_bytes, rows, expected dst).
+        // dst starts zeroed, like the freshly allocated destination planes.
+        let cases: &[(&str, &[u8], usize, usize, usize, usize, &[u8])] = &[
+            (
+                "equal_strides",
+                &[1u8, 2, 3, 4, 5, 6],
+                3,
+                3,
+                3,
+                2,
+                &[1u8, 2, 3, 4, 5, 6],
+            ),
+            (
+                // Source holds only 1 full row plus 1 byte: copy what fits, never panic.
+                "short_source_no_panic",
+                &[9u8, 8, 7, 6, 5],
+                4,
+                4,
+                4,
+                3,
+                &[9u8, 8, 7, 6, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (
+                // Destination holds only 1 full row plus 2 bytes: stop at the first
+                // row that does not fit, never panic.
+                "short_dst_no_panic",
+                &[1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+                4,
+                4,
+                4,
+                3,
+                &[1u8, 2, 3, 4, 0, 0],
+            ),
+        ];
+        for (name, src, src_stride, dst_stride, row_bytes, rows, expected) in cases {
+            let mut dst = vec![0u8; expected.len()];
+            copy_plane(src, *src_stride, &mut dst, *dst_stride, *row_bytes, *rows);
+            assert_eq!(dst, *expected, "{}", name);
+        }
     }
 
     #[test]
@@ -3888,27 +3880,6 @@ mod tests {
                 assert_eq!(dst[r * dst_stride + p], 0xAA, "row {} pad byte {}", r, p);
             }
         }
-    }
-
-    #[test]
-    fn test_copy_plane_short_source_no_panic() {
-        // Source holds only 1 full row plus 1 byte: copy what fits, never panic.
-        let src = [9u8, 8, 7, 6, 5];
-        let mut dst = [0u8; 12];
-        copy_plane(&src, 4, &mut dst, 4, 4, 3);
-        assert_eq!(&dst[0..4], &[9, 8, 7, 6]);
-        assert_eq!(&dst[4..12], &[0, 0, 0, 0, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn test_copy_plane_short_dst_no_panic() {
-        // Destination holds only 1 full row plus 2 bytes: stop at the first
-        // row that does not fit, never panic.
-        let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let mut dst = [0u8; 6];
-        copy_plane(&src, 4, &mut dst, 4, 4, 3);
-        assert_eq!(&dst[0..4], &[1, 2, 3, 4]);
-        assert_eq!(&dst[4..6], &[0, 0]);
     }
 
     // ---- expand_nv12_uv: NV12 UV plane row-doubling (odd-height safe) ----
@@ -3962,24 +3933,6 @@ mod tests {
     fn test_expand_nv12_uv_zero_dims_no_panic() {
         assert!(expand_nv12_uv(&[], 4, 0, 4).is_empty());
         assert!(expand_nv12_uv(&[], 4, 4, 0).is_empty());
-    }
-
-    #[test]
-    fn test_classify_raw_buffer_layout_zero_dimensions() {
-        // A zero width or height describes no pixels: never match a layout,
-        // even when the buffer is large enough to "fit" an expected size of 0.
-        assert_eq!(
-            classify_raw_buffer_layout(0, 0, 0),
-            RawBufferLayout::TooSmall
-        );
-        assert_eq!(
-            classify_raw_buffer_layout(1_000_000, 0, 480),
-            RawBufferLayout::TooSmall
-        );
-        assert_eq!(
-            classify_raw_buffer_layout(1_000_000, 640, 0),
-            RawBufferLayout::TooSmall
-        );
     }
 
     #[test]
