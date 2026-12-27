@@ -150,9 +150,9 @@ pub struct WindowManager {
     /// honoured while its `seq` still equals this counter (review fix: a
     /// late rejection must not revert a newer switch).
     switch_seq: u64,
-    /// An `ApplySources` command a full capture channel refused. Retried from
-    /// `about_to_wait`; `switch_feed` folds its target into this command
-    /// instead of overtaking it.
+    /// An `ApplySources` or `Switch` command a full capture channel refused.
+    /// Retried from `about_to_wait`; `switch_feed` folds its target into this
+    /// command instead of overtaking it.
     pending_capture_apply: Option<crate::live_apply::CaptureCommand>,
     /// Number of configured capture devices (for cycling bounds).
     device_count: usize,
@@ -2281,6 +2281,9 @@ impl WindowManager {
         if let crate::live_apply::CaptureCommand::ApplySources { epoch, .. } = cmd {
             debug!("Capture: applying source list (epoch {})", epoch);
         }
+        // The new list also replaces a command that still waits: a switch's
+        // number belongs to the old list.
+        self.pending_capture_apply = None;
         let Some(ref tx) = self.feed_switch_tx else {
             return;
         };
@@ -2296,8 +2299,8 @@ impl WindowManager {
         }
     }
 
-    /// Retry the pending [`crate::live_apply::CaptureCommand::ApplySources`]
-    /// a full capture channel refused. Delivered or disconnected: dropped.
+    /// Retry the pending `ApplySources` or `Switch` command a full capture
+    /// channel refused. Delivered or disconnected: dropped.
     /// Still full: kept for the next tick. Called from `about_to_wait` and
     /// before any other capture command is sent, so an apply is never
     /// overtaken.
@@ -2311,23 +2314,23 @@ impl WindowManager {
         };
         match tx.try_send(cmd) {
             Ok(()) => {
-                debug!("Capture: pending ApplySources delivered");
+                debug!("Capture: pending command delivered");
             }
             Err(crossbeam_channel::TrySendError::Full(kept)) => {
                 self.pending_capture_apply = Some(kept);
             }
             Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                warn!("Capture channel DISCONNECTED — pending ApplySources dropped");
+                warn!("Capture channel DISCONNECTED — pending command dropped");
             }
         }
     }
 
     /// Send a capture-thread command without blocking, never overtaking a
-    /// pending [`crate::live_apply::CaptureCommand::ApplySources`]: flush it
-    /// first; if the channel is still full, fold a `Switch` into the pending
-    /// apply's `active` index instead of queueing it — the apply carries the
-    /// new source list, so the switch's index refers to that list, and the
-    /// capture thread honours the apply's `active` when it delivers it.
+    /// pending one: flush it first. If the channel is still full, a `Switch`
+    /// replaces a pending `Switch`, or is folded into a pending
+    /// `ApplySources`' `active` index — the apply carries the new source list,
+    /// so the switch's index refers to that list, and the capture thread
+    /// honours the apply's `active` when it delivers it.
     fn send_capture_command(&mut self, mut cmd: crate::live_apply::CaptureCommand) {
         use crate::live_apply::CaptureCommand;
         // Every switch carries a fresh sequence number: a rejection is only
@@ -2346,17 +2349,24 @@ impl WindowManager {
                     return;
                 }
             }
-            // Otherwise the pending apply was delivered (or the command is
-            // not a Switch): fall through and send normally.
+            // Otherwise nothing is pending any more, or an older Switch is,
+            // which a new one replaces below.
         }
+        let is_switch = matches!(cmd, CaptureCommand::Switch { .. });
         if let Some(ref tx) = self.feed_switch_tx {
             match tx.try_send(cmd) {
+                // The channel may have got room since the retry above.
+                Ok(()) if is_switch => self.pending_capture_apply = None,
                 Ok(()) => {}
+                // The keyboard already goes to the new source: the picture
+                // must follow, so a switch is kept and sent later.
+                Err(crossbeam_channel::TrySendError::Full(kept)) if is_switch => {
+                    debug!("Capture channel full — Switch kept pending for retry");
+                    self.pending_capture_apply = Some(kept);
+                }
                 Err(crossbeam_channel::TrySendError::Full(_)) => {
-                    // Only ApplySources is kept pending; a full Switch or
-                    // RetrySource is dropped, as before (the next password
-                    // save signals again).
-                    debug!("Capture channel full — Switch/RetrySource dropped");
+                    // The next password save signals again.
+                    debug!("Capture channel full — RetrySource dropped");
                 }
                 Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                     warn!("Capture channel DISCONNECTED — command dropped");

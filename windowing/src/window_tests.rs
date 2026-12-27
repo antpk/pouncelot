@@ -3890,6 +3890,52 @@ fn pending_apply_sources_is_retried_from_the_event_loop() {
     }
 }
 
+/// A window with sources A, B and C on the first one, whose capture queue has
+/// room for one command and is full.
+fn wm_with_full_capture_queue() -> (WindowManager, crossbeam::channel::Receiver<crate::live_apply::CaptureCommand>) {
+    let mut wm = wm_with_devices(3);
+    let (tx, rx) = crossbeam::channel::bounded(1);
+    tx.try_send(crate::live_apply::CaptureCommand::Switch { feed: 0, seq: 0 }).expect("fill");
+    wm.set_feed_switch_tx(tx);
+    (wm, rx)
+}
+
+/// The keyboard already goes to the new source, so the picture must follow,
+/// however long the capture thread is busy.
+#[test]
+fn a_switch_that_finds_the_queue_full_is_sent_later() {
+    let (mut wm, rx) = wm_with_full_capture_queue();
+    wm.switch_feed(2);
+    wm.retry_pending_capture_apply(); // still full
+    wm.switch_feed(3); // the newer switch wins
+    let latest = wm.switch_seq;
+    rx.try_recv().expect("the command that filled the queue");
+    wm.retry_pending_capture_apply();
+    match rx.try_recv() {
+        Ok(crate::live_apply::CaptureCommand::Switch { feed, seq }) => {
+            assert_eq!((feed, seq), (wm.active_feed, latest));
+            assert_eq!(feed, 2);
+        }
+        other => panic!("expected the last switch, got {other:?}"),
+    }
+    wm.retry_pending_capture_apply();
+    assert!(rx.try_recv().is_err(), "sent once");
+}
+
+/// The number of a waiting switch belongs to the old list; the new list
+/// brings its own active source.
+#[test]
+fn a_new_source_list_drops_a_waiting_switch() {
+    let (mut wm, rx) = wm_with_full_capture_queue();
+    wm.switch_feed(2);
+    rx.try_recv().expect("the command that filled the queue");
+    let devices = two_source_config().devices;
+    wm.send_capture_apply(crate::live_apply::CaptureCommand::ApplySources { epoch: 1, devices, active: Some(0) });
+    assert!(matches!(rx.try_recv(), Ok(crate::live_apply::CaptureCommand::ApplySources { .. })));
+    wm.retry_pending_capture_apply();
+    assert!(rx.try_recv().is_err(), "nothing follows the list");
+}
+
 #[test]
 fn switch_feed_folds_into_a_pending_apply_instead_of_overtaking() {
     let (mut wm, _sink) = wm_with_fake_sink();

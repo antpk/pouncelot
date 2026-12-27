@@ -65,7 +65,7 @@ context:
 - [x] P4 `pouncelot-config/src/lib.rs` (`with_defaults`), tests in `source_editor.rs` and `welcome.rs` -- new sources are saved without a `target_fps` (about 25 lines)
 
 Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing test first and in its own commit:
-- [ ] F1 `windowing/src/window.rs`, `window_tests.rs` -- a `Switch` that the full capture queue refuses is kept and sent on a later tick, like `ApplySources`. `pending_capture_apply` then holds either command: a newer switch replaces a waiting one, and a new source list drops a waiting switch (its number belongs to the old list). `RetrySource` stays as it is (about 90 lines)
+- [x] F1 `windowing/src/window.rs`, `window_tests.rs` -- a `Switch` that the full capture queue refuses is kept and sent on a later tick, like `ApplySources`. `pending_capture_apply` then holds either command: a newer switch replaces a waiting one, and a new source list drops a waiting switch (its number belongs to the old list). `RetrySource` stays as it is (about 90 lines)
 - [ ] F2 `windowing/src/forward_flow.rs`, `window.rs`, `window_tests.rs` -- a delivered `ReleaseAll` also settles `pending_release_all` and `pending_key_release`: in `retry_pending_kvm_must_deliver`, `flush_pending_key_releases`, `toggle_to_passive` and on focus loss (about 80 lines)
 - [x] F3 `windowing/src/window.rs`, `window_tests.rs` -- `apply_sources` refreshes the control status like `change_feed_state` (about 30 lines)
 - [x] F4 `windowing/src/window.rs`, `window_tests.rs` -- starting or restarting the frame-rate count also empties `drop_counter` (about 50 lines)
