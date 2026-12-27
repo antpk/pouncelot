@@ -2507,66 +2507,44 @@ fn shortcut_inhibit_follows_kvm_state_focus_feed_switch_and_shutdown() {
 }
 
 #[test]
-fn overlay_redraw_throttles_live_overlay() {
-    // Live within the throttle window: no redraw due yet.
-    assert!(!overlay_redraw_due(
-        true, true, false, Duration::from_millis(5)
-    ));
-    assert!(!overlay_redraw_due(
-        true, true, false, Duration::from_millis(14)
-    ));
-    // Live after the interval has passed: redraw due.
-    assert!(overlay_redraw_due(
-        true, true, false, Duration::from_millis(15)
-    ));
-    // First frame of a newly live overlay is still throttled (spaced out
-    // like every other live-overlay redraw).
-    assert!(!overlay_redraw_due(
-        true, false, false, Duration::from_millis(0)
-    ));
-}
-
-#[test]
-fn overlay_redraw_clear_frame_throttled_within_interval() {
-    // Overlay just expired (was live, not live now): the clear frame is
-    // still throttled inside the interval — a window that cannot present
-    // (minimized/occluded) would otherwise request a redraw on every
-    // event-loop pass. At most one interval late is imperceptible.
-    assert!(!overlay_redraw_due(
-        false, true, false, Duration::from_millis(0)
-    ));
-    assert!(!overlay_redraw_due(
-        false, true, false, Duration::from_millis(1)
-    ));
-    // After the interval: the clear frame fires.
-    assert!(overlay_redraw_due(
-        false, true, false, Duration::from_millis(15)
-    ));
-}
-
-#[test]
-fn overlay_redraw_generation_change_throttled_within_interval() {
-    // Overlay state changed: same throttle as every other path — within
-    // the interval it is not due (one interval late is fine), after it
-    // the redraw fires even with nothing live.
-    assert!(!overlay_redraw_due(
-        true, true, true, Duration::from_millis(0)
-    ));
-    assert!(!overlay_redraw_due(
-        false, false, true, Duration::from_millis(1)
-    ));
-    assert!(overlay_redraw_due(
-        false, false, true, Duration::from_millis(15)
-    ));
-}
-
-#[test]
-fn overlay_redraw_idle_never_fires() {
-    // Nothing live, no transition, no state change: never request a
-    // redraw, no matter how much time passed.
-    assert!(!overlay_redraw_due(
-        false, false, false, Duration::from_secs(60)
-    ));
+fn overlay_redraw_due_table() {
+    // Every redraw path goes through the one pure helper: all of them are
+    // throttled to one redraw per 15 ms, and an idle overlay never fires.
+    // Rows: (name, live, was_live, generation_changed, since, expected).
+    let rows = [
+        // Live within the throttle window: no redraw due yet.
+        ("live_5ms", true, true, false, Duration::from_millis(5), false),
+        ("live_14ms", true, true, false, Duration::from_millis(14), false),
+        // Live after the interval has passed: redraw due.
+        ("live_after_interval", true, true, false, Duration::from_millis(15), true),
+        // First frame of a newly live overlay is still throttled (spaced
+        // out like every other live-overlay redraw).
+        ("newly_live_first_frame", true, false, false, Duration::from_millis(0), false),
+        // Overlay just expired (was live, not live now): the clear frame is
+        // still throttled inside the interval — a window that cannot present
+        // (minimized/occluded) would otherwise request a redraw on every
+        // event-loop pass. At most one interval late is imperceptible.
+        ("clear_frame_0ms", false, true, false, Duration::from_millis(0), false),
+        ("clear_frame_1ms", false, true, false, Duration::from_millis(1), false),
+        // After the interval: the clear frame fires.
+        ("clear_frame_after_interval", false, true, false, Duration::from_millis(15), true),
+        // Overlay state changed: same throttle as every other path — within
+        // the interval it is not due (one interval late is fine), after it
+        // the redraw fires even with nothing live.
+        ("gen_change_live_0ms", true, true, true, Duration::from_millis(0), false),
+        ("gen_change_idle_1ms", false, false, true, Duration::from_millis(1), false),
+        ("gen_change_after_interval", false, false, true, Duration::from_millis(15), true),
+        // Nothing live, no transition, no state change: never request a
+        // redraw, no matter how much time passed.
+        ("idle_never_fires", false, false, false, Duration::from_secs(60), false),
+    ];
+    for (name, live, was_live, generation_changed, since, expected) in rows {
+        assert_eq!(
+            overlay_redraw_due(live, was_live, generation_changed, since),
+            expected,
+            "{name}: live={live} was_live={was_live} gen_changed={generation_changed} since={since:?}"
+        );
+    }
 }
 
 #[test]
