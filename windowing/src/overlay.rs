@@ -2125,19 +2125,14 @@ mod tests {
     }
 
     #[test]
-    fn toggle_indicator_active_shows_label() {
-        let mut overlay = Overlay::default();
-        overlay.show_toggle_indicator(true);
-        let texts = rendered_texts(&overlay);
-        assert!(joined(&texts).contains("Control on"), "shapes: {texts:?}");
-    }
-
-    #[test]
-    fn toggle_indicator_passive_shows_label() {
-        let mut overlay = Overlay::default();
-        overlay.show_toggle_indicator(false);
-        let texts = rendered_texts(&overlay);
-        assert_eq!(joined(&texts), "Control off");
+    fn toggle_indicator_shows_label_for_state() {
+        // active=true shows "Control on", active=false shows "Control off"
+        for (active, expected) in [(true, "Control on"), (false, "Control off")] {
+            let mut overlay = Overlay::default();
+            overlay.show_toggle_indicator(active);
+            let texts = rendered_texts(&overlay);
+            assert!(joined(&texts).contains(expected), "toggle_indicator({active}): shapes {texts:?}");
+        }
     }
 
     #[test]
@@ -2734,36 +2729,22 @@ mod tests {
     }
 
     #[test]
-    fn kvm_status_pill_visible_when_osd_hidden() {
-        let mut overlay = Overlay::default();
-        overlay.set_kvm_connection_status("Disconnected".to_string());
-        let texts = rendered_texts(&overlay);
-        assert!(joined(&texts).contains("Disconnected"), "shapes: {texts:?}");
-    }
-
-    #[test]
-    fn kvm_status_pill_hidden_when_connected() {
-        let mut overlay = Overlay::default();
-        overlay.set_kvm_connection_status("Connected".to_string());
-        let texts = rendered_texts(&overlay);
-        assert!(!joined(&texts).contains("Connected"), "shapes: {texts:?}");
-    }
-
-    #[test]
-    fn kvm_status_pill_hidden_when_see_only() {
+    fn kvm_status_pill_shows_problems_and_hides_healthy_states() {
         // "See-only" is not a problem: showing it would leave the pill on
         // screen permanently on see-only targets. Only "Disconnected" and
         // "Err..." strings qualify.
-        let mut overlay = Overlay::default();
-        overlay.set_kvm_connection_status("See-only".to_string());
-        let texts = rendered_texts(&overlay);
-        assert!(!joined(&texts).contains("See-only"), "shapes: {texts:?}");
-
-        // Error strings still show.
-        let mut overlay = Overlay::default();
-        overlay.set_kvm_connection_status("Err(serial): timeout".to_string());
-        let texts = rendered_texts(&overlay);
-        assert!(joined(&texts).contains("Err(serial): timeout"), "shapes: {texts:?}");
+        for (status, expected_visible) in [
+            ("Disconnected", true),
+            ("Connected", false),
+            ("See-only", false),
+            ("Err(serial): timeout", true),
+        ] {
+            let mut overlay = Overlay::default();
+            overlay.set_kvm_connection_status(status.to_string());
+            let texts = rendered_texts(&overlay);
+            let contains = joined(&texts).contains(status);
+            assert_eq!(contains, expected_visible, "kvm_status_pill({status}): expected visible={expected_visible}, shapes {texts:?}");
+        }
     }
 
     #[test]
@@ -2910,21 +2891,19 @@ mod tests {
     }
 
     #[test]
-    fn network_status_none_renders_nothing() {
+    fn network_status_streaming_and_none_render_nothing() {
+        // None status: no network status set.
         let overlay = Overlay::default();
-        assert_eq!(overlay.network_status, None);
+        assert_eq!(overlay.network_status, None, "network_status_none");
         let texts = rendered_texts(&overlay);
-        assert!(!joined(&texts).contains("Streaming"), "shapes: {texts:?}");
-    }
+        assert!(!joined(&texts).contains("Streaming"), "network_status_none: shapes {texts:?}");
 
-    #[test]
-    fn network_status_streaming_renders_nothing() {
-        // A healthy stream must not cover the remote desktop (live test,
-        // 2026-12-17): the pill only shows for transient and error states.
+        // Streaming status: a healthy stream must not cover the remote desktop
+        // (live test, 2026-12-17): the pill only shows for transient and error states.
         let mut overlay = Overlay::default();
         overlay.set_network_status(Some(NetworkFeedStatus::Streaming));
         let texts = rendered_texts(&overlay);
-        assert!(!joined(&texts).contains("Streaming"), "Streaming pill drawn: {texts:?}");
+        assert!(!joined(&texts).contains("Streaming"), "network_status_streaming: Streaming pill drawn: {texts:?}");
     }
 
     #[test]
@@ -3039,57 +3018,29 @@ mod tests {
     }
 
     #[test]
-    fn password_request_hidden_while_a_modal_is_open() {
+    fn password_request_hidden_while_blocked_by_higher_priority_ui() {
         // R3: the settings panel and welcome page paint over the overlay;
         // a centred request would shine through the translucent panel.
-        let mut overlay = Overlay::default();
-        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
-        overlay.set_modal_open(true);
-        assert!(
-            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
-            "the request must not shine through the open modal"
-        );
-    }
-
-    #[test]
-    fn password_request_hidden_while_the_error_overlay_shows() {
-        // R3: the error overlay has its own centred text — the request must
-        // not compete with it.
-        let mut overlay = Overlay::default();
-        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
-        overlay.set_error_state(ErrorState::Disconnected);
-        assert!(
-            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
-            "the request must not show while the error overlay is up"
-        );
-    }
-
-    // --- R5: the render output, not just the text -------------------------
-    //
-    // The centring priority (no sources, then the capture problem, then
-    // the request) and the status gate live in `render`; these assert the
-    // drawn output so a change there cannot pass unnoticed.
-
-    #[test]
-    fn password_request_not_drawn_with_a_capture_problem() {
-        let mut overlay = Overlay::default();
-        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
-        overlay.set_capture_problem(Some("No signal".to_string()));
-        assert!(
-            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
-            "the capture problem wins the centre"
-        );
-    }
-
-    #[test]
-    fn password_request_not_drawn_with_no_sources() {
-        let mut overlay = Overlay::default();
-        overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
-        overlay.set_no_sources(true);
-        assert!(
-            !joined(&rendered_texts(&overlay)).contains("This source needs a password"),
-            "the no-sources hint wins the centre"
-        );
+        // R5: the render output, not just the text. The centring priority
+        // (no sources, then the capture problem, then the request) and the
+        // status gate live in `render`; these assert the drawn output so a
+        // change there cannot pass unnoticed.
+        let blockers: [(&str, fn(&mut Overlay)); 4] = [
+            ("modal_open", |o| o.set_modal_open(true)),
+            ("error_overlay", |o| o.set_error_state(ErrorState::Disconnected)),
+            ("capture_problem", |o| o.set_capture_problem(Some("No signal".to_string()))),
+            ("no_sources", |o| o.set_no_sources(true)),
+        ];
+        for (msg, block) in blockers {
+            let mut overlay = Overlay::default();
+            overlay.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+            block(&mut overlay);
+            let texts = rendered_texts(&overlay);
+            assert!(
+                !joined(&texts).contains("This source needs a password"),
+                "{msg}: the request must not be drawn"
+            );
+        }
     }
 
     #[test]

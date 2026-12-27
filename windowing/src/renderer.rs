@@ -1497,15 +1497,11 @@ mod tests {
     }
 
     #[test]
-    fn test_vertex_buffer_geometry() {
-        assert_eq!(VERTICES.len(), 4);
-        assert_eq!(INDICES.len(), 6);
-        assert_eq!(std::mem::size_of::<Vertex>(), 16);
-    }
-
-    #[test]
-    fn test_index_order_clockwise() {
-        assert_eq!(INDICES, &[0, 1, 2, 0, 2, 3]);
+    fn test_vertex_buffer_geometry_and_index_order() {
+        assert_eq!(VERTICES.len(), 4, "VERTICES.len()");
+        assert_eq!(INDICES.len(), 6, "INDICES.len()");
+        assert_eq!(std::mem::size_of::<Vertex>(), 16, "size_of::<Vertex>()");
+        assert_eq!(INDICES, &[0, 1, 2, 0, 2, 3], "INDICES");
     }
 
     #[test]
@@ -1578,15 +1574,7 @@ mod tests {
         assert_eq!(stripped, data);
     }
 
-    #[test]
-    fn test_rgba_passthrough() {
-        // Verify RGBA data passes through unchanged (no RGB→RGBA conversion needed).
-        // The renderer now accepts RGBA directly from swscale, eliminating the
-        // previous .chunks(3).flat_map() double-conversion overhead.
-        let rgba: Vec<u8> = vec![255, 128, 64, 255, 0, 255, 128, 255];
-        assert_eq!(rgba.len(), 8); // 2 pixels × 4 bytes
-        assert_eq!(rgba, vec![255, 128, 64, 255, 0, 255, 128, 255]);
-    }
+
 
     // E09-REQ-01: a full-colour frame passes through the single-texture
     // path byte-for-byte. Draws a 4x2 RGBA texture (the four primaries plus

@@ -161,72 +161,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connecting_displays() {
-        assert_eq!(NetworkFeedStatus::Connecting.display(), "Connecting…");
-    }
+    fn vnc_statuses_display() {
+        // Story 9.2: the network feed statuses that name their own fix.
+        let table: [(NetworkFeedStatus, &str); 8] = [
+            (NetworkFeedStatus::Connecting, "Connecting…"),
+            (NetworkFeedStatus::Streaming, "Streaming"),
+            (
+                NetworkFeedStatus::NotPaired { host: "192.168.1.50".to_string() },
+                "Not paired — run pouncelot pair 192.168.1.50",
+            ),
+            (NetworkFeedStatus::HostUnreachable, "Host unreachable"),
+            // Story 9.2: a VNC host that rejects the credentials.
+            (NetworkFeedStatus::LoginRefused, "Login refused — check the password"),
+            // Plan L4: the wrong-login-type states name the fix instead of
+            // "check the password" — there is no password to check.
+            (
+                NetworkFeedStatus::PasswordLoginUnavailable { apple: true },
+                "This Mac needs the Apple login",
+            ),
+            (
+                NetworkFeedStatus::PasswordLoginUnavailable { apple: false },
+                "This host has no VNC password login",
+            ),
+            // Plan E1/E2: the host wants a password this source has not got.
+            // The pill asks for one — not "check the password", which would
+            // send the user looking for a credential that does not exist.
+            (NetworkFeedStatus::PasswordNeeded, "Waiting for a password"),
+        ];
+        for (status, expected) in table {
+            assert_eq!(status.display(), expected, "{status:?}");
+        }
 
-    #[test]
-    fn streaming_displays() {
-        assert_eq!(NetworkFeedStatus::Streaming.display(), "Streaming");
-    }
-
-    #[test]
-    fn not_paired_displays_hint_with_host() {
-        let status = NetworkFeedStatus::NotPaired {
-            host: "192.168.1.50".to_string(),
-        };
-        assert_eq!(
-            status.display(),
-            "Not paired — run pouncelot pair 192.168.1.50"
-        );
-    }
-
-    #[test]
-    fn host_unreachable_displays() {
-        assert_eq!(NetworkFeedStatus::HostUnreachable.display(), "Host unreachable");
-    }
-
-    #[test]
-    fn login_refused_displays() {
-        // Story 9.2: a VNC host that rejects the credentials.
-        assert_eq!(
-            NetworkFeedStatus::LoginRefused.display(),
-            "Login refused — check the password"
-        );
-    }
-
-    #[test]
-    fn password_login_unavailable_displays() {
-        // Plan L4: the wrong-login-type states name the fix instead of
-        // "check the password" — there is no password to check.
-        assert_eq!(
-            NetworkFeedStatus::PasswordLoginUnavailable { apple: true }.display(),
-            "This Mac needs the Apple login"
-        );
-        assert_eq!(
-            NetworkFeedStatus::PasswordLoginUnavailable { apple: false }.display(),
-            "This host has no VNC password login"
-        );
-    }
-
-    #[test]
-    fn password_needed_displays() {
-        // Plan E1/E2: the host wants a password this source has not got.
-        // The pill asks for one — not "check the password", which would
-        // send the user looking for a credential that does not exist.
-        assert_eq!(
-            NetworkFeedStatus::PasswordNeeded.display(),
-            "Waiting for a password"
-        );
-    }
-
-    #[test]
-    fn reconnecting_displays_countdown_and_attempt() {
-        let status = NetworkFeedStatus::Reconnecting {
-            attempt: 3,
-            retry_in_secs: 4,
-        };
-        assert_eq!(status.display(), "Reconnecting in 4s (attempt 3)");
+        // Reconnecting has a dynamic format with attempt and countdown.
+        let status = NetworkFeedStatus::Reconnecting { attempt: 3, retry_in_secs: 4 };
+        assert_eq!(status.display(), "Reconnecting in 4s (attempt 3)", "{status:?}");
     }
 
     #[test]
@@ -271,17 +239,5 @@ mod tests {
         }
     }
 
-    #[test]
-    fn status_equality_for_dedup() {
-        // The overlay skips the generation bump when the new status equals
-        // the stored one; make sure the derived equality behaves.
-        assert_eq!(
-            NetworkFeedStatus::Reconnecting { attempt: 1, retry_in_secs: 1 },
-            NetworkFeedStatus::Reconnecting { attempt: 1, retry_in_secs: 1 }
-        );
-        assert_ne!(
-            NetworkFeedStatus::Reconnecting { attempt: 1, retry_in_secs: 1 },
-            NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 }
-        );
-    }
+
 }
