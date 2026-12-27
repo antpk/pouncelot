@@ -181,25 +181,10 @@ mod tests {
         cond(cache)
     }
 
+    // Every get before the reply is Loading; the query worker runs once per
+    // by-id; after the poll every get is Ready holding the queried modes.
     #[test]
-    fn loading_then_ready_after_poll() {
-        let count = Arc::new(AtomicUsize::new(0));
-        let mut cache = ModeCache::default();
-        cache.set_query(Some(counting_query(count.clone())));
-        assert_eq!(cache.get("/dev/v4l/by-id/x", false), Some(&ModeState::Loading));
-        assert!(poll_until(&mut cache, |c| c
-            .states
-            .get("/dev/v4l/by-id/x")
-            .is_some_and(|s| matches!(s, ModeState::Ready(_)))));
-        assert_eq!(
-            cache.get("/dev/v4l/by-id/x", false),
-            Some(&ModeState::Ready(modes()))
-        );
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn query_called_once_per_by_id() {
+    fn loading_then_ready_after_one_query() {
         let count = Arc::new(AtomicUsize::new(0));
         let mut cache = ModeCache::default();
         cache.set_query(Some(counting_query(count.clone())));
@@ -320,11 +305,5 @@ mod tests {
         assert_eq!(cache.get("", false), None);
         assert_eq!(cache.get("", true), None);
         assert_eq!(count.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn poll_without_in_flight_is_false() {
-        let mut cache = ModeCache::default();
-        assert!(!cache.poll());
     }
 }

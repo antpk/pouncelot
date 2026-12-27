@@ -54,9 +54,9 @@ context:
 - [x] `windowing/src/{settings_panel,source_editor,remote_editor,spice_editor,sources_list}.rs` -- listed entries
 - [x] `windowing/src/{overlay,network_status,renderer,gamestream_sink}.rs` -- listed entries
 - [x] `windowing/src/{remote_sink,kvm_manager}.rs` -- protected merges
-- [ ] `windowing/src/{app_menu,card_modes,clipboard,clipboard_flow_tests}.rs` -- listed entries
-- [ ] `windowing/src/{cursor_dot,feed_menu,frame_rate_tests,input}.rs` -- listed merges
-- [ ] `windowing/src/{new_window,video_rect,welcome}.rs` -- listed merges
+- [x] `windowing/src/{app_menu,card_modes,clipboard,clipboard_flow_tests}.rs` -- listed entries
+- [x] `windowing/src/{cursor_dot,feed_menu,frame_rate_tests,input}.rs` -- listed merges
+- [x] `windowing/src/{new_window,video_rect,welcome}.rs` -- listed merges
 - [ ] `cli_interface/src/main.rs`, `device_manager/src/config.rs` -- move the seven tests; delete the listed ones and their unused helpers
 - [ ] `cli_interface/src/driver_feed.rs` -- two tables
 - [ ] `device_manager`, `pouncelot-config`, `pouncelot-types` -- listed entries
@@ -70,6 +70,7 @@ context:
 
 ## Implementation Notes
 
+- Kept, not merged, because the table came out longer or needed branches: the three `should_show_*` tests (cursor_dot.rs); `degenerate_geometry_returns_none` and `points_just_outside_return_none` (video_rect.rs); the three `paste_dropped_after_*` tests (clipboard_flow_tests.rs); all six listed in feed_menu.rs (status events, late reachability, probe over the channel).
 - Kept, not merged (settings_panel.rs): the four `chooser_adds_*_and_refuses_empty_host` tests: the table needed two closures of long asserts per row and came out longer than the originals.
 - Kept, not merged (window_tests.rs): the 8 `open_settings_panel_*` tests of the third entry: the table came out as long as the originals and harder to read (four rows need their own configuration).
 - Kept, not merged (window_tests.rs): `hold_right_ctrl_toggles_kvm_after_the_hold_time` / `..._again_toggles_back_to_passive` and `settings_open_pauses_kvm_and_close_restores_it` / `..._with_kvm_off_leaves_kvm_off_on_close`: as tables they needed `if` branches per row, grew longer and read worse (stuck-key guards).

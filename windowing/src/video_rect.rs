@@ -102,59 +102,52 @@ mod tests {
 
     // --- map_to_video_rect ---
 
+    // map_to_video_rect(window_w, window_h, video_w, video_h, x, y): window
+    // points map into video coordinates, or None outside the drawn picture.
     #[test]
-    fn exact_fit_maps_identity() {
-        // Window == video: no bars, scale 1.
-        let got = map_to_video_rect(1920, 1080, 1920, 1080, 100.0, 50.0);
-        assert_eq!(got, Some((100, 50, 1920, 1080)));
-        // Corner points.
-        assert_eq!(map_to_video_rect(1920, 1080, 1920, 1080, 0.0, 0.0), Some((0, 0, 1920, 1080)));
-        assert_eq!(map_to_video_rect(1920, 1080, 1920, 1080, 1919.0, 1079.0), Some((1919, 1079, 1920, 1080)));
-        // Outside on both axes.
-        assert_eq!(map_to_video_rect(1920, 1080, 1920, 1080, 1920.0, 500.0), None);
-        assert_eq!(map_to_video_rect(1920, 1080, 1920, 1080, 500.0, 1080.0), None);
-    }
-
-    #[test]
-    fn letterbox_tall_window_has_top_bottom_bars() {
-        // 800x900 window, 800x400 video: scale = min(1, 2.25) = 1... wait:
-        // scale = min(800/800, 900/400) = min(1, 2.25) = 1 -> display 800x400,
-        // vertical bars of (900-400)/2 = 250 top and bottom.
-        let got = map_to_video_rect(800, 900, 800, 400, 400.0, 250.0);
-        // Point at top edge of video, horizontally centred -> (400, 0).
-        assert_eq!(got, Some((400, 0, 800, 400)));
-        // Point in the top bar -> None.
-        assert_eq!(map_to_video_rect(800, 900, 800, 400, 400.0, 100.0), None);
-        // Point in the bottom bar -> None.
-        assert_eq!(map_to_video_rect(800, 900, 800, 400, 400.0, 800.0), None);
-        // Middle of video.
-        assert_eq!(map_to_video_rect(800, 900, 800, 400, 400.0, 450.0), Some((400, 200, 800, 400)));
-    }
-
-    #[test]
-    fn pillarbox_wide_window_has_left_right_bars() {
-        // 1600x400 window, 800x400 video: scale = min(2, 1) = 1 -> display
-        // 800x400 centered, horizontal bars of 400 each side.
-        let got = map_to_video_rect(1600, 400, 800, 400, 400.0, 200.0);
-        // Point at left edge of video, vertically centred -> (0, 200).
-        assert_eq!(got, Some((0, 200, 800, 400)));
-        // Left bar.
-        assert_eq!(map_to_video_rect(1600, 400, 800, 400, 100.0, 200.0), None);
-        // Right bar.
-        assert_eq!(map_to_video_rect(1600, 400, 800, 400, 1500.0, 200.0), None);
-        // Middle.
-        assert_eq!(map_to_video_rect(1600, 400, 800, 400, 800.0, 200.0), Some((400, 200, 800, 400)));
-    }
-
-    #[test]
-    fn scaled_video_maps_proportionally() {
-        // 1920x1080 window, 960x540 video: scale = min(2, 2) = 2 -> display
-        // 1920x1080 fills window. Video point (100, 50) -> window (200, 100).
-        let got = map_to_video_rect(1920, 1080, 960, 540, 200.0, 100.0);
-        assert_eq!(got, Some((100, 50, 960, 540)));
-        // Downscale: 3840x2160 window, 1920x1080 video, scale 2.
-        let got = map_to_video_rect(3840, 2160, 1920, 1080, 100.0, 50.0);
-        assert_eq!(got, Some((50, 25, 1920, 1080)));
+    fn map_to_video_rect_table() {
+        // (name, window w/h, video w/h, point x/y, expected)
+        let rows: &[(&str, u32, u32, u32, u32, f64, f64, Option<(i16, i16, i16, i16)>)] = &[
+            // Window == video: no bars, scale 1.
+            ("exact fit", 1920, 1080, 1920, 1080, 100.0, 50.0, Some((100, 50, 1920, 1080))),
+            // Corner points.
+            ("exact fit, top-left corner", 1920, 1080, 1920, 1080, 0.0, 0.0, Some((0, 0, 1920, 1080))),
+            ("exact fit, bottom-right corner", 1920, 1080, 1920, 1080, 1919.0, 1079.0, Some((1919, 1079, 1920, 1080))),
+            // Outside on both axes.
+            ("exact fit, x outside", 1920, 1080, 1920, 1080, 1920.0, 500.0, None),
+            ("exact fit, y outside", 1920, 1080, 1920, 1080, 500.0, 1080.0, None),
+            // 800x900 window, 800x400 video: scale = min(800/800, 900/400) =
+            // min(1, 2.25) = 1 -> display 800x400, vertical bars of
+            // (900-400)/2 = 250 top and bottom.
+            // Point at top edge of video, horizontally centred -> (400, 0).
+            ("letterbox, top edge of video", 800, 900, 800, 400, 400.0, 250.0, Some((400, 0, 800, 400))),
+            // Point in the top bar -> None.
+            ("letterbox, top bar", 800, 900, 800, 400, 400.0, 100.0, None),
+            // Point in the bottom bar -> None.
+            ("letterbox, bottom bar", 800, 900, 800, 400, 400.0, 800.0, None),
+            // Middle of video.
+            ("letterbox, middle", 800, 900, 800, 400, 400.0, 450.0, Some((400, 200, 800, 400))),
+            // 1600x400 window, 800x400 video: scale = min(2, 1) = 1 ->
+            // display 800x400 centered, horizontal bars of 400 each side.
+            // Point at left edge of video, vertically centred -> (0, 200).
+            ("pillarbox, left edge of video", 1600, 400, 800, 400, 400.0, 200.0, Some((0, 200, 800, 400))),
+            ("pillarbox, left bar", 1600, 400, 800, 400, 100.0, 200.0, None),
+            ("pillarbox, right bar", 1600, 400, 800, 400, 1500.0, 200.0, None),
+            ("pillarbox, middle", 1600, 400, 800, 400, 800.0, 200.0, Some((400, 200, 800, 400))),
+            // 1920x1080 window, 960x540 video: scale = min(2, 2) = 2 ->
+            // display 1920x1080 fills window. Video point (100, 50) ->
+            // window (200, 100).
+            ("upscaled video", 1920, 1080, 960, 540, 200.0, 100.0, Some((100, 50, 960, 540))),
+            // Downscale: 3840x2160 window, 1920x1080 video, scale 2.
+            ("downscaled video", 3840, 2160, 1920, 1080, 100.0, 50.0, Some((50, 25, 1920, 1080))),
+        ];
+        for (name, ww, wh, vw, vh, x, y, expected) in rows {
+            assert_eq!(
+                map_to_video_rect(*ww, *wh, *vw, *vh, *x, *y),
+                *expected,
+                "{name}"
+            );
+        }
     }
 
     #[test]
