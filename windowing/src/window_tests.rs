@@ -53,40 +53,34 @@ fn local_shortcut_blocked_when_egui_wants_keyboard() {
 }
 
 #[test]
-fn cycle_next_wraps_around() {
-    // 0-based device 0 → device 1 → feed 2
-    assert_eq!(cycle_feed_index(0, 3, true), Some(2));
-    // last device wraps to device 0 → feed 1
-    assert_eq!(cycle_feed_index(2, 3, true), Some(1));
-}
-
-#[test]
-fn cycle_prev_wraps_around() {
-    // first device wraps to last device → feed 3
-    assert_eq!(cycle_feed_index(0, 3, false), Some(3));
-    assert_eq!(cycle_feed_index(2, 3, false), Some(2));
-}
-
-#[test]
-fn cycle_with_no_devices_is_none() {
-    assert_eq!(cycle_feed_index(0, 0, true), None);
-    assert_eq!(cycle_feed_index(0, 0, false), None);
-}
-
-#[test]
-fn cycle_single_device_stays_on_it() {
-    assert_eq!(cycle_feed_index(0, 1, true), Some(1));
-    assert_eq!(cycle_feed_index(0, 1, false), Some(1));
-}
-
-#[test]
-fn cycle_out_of_range_active_feed_is_clamped() {
-    // active_feed >= device_count must not yield an out-of-range feed
-    // (e.g. Some(3) when only 2 devices exist) — treat it as device 0.
-    assert_eq!(cycle_feed_index(3, 2, true), Some(2));
-    assert_eq!(cycle_feed_index(3, 2, false), Some(2));
-    assert_eq!(cycle_feed_index(2, 2, true), Some(2));
-    assert_eq!(cycle_feed_index(99, 1, false), Some(1));
+fn test_cycle_feed_index() {
+    // Rows: (name, active feed, device count, next, expected feed).
+    let cases: &[(&str, usize, usize, bool, Option<usize>)] = &[
+        // 0-based device 0 → device 1 → feed 2.
+        ("next from the first device", 0, 3, true, Some(2)),
+        // Last device wraps to device 0 → feed 1.
+        ("next wraps around", 2, 3, true, Some(1)),
+        // First device wraps to last device → feed 3.
+        ("prev wraps around", 0, 3, false, Some(3)),
+        ("prev steps back one", 2, 3, false, Some(2)),
+        ("no devices, next", 0, 0, true, None),
+        ("no devices, prev", 0, 0, false, None),
+        ("single device stays, next", 0, 1, true, Some(1)),
+        ("single device stays, prev", 0, 1, false, Some(1)),
+        // active_feed >= device_count must not yield an out-of-range feed
+        // (e.g. Some(3) when only 2 devices exist) — treat it as device 0.
+        ("past the end, next clamps", 3, 2, true, Some(2)),
+        ("past the end, prev clamps", 3, 2, false, Some(2)),
+        ("at the end, next clamps", 2, 2, true, Some(2)),
+        ("far past the end, prev clamps", 99, 1, false, Some(1)),
+    ];
+    for (name, active, count, next, expect) in cases {
+        assert_eq!(
+            cycle_feed_index(*active, *count, *next),
+            *expect,
+            "{name}: cycle_feed_index({active}, {count}, {next})"
+        );
+    }
 }
 
 #[test]
