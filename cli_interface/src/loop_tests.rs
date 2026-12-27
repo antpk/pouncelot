@@ -47,6 +47,8 @@ struct Script {
     idle_status: Option<NetworkFeedStatus>,
     end: (bool, Option<NetworkFeedStatus>),
     calls: Vec<String>,
+    /// Pictures read so far.
+    pictures: usize,
 }
 
 static SCRIPT: Mutex<Script> = Mutex::new(Script {
@@ -57,6 +59,7 @@ static SCRIPT: Mutex<Script> = Mutex::new(Script {
     idle_status: None,
     end: (false, None),
     calls: Vec::new(),
+    pictures: 0,
 });
 
 fn script() -> MutexGuard<'static, Script> {
@@ -94,6 +97,7 @@ impl VideoCaptureProvider for FakeVideo {
             }
         }
         if script().video == Video::Pictures {
+            script().pictures += 1;
             return RgbaOutcome::Frame(1, 1, vec![255; 4]);
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -184,6 +188,10 @@ fn desk() -> ConfigDevice {
 
 /// Starts the loop on the first of `devices`; `prepare` sets the script.
 fn start(devices: Vec<ConfigDevice>, prepare: impl FnOnce(&mut Script)) -> TestLoop {
+    start_config(AppConfig { devices, ..Default::default() }, prepare)
+}
+
+fn start_config(config: AppConfig, prepare: impl FnOnce(&mut Script)) -> TestLoop {
     std::env::remove_var("POUNCELOT_MOCK");
     {
         let mut script = script();
@@ -195,10 +203,11 @@ fn start(devices: Vec<ConfigDevice>, prepare: impl FnOnce(&mut Script)) -> TestL
             idle_status: None,
             end: (false, None),
             calls: Vec::new(),
+            pictures: 0,
         };
         prepare(&mut script);
     }
-    TestLoop::start_with(AppConfig { devices, ..Default::default() }, 0, fake_for)
+    TestLoop::start_with(config, 0, fake_for)
 }
 
 fn wait(what: &str, running: &TestLoop, done: impl Fn() -> bool) {
@@ -603,6 +612,37 @@ fn the_eleventh_error_in_a_row_ends_the_thread() {
     running.stop();
 }
 
+/// The frame-rate limit is that of the source on screen: it changes with a
+/// switch and with a rate that is applied while the source runs.
+#[test]
+fn the_limit_follows_the_active_source() {
+    let mut config = AppConfig { devices: vec![desk(), game()], ..Default::default() };
+    config.pipeline.fps = 5;
+    let running = start_config(config, |script| script.video = Video::Pictures);
+    let time_for = |count: usize| {
+        let (began, before) = (Instant::now(), script().pictures);
+        wait("pictures", &running, || script().pictures >= before + count);
+        began.elapsed()
+    };
+    // VNC follows the general limit: three more pictures take 0.6 s.
+    time_for(1);
+    assert!(time_for(3) > Duration::from_millis(400));
+
+    // GameStream asks for 60 itself. At 5 per second 20 would take 4 s.
+    switch(&running, 1);
+    wait_calls(&running, "game open -", 1);
+    assert!(time_for(20) < Duration::from_secs(2));
+
+    // Its rate is lowered while it runs.
+    let mut slow = game();
+    slow.gamestream.as_mut().expect("a GameStream source").fps = 1;
+    apply(&running, vec![slow]);
+    wait_calls(&running, "game open -", 2);
+    time_for(1);
+    assert!(time_for(3) > Duration::from_millis(400));
+    running.stop();
+}
+
 // ---------------------------------------------------------------------
 // The frame-rate limit, with made-up times instead of waiting
 // ---------------------------------------------------------------------
@@ -622,6 +662,30 @@ impl Paced {
     fn rate(&self, from: usize) -> f64 {
         let last = self.done.len() - 1;
         (last - from) as f64 * 1000.0 / (self.done[last] - self.done[from])
+    }
+}
+
+/// The higher of `pipeline.fps` and the source's own rate, if it has one.
+#[test]
+fn a_higher_rate_of_the_source_lifts_the_limit() {
+    let stream = |fps| {
+        let mut device = game();
+        device.gamestream = Some(GameStreamConfig { fps, ..Default::default() });
+        device
+    };
+    let card = |target_fps| ConfigDevice { target_fps, ..ConfigDevice::with_defaults("card", "/dev/null") };
+    let rows = [
+        ("no source", 60, None, 60),
+        ("stream, higher", 60, Some(stream(120)), 120),
+        ("stream, lower", 60, Some(stream(30)), 60),
+        ("card, higher", 30, Some(card(Some(60))), 60),
+        ("card, lower", 60, Some(card(Some(30))), 60),
+        ("card, not set", 30, Some(card(None)), 30),
+        // `desk()` carries the 60 that every new source gets.
+        ("VNC has no rate of its own", 30, Some(desk()), 30),
+    ];
+    for (name, pipeline_fps, source, expected) in rows {
+        assert_eq!(crate::capture_loop::frame_rate_limit(pipeline_fps, source.as_ref()), expected, "{name}");
     }
 }
 

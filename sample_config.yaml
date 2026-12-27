@@ -19,7 +19,9 @@
 #   - preferred_format: "nv12" | "yuyv" | "mjpeg" (default: nv12)
 #   - target_resolution: "WxH" or { width: W, height: H }
 #     e.g. "2560x1440" or { width: 2560, height: 1440 } (default: 1920x1080)
-#   - target_fps: 1-120 (default: 60)
+#   - target_fps: 1-240. The rate the card is asked for (60 when not set).
+#     A rate set here that is higher than pipeline.fps also lifts the frame-rate
+#     limit for this card; without it the card follows pipeline.fps.
 #   - enabled: false  hides the source from F2 and number keys but keeps its settings
 #
 # Optional V4L2 hardware control overrides:
@@ -79,7 +81,7 @@ devices:
   #     app: "Desktop"         # default app (default "Desktop")
   #     apps: ["Desktop", "Steam Big Picture"]  # optional menu filter/order; empty = all
   #     resolution: { width: 2560, height: 1440 }  # default 1920x1080
-  #     fps: 60                # default 60
+  #     fps: 60                # default 60; higher than pipeline.fps lifts the limit for this source
   #     bitrate_kbps: 20000    # default 20000
   #     codec: auto            # auto | h264 | hevc | av1
   #   kvm: { enabled: true }   # forwarding allowed; transport implied by gamestream
@@ -215,7 +217,8 @@ input:
 # ============================================================
 # Controls video capture and processing parameters.
 pipeline:
-  # Target frames per second (1-120)
+  # Most frames per second (1-120). A higher rate of the source itself wins:
+  # `fps` of a GameStream source, `target_fps` of a capture card (if set).
   fps: 60
 
   # Number of zero-copy buffers in the pool (1-64)

@@ -61,6 +61,7 @@ context:
 - [x] K `windowing/src/input.rs`, `windowing/tests/integration_input.rs` -- tests for K1 to K4, then the fix; `shift_tab_triggers_cycle_prev` asserts `Some(CyclePrev)`, `test_cycle_prev_shift_tab` gets a name that says what it checks (about 60 lines)
 - [x] P1 `cli_interface/src/capture_loop.rs` -- pure move: the calculation becomes a function that takes times as values and is called by the loop; behaviour unchanged, in its own commit (about 40 lines)
 - [x] P2 same file and `loop_tests.rs` -- tests for P1 to P5 without real waiting, the slow-frame one failing first, then the fix (about 120 lines)
+- [x] P3 `capture_loop.rs`, `loop_tests.rs`, `sample_config.yaml`, `config_start.rs`, `docs/configuration.md` -- the limit is the higher of `pipeline.fps` and the own rate of the source on screen (GameStream `fps`; a card's `target_fps` if set) (about 100 lines)
 
 Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing test first and in its own commit:
 - [ ] F1 `windowing/src/window.rs`, `window_tests.rs` -- a `Switch` that the full capture queue refuses is kept and sent on a later tick, like `ApplySources`. `pending_capture_apply` then holds either command: a newer switch replaces a waiting one, and a new source list drops a waiting switch (its number belongs to the old list). `RetrySource` stays as it is (about 90 lines)
@@ -68,7 +69,7 @@ Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing t
 - [ ] F3 `windowing/src/window.rs`, `window_tests.rs` -- `apply_sources` refreshes the control status like `change_feed_state` (about 30 lines)
 - [ ] F4 `windowing/src/window.rs`, `window_tests.rs` -- starting or restarting the frame-rate count also empties `drop_counter` (about 50 lines)
 - [ ] F5 `windowing/src/window.rs`, `window_tests.rs` -- a mouse move redraws for the dot only when `cursor_dot::should_show` says it is drawn (about 40 lines)
-- [ ] F6 `core_pipeline/src/lib.rs` -- `FfmpegProvider::next_frame` reads on when the decoder asks for more data (`EAGAIN`) (about 40 lines)
+- [x] F6 `core_pipeline/src/lib.rs` -- `FfmpegProvider::next_frame` reads on when the decoder asks for more data (`EAGAIN`) (about 40 lines)
 - [ ] F7 `windowing/src/window_tests.rs`, `frame_rate_tests.rs` -- the missing tests of row F7; each must fail when the line it protects is removed (about 150 lines)
 
 **Acceptance Criteria:**
@@ -79,6 +80,8 @@ Found by the review (numbers as in `review-t3-t4-t5c.md`), each with a failing t
 ## Implementation Notes
 
 ## Plan Change Log
+
+- 2026-12-27: P3 added. The owner decided that a source's own rate wins when it is higher (item 4.15).
 
 ## Review Triage Log
 

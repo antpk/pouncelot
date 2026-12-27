@@ -82,7 +82,7 @@ devices:
   # - name: "My Capture Device"
   #   by_id: "/dev/v4l/by-id/usb-XXXX-video-index0"
   #   target_resolution: { width: 1920, height: 1080 }
-  #   target_fps: 60
+  #   target_fps: 60  # if higher than pipeline.fps, it lifts the limit for this card
   # - enabled: false  hides the source from F2 and number keys but keeps its settings
 
   # KVM-enabled target example (Story F.0 — KVM Config Schema).
@@ -146,6 +146,8 @@ input:
 
 # Video Pipeline Configuration
 pipeline:
+  # Most frames per second (1-120). A higher rate of the source itself wins:
+  # `fps` of a GameStream source, `target_fps` of a capture card (if set).
   fps: 60
   buffer_count: 4
   latency_target_ms: 15

@@ -62,7 +62,7 @@ Common fields:
 | `video_node` | string | none | Optional `/dev/videoN` that is used instead of `by_id`, which is still required |
 | `preferred_format` | enum | `nv12` | `nv12`, `yuyv` (alias `yuy2`), `mjpeg` (alias `mjpg`) |
 | `target_resolution` | string or map | `1920x1080` | `"WxH"` or `{ width, height }`, both > 0 |
-| `target_fps` | int | `60` | `1`–`240` |
+| `target_fps` | int | `60` | `1`–`240`; if set and higher than `pipeline.fps`, it lifts the frame-rate limit for this card |
 | `yuv_color_range` | enum | `full` | `full` or `limited` |
 | `yuv_color_matrix` | enum | `bt601` | `bt601` or `bt709` |
 | `brightness_offset` | float | none | Brightness correction, read from the first active source only |
@@ -80,7 +80,7 @@ Common fields:
 | `app` | string | `"Desktop"` | Default app to launch |
 | `apps` | list of strings | `[]` | Menu filter/order; empty shows all host apps |
 | `resolution` | string or map | `1920x1080` | `"WxH"` or `{ width, height }`, both > 0 |
-| `fps` | int | `60` | `1`–`240` |
+| `fps` | int | `60` | `1`–`240`; if higher than `pipeline.fps`, it lifts the frame-rate limit for this source |
 | `bitrate_kbps` | int | `20000` | `> 0` |
 | `codec` | enum | `auto` | `auto`, `h264`, `hevc`, `av1` |
 
@@ -166,7 +166,7 @@ Hotkey bindings take an optional single modifier (`Shift`, `Ctrl`/`Control`, `Al
 
 | Field | Type | Default | Allowed values |
 |---|---|---|---|
-| `fps` | int | `60` | `1`–`120` |
+| `fps` | int | `60` | `1`–`120`; the most frames per second, unless the source on screen has a higher rate of its own (GameStream `fps`, capture card `target_fps`) |
 | `buffer_count` | int | `4` | `1`–`64` |
 | `latency_target_ms` | int | `15` | `1`–`100` |
 

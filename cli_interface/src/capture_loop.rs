@@ -15,7 +15,7 @@ use windowing::NetworkFeedStatus;
 
 use crossbeam::channel::Receiver;
 #[cfg(feature = "audio")]
-use pouncelot_config::ConfigDevice;
+use pouncelot_config::{ConfigDevice, SourceKind};
 use remote_input::InputRegistry;
 use windowing::live_apply::CaptureCommand;
 
@@ -724,6 +724,18 @@ const MAX_LATENESS: Duration = Duration::from_millis(250);
 /// A source that is on time, give or take 1 ms, then never waits.
 const SHORTEST_WAIT: Duration = Duration::from_millis(2);
 
+/// The most pictures per second for a source: `pipeline.fps`, or the rate set
+/// for the source itself if that is higher. Only GameStream and capture cards
+/// have a rate of their own; a card without one follows `pipeline.fps`.
+pub(crate) fn frame_rate_limit(pipeline_fps: u32, source: Option<&ConfigDevice>) -> u32 {
+    let own = source.and_then(|source| match source.kind() {
+        SourceKind::GameStream(stream) => Some(stream.fps),
+        SourceKind::Capture => source.target_fps,
+        SourceKind::Vnc(_) | SourceKind::Spice(_) | SourceKind::Rdp(_) => None,
+    });
+    own.map_or(pipeline_fps, |own| own.max(pipeline_fps))
+}
+
 /// The time per frame that [`pace`] works with, 2% shorter than the limit
 /// asks for. The clocks of source and computer never agree exactly: without
 /// the margin, a source that sends 60.02 pictures per second would slowly
@@ -916,7 +928,6 @@ pub(crate) fn spawn_capture_thread(
                 switch_audio(&audio_pipeline, device);
             }
 
-            let frame_interval = Duration::from_secs_f64(1.0 / app_config.pipeline.fps as f64);
             let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
             let mut send_count: u64 = 0;   // Increments only on successful channel sends
             // No drop tracking needed here — frames are swapped, never blocked
@@ -926,7 +937,10 @@ pub(crate) fn spawn_capture_thread(
             // briefly (~3 s) while the old feed keeps playing; startup
             // problems persist until the next attempt clears them.
             let mut problem_clear_at: Option<std::time::Instant> = None;
-            info!("Capture thread started (target FPS: {})", app_config.pipeline.fps);
+            info!(
+                "Capture thread started (frame rate limit: {})",
+                frame_rate_limit(app_config.pipeline.fps, app_config.devices.get(next_feed))
+            );
 
             loop {
                 // Ticket 10: expire the brief capture-problem line.
@@ -1343,6 +1357,9 @@ pub(crate) fn spawn_capture_thread(
                     }
                 }
 
+                // Asked every time: the source on screen or its settings may have changed.
+                let limit = frame_rate_limit(app_config.pipeline.fps, app_config.devices.get(current.feed));
+                let frame_interval = Duration::from_secs_f64(1.0 / limit as f64);
                 let elapsed = frame_start.elapsed();
                 if capture_count % 60 == 0 {
                     debug!("CaptureLoop: frame {} took {:.2}ms (target {:.2}ms)", capture_count, elapsed.as_secs_f64() * 1000.0, frame_interval.as_secs_f64() * 1000.0);
