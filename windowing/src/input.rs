@@ -225,16 +225,21 @@ impl InputManager {
             let next_parsed = parse_key_name(&self.config.cycling.next_key);
             let prev_parsed = parse_key_name(&self.config.cycling.prev_key);
 
-            match physical_key {
-                code => {
-                    if let Some(ref np) = next_parsed {
-                        if code == np.code && np.required_modifier.map_or(true, |m| m.matches(modifiers)) {
-                            return Some(InputEvent::CycleNext);
-                        }
-                    }
-                    if let Some(ref pp) = prev_parsed {
-                        if code == pp.code && pp.required_modifier.map_or(true, |m| m.matches(modifiers)) {
-                            return Some(InputEvent::CyclePrev);
+            // The more exact binding wins: with "Tab" and "Shift+Tab",
+            // Shift+Tab belongs to the second one. A key bound without a
+            // modifier still works while one is held, as long as no
+            // binding with that modifier wants the press.
+            for with_modifier in [true, false] {
+                for (binding, event) in [
+                    (&next_parsed, InputEvent::CycleNext),
+                    (&prev_parsed, InputEvent::CyclePrev),
+                ] {
+                    if let Some(key) = binding {
+                        if key.code == physical_key
+                            && key.required_modifier.is_some() == with_modifier
+                            && key.required_modifier.map_or(true, |m| m.matches(modifiers))
+                        {
+                            return Some(event);
                         }
                     }
                 }
@@ -428,14 +433,50 @@ mod tests {
         assert_eq!(event, Some(InputEvent::CycleNext));
     }
 
-    #[test]
-    fn test_cycle_prev_shift_tab() {
+    /// The event of one press, with a new manager each time: the debouncer
+    /// drops a second key within 50 ms.
+    fn cycle_event(next: &str, prev: &str, code: KeyCode, modifiers: ModifiersState) -> Option<InputEvent> {
         let mut cfg = InputConfig::default();
-        cfg.cycling.next_key = "Shift+Tab".to_string();
-        cfg.cycling.prev_key = "Tab".to_string();
-        let mut mgr = InputManager::new(cfg);
-        let event = mgr.process_key(KeyCode::Tab, ModifiersState::new(true, false, false, false), None);
-        assert_eq!(event, Some(InputEvent::CycleNext));
+        cfg.cycling.next_key = next.to_string();
+        cfg.cycling.prev_key = prev.to_string();
+        InputManager::new(cfg).process_key(code, modifiers, None)
+    }
+
+    const SHIFT: ModifiersState = ModifiersState { shift: true, ctrl: false, alt: false, logo: false };
+    const CTRL: ModifiersState = ModifiersState { shift: false, ctrl: true, alt: false, logo: false };
+    const ALT: ModifiersState = ModifiersState { shift: false, ctrl: false, alt: true, logo: false };
+
+    #[test]
+    fn default_keys_shift_tab_goes_to_the_previous_source() {
+        let mut mgr = InputManager::new(InputConfig::default());
+        assert_eq!(mgr.process_key(KeyCode::Tab, SHIFT, None), Some(InputEvent::CyclePrev));
+    }
+
+    #[test]
+    fn a_plain_key_still_works_with_a_modifier_no_binding_uses() {
+        for modifiers in [ModifiersState::default(), CTRL, ALT] {
+            assert_eq!(
+                cycle_event("Tab", "Shift+Tab", KeyCode::Tab, modifiers),
+                Some(InputEvent::CycleNext),
+                "{modifiers:?}"
+            );
+        }
+        assert_eq!(cycle_event("Right", "Left", KeyCode::ArrowLeft, SHIFT), Some(InputEvent::CyclePrev));
+    }
+
+    #[test]
+    fn swapped_keys_shift_tab_is_next_and_tab_is_previous() {
+        assert_eq!(cycle_event("Shift+Tab", "Tab", KeyCode::Tab, SHIFT), Some(InputEvent::CycleNext));
+        assert_eq!(
+            cycle_event("Shift+Tab", "Tab", KeyCode::Tab, ModifiersState::default()),
+            Some(InputEvent::CyclePrev)
+        );
+    }
+
+    #[test]
+    fn next_wins_when_both_modifiers_are_held() {
+        let both = ModifiersState { shift: true, ctrl: true, alt: false, logo: false };
+        assert_eq!(cycle_event("Shift+Tab", "Ctrl+Tab", KeyCode::Tab, both), Some(InputEvent::CycleNext));
     }
 
     #[test]
