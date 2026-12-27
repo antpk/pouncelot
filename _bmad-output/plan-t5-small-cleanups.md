@@ -3,7 +3,7 @@ title: 'T5: small cleanups, pointer and FFmpeg error text fixes'
 type: refactor
 ticket: ''
 created: '2026-12-26'
-status: in-review
+status: built
 baseline_revision: 'ce8cc47bcfd99eeb7e67df3cf43a40f989f5b2ef'
 route: full
 route_source: auto
