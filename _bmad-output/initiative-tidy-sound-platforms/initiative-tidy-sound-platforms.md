@@ -62,6 +62,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T5c | `fix/control-and-fps` | 4.8 to 4.12 | Holding Right Ctrl is one press; the pointer comes back after a source switch and after the settings close; `--benchmark` errors have their text; the frame rate can be switched on |
 | T5b | `refactor/fewer-tests` | 4.6 | The owner has seen the list, the agreed tests are gone, and no behaviour lost its only test |
 | T5d | `fix/review-of-t3-t4-t5c` | 4.13 to 4.15 | The riskiest merged parts had BMad's thorough review; real findings are fixed or in `deferred-work.md`; Shift+Tab goes to the previous source; one slow frame does not switch off the frame-rate limit |
+| T5e | `fix/lost-capture-card` | 4.16 | A lost capture card shows a message, every source can still be chosen, and the card can be chosen again without a restart |
 | T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6, 2.8 | Crates are in `crates/`, leftovers are gone, all three systems build |
 | T6b | `refactor/source-folders` | 2.7 | The sources of `windowing` and `cli_interface` are in folders, one level deep; same tests, same behaviour |
 | T7 | `chore/update-libraries` | 3.1 to 3.7 | Everything but the drawing library is current |
@@ -168,6 +169,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 4.15 Bug found by T5b, by reading: after one frame that takes longer than the frame interval, `frame_accumulator` (`cli_interface/src/capture_loop.rs`) is never spent, so the limit stays off until the source changes or an error resets it. Move the calculation into a function of its own, with tests on the real code, the first of which fails; then the fix. (Owner, 2026-12-27.) **Done 2026-12-27.**
   - Decided by the owner on 2026-12-27, because a limit that works again would hold back a faster source: a source's own rate wins when it is higher than `pipeline.fps`. GameStream: its `fps`. Capture cards: `target_fps`, only if it is set. VNC, SPICE and RDP follow `pipeline.fps`. The limit is that of the source on screen.
   - Decided by the owner on 2026-12-27: a new source is saved without a `target_fps` ("Auto" in the settings) instead of 60, a rate nobody chose. Cards are still opened at 60. Sources already saved keep what they have.
+- 4.16 Found by T5d (O1 in `review-t3-t4-t5c.md`), by reading; owner's yes on 2026-12-27. Eleven read errors in a row, for example after a capture card is unplugged, end the capture thread for good: the last picture stays, there is no message, and no source can be chosen until a restart. New: the reason is shown, the thread goes on, every source can be chosen, and choosing the card again opens it. Built in T5e, before T6.
 
 ## Step 5: Sound
 
