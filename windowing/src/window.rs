@@ -1755,23 +1755,8 @@ impl WindowManager {
                 }
             }
         }
-        // Send ReleaseAll to clear any stuck keys on the target (safety net).
-        // This is a must-deliver command: if Full, set pending flag for retry.
-        if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.release_all()) {
-            match result {
-                Ok(_) => {
-                    debug!("KVM: ReleaseAll sent on toggle to passive");
-                }
-                Err(SinkError::Full) => {
-                    debug!("KVM: ReleaseAll channel FULL — will retry");
-                    self.pending_release_all = true;
-                }
-                Err(SinkError::Disconnected) => {
-                    warn!("KVM: channel DISCONNECTED — target unavailable");
-                    self.mark_target_unavailable();
-                }
-            }
-        }
+        // Clear any stuck keys on the target (safety net).
+        self.release_everything("control off");
         // Forwarding is going away: drop all tracked mouse state so nothing
         // stale (button mask, deltas, position) leaks into the next session.
         self.reset_kvm_mouse_state();
@@ -1781,6 +1766,31 @@ impl WindowManager {
             overlay.show_toggle_indicator(false);
         }
         self.update_kvm_connection_status();
+    }
+
+    /// Let go of all keys and buttons on the target. This must arrive: a
+    /// full channel is tried again from `about_to_wait`.
+    fn release_everything(&mut self, reason: &str) {
+        let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.release_all()) else {
+            return;
+        };
+        match result {
+            Ok(_) => {
+                debug!("KVM: ReleaseAll sent ({reason})");
+                // Older releases are settled by this one. Sent later, they
+                // could let go of a key pressed since.
+                self.pending_release_all = false;
+                self.pending_key_release = false;
+            }
+            Err(SinkError::Full) => {
+                debug!("KVM: ReleaseAll channel FULL ({reason}) — will retry");
+                self.pending_release_all = true;
+            }
+            Err(SinkError::Disconnected) => {
+                warn!("KVM: channel DISCONNECTED — target unavailable");
+                self.mark_target_unavailable();
+            }
+        }
     }
 
     /// Process the triple-Ctrl gesture — if it completes, toggle KVM state.
@@ -4179,22 +4189,7 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 
                 // Bug 3: Release keys on focus loss while KVM is Active to prevent stuck modifiers.
                 if !*focused && self.wm.kvm_active_state() {
-                    debug!("KVM: focus lost while Active — queuing ReleaseAll to prevent stuck keys");
-                    if let Some(result) = self.wm.get_kvm_sink_mut().map(|sink| sink.release_all()) {
-                        match result {
-                            Ok(_) => {
-                                debug!("KVM: ReleaseAll sent on focus loss");
-                            }
-                            Err(SinkError::Full) => {
-                                debug!("KVM: ReleaseAll channel FULL — will retry");
-                                self.wm.pending_release_all = true;
-                            }
-                            Err(SinkError::Disconnected) => {
-                                warn!("KVM: channel DISCONNECTED — target unavailable");
-                                self.wm.mark_target_unavailable();
-                            }
-                        }
-                    }
+                    self.wm.release_everything("focus lost");
                 }
                 // Focus loss ends KVM mouse control: drop the tracked button
                 // mask and deltas so nothing stale leaks into the next session

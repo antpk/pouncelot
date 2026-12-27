@@ -557,6 +557,8 @@ impl WindowManager {
                         Some(Ok(_)) => {
                             debug!("KVM: retry ReleaseAll succeeded");
                             should_retry_release_all = false;
+                            // It let go of the keys too.
+                            should_retry_key_release = false;
                         }
                         Some(Err(SinkError::Full)) => {
                             // Still full, will retry next cycle
@@ -713,6 +715,8 @@ impl WindowManager {
                 Some(Ok(_)) => {
                     debug!("KVM: pending ReleaseAll flushed before key press");
                     self.pending_release_all = false;
+                    // It let go of the keys too.
+                    self.pending_key_release = false;
                 }
                 Some(Err(SinkError::Full)) => {
                     debug!("KVM: pending ReleaseAll still FULL — leaving for about_to_wait retry");

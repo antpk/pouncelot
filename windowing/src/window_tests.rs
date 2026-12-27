@@ -1481,16 +1481,51 @@ fn test_flush_pending_key_releases_sends_and_clears() {
 
     assert!(!wm.pending_release_all);
     assert!(!wm.pending_key_release);
-    // ReleaseAll goes out first, then ReleaseKeys (same priority as the
-    // about_to_wait retry path) — the target sees the old key state
-    // released before the new press lands.
+    // The target sees the old key state released before the new press
+    // lands. ReleaseAll covers the keys: no ReleaseKeys follows it.
     let mut commands = Vec::new();
     while let Ok(msg) = rx.try_recv() {
         commands.push(msg.command);
     }
-    assert_eq!(commands.len(), 2);
+    assert_eq!(commands.len(), 1);
     assert!(matches!(commands[0], input_forwarder::Command::ReleaseAll));
-    assert!(matches!(commands[1], input_forwarder::Command::ReleaseKeys));
+}
+
+/// Once everything is released, an older owed key release is settled too.
+/// Sent later, it could let go of a key pressed since.
+#[test]
+fn a_delivered_release_all_settles_the_owed_key_release() {
+    type Step = fn(&mut WindowManager);
+    let rows: [(&str, bool, Step); 4] = [
+        ("retry", true, |wm| wm.retry_pending_kvm_must_deliver()),
+        ("before a key press", true, |wm| wm.flush_pending_key_releases()),
+        ("control off", false, |wm| wm.toggle_to_passive()),
+        ("focus lost", false, |wm| wm.release_everything("focus lost")),
+    ];
+    for (name, release_all_waits, step) in rows {
+        let (mut wm, fake) = wm_with_fake_sink();
+        wm.pending_release_all = release_all_waits;
+        wm.pending_key_release = true;
+        step(&mut wm);
+        wm.retry_pending_kvm_must_deliver();
+        let releases: Vec<Call> =
+            fake.take().into_iter().filter(|c| matches!(c, Call::ReleaseAll | Call::ReleaseKeys)).collect();
+        assert_eq!(releases, [Call::ReleaseAll], "{name}");
+        assert!(!wm.pending_release_all && !wm.pending_key_release, "{name}");
+    }
+}
+
+/// A refused ReleaseAll keeps both: nothing was released yet.
+#[test]
+fn a_refused_release_all_is_sent_later_and_then_settles_both() {
+    let (mut wm, fake) = wm_with_fake_sink();
+    wm.pending_key_release = true;
+    fake.fail_next(SinkError::Full);
+    wm.release_everything("focus lost");
+    assert!(wm.pending_release_all && wm.pending_key_release);
+    wm.retry_pending_kvm_must_deliver();
+    assert!(!wm.pending_release_all && !wm.pending_key_release);
+    assert_eq!(fake.take(), [Call::ReleaseAll, Call::ReleaseAll]);
 }
 
 #[test]
@@ -1615,7 +1650,7 @@ fn sink_pending_releases_precede_key_down() {
     wm.forward_kvm_key_press(KeyCode::KeyB, KeyText::NoCharacter);
     assert_eq!(
         fake.take(),
-        vec![Call::ReleaseAll, Call::ReleaseKeys, Call::KeyDown(KeyCode::KeyB, 0)]
+        vec![Call::ReleaseAll, Call::KeyDown(KeyCode::KeyB, 0)]
     );
 }
 
