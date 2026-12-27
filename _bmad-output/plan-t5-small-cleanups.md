@@ -3,14 +3,14 @@ title: 'T5: small cleanups, pointer and FFmpeg error text fixes'
 type: refactor
 ticket: ''
 created: '2026-12-26'
-status: ready-for-dev
+status: in-review
 baseline_revision: 'ce8cc47bcfd99eeb7e67df3cf43a40f989f5b2ef'
 route: full
 route_source: auto
 risk: medium
-review: thorough
+review: quick
 review_source: pinned
-lenses_ran: []
+lenses_ran: [quick-gemini-helium, quick-qwen]
 review_loop_iteration: 0
 context:
   - _bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md
@@ -47,12 +47,12 @@ context:
 ## Tasks & Acceptance
 
 **Execution** (one commit each, in this order; a task is one Qwen job, at most 3 per job):
-- [ ] A, 4.1 move: `git mv vnc_client/src/timer_precision.rs remote_input/src/`, `git rm rdp_client/src/timer_precision.rs`; `pub` instead of `pub(crate)`; `pub mod timer_precision;` in `remote_input/src/lib.rs`; `log = "0.4"` in `remote_input/Cargo.toml`; drop both `mod` lines; both drivers call `remote_input::timer_precision::TimerPrecision::start()`; `Cargo.lock` follows.
-- [ ] B, 4.2: delete `record_telemetry` and `TelemetryStrip::record`. Delete no test: both tests cover repaint and staleness gates that stay; seed `overlay.telemetry.entries = vec![("FPS".into(), "60".into())]` and `overlay.telemetry.last_update = Instant::now()` instead of the call.
-- [ ] C, 4.5 pure extraction: in `window.rs` move the pointer-release block of `toggle_to_passive` into `fn release_pointer(&self)`, and the body of the `is_ctrl` branch into `WindowManager::triple_ctrl_press(&mut self) -> bool` (true = event consumed; the caller returns). No behaviour change.
-- [ ] D, 4.5 tests then fix: add the four tests below, run them, confirm 1 and 2 fail, then add the gate from Design Notes. Report the failing output.
-- [ ] E, 4.7: add `core_pipeline/tests/ffmpeg_error_texts.rs` (calls only `core_pipeline::init_ffmpeg()`, one `#[test]`, asserts a non-empty text for `ffmpeg_next::Error::{Unknown, InvalidData, Eof, Bug}` and the same text through `CaptureError::from`); run it and see it fail; add `ffmpeg::error::register_all();` to `init_ffmpeg` with a comment (writes a `static mut`: call before threads start).
-- [ ] F, docs: tick 4.1, 4.2, 4.5, 4.7 in the Phase 5 plan (append "**Done <date>.**"); in `_bmad-output/initiative-kvm-extension/deferred-work.md` mark done the triple Right Ctrl entry and the FFmpeg text entry (and line 4-5, `record_telemetry` not bumping the counter, now moot); add two entries: the telemetry strip has no writer; switching the source while controlling (stdin `switch N`) leaves the pointer hidden, and with the hold gesture a view-only source cannot give it back.
+- [x] A, 4.1 move: `git mv vnc_client/src/timer_precision.rs remote_input/src/`, `git rm rdp_client/src/timer_precision.rs`; `pub` instead of `pub(crate)`; `pub mod timer_precision;` in `remote_input/src/lib.rs`; `log = "0.4"` in `remote_input/Cargo.toml`; drop both `mod` lines; both drivers call `remote_input::timer_precision::TimerPrecision::start()`; `Cargo.lock` follows.
+- [x] B, 4.2: delete `record_telemetry` and `TelemetryStrip::record`. Delete no test: both tests cover repaint and staleness gates that stay; seed `overlay.telemetry.entries = vec![("FPS".into(), "60".into())]` and `overlay.telemetry.last_update = Instant::now()` instead of the call.
+- [x] C, 4.5 pure extraction: in `window.rs` move the pointer-release block of `toggle_to_passive` into `fn release_pointer(&self)`, and the body of the `is_ctrl` branch into `WindowManager::triple_ctrl_press(&mut self) -> bool` (true = event consumed; the caller returns). No behaviour change.
+- [x] D, 4.5 tests then fix: add the four tests below, run them, confirm 1 and 2 fail, then add the gate from Design Notes. Report the failing output.
+- [x] E, 4.7: add `core_pipeline/tests/ffmpeg_error_texts.rs` (calls only `core_pipeline::init_ffmpeg()`, one `#[test]`, asserts a non-empty text for `ffmpeg_next::Error::{Unknown, InvalidData, Eof, Bug}` and the same text through `CaptureError::from`); run it and see it fail; add `ffmpeg::error::register_all();` to `init_ffmpeg` with a comment (writes a `static mut`: call before threads start).
+- [x] F, docs: tick 4.1, 4.2, 4.5, 4.7 in the Phase 5 plan (append "**Done <date>.**"); in `_bmad-output/initiative-kvm-extension/deferred-work.md` mark done the triple Right Ctrl entry and the FFmpeg text entry (and line 4-5, `record_telemetry` not bumping the counter, now moot); add two entries: the telemetry strip has no writer; switching the source while controlling (stdin `switch N`) leaves the pointer hidden, and with the hold gesture a view-only source cannot give it back.
 
 4.5 tests (call `wm.triple_ctrl_press()` three times in a row):
 1. `triple_right_ctrl_with_no_source_does_not_take_control` -- `wm_with_devices(1)`, no manager. Before: set `kvm_target_unavailable = true`, `kvm_mouse_buttons = 1`. After: third call true, state Passive, both values unchanged (`toggle_to_active` resets them, so this fails today; the state alone would not).
@@ -72,7 +72,22 @@ context:
 
 ## Plan Change Log
 
+- Test 4 expected `ReleaseAll` from a target set to `enabled = false`. A disabled target gets no sink calls, and no production path disables one in place (a source switch releases keys first; a settings change replaces the target and releases the removed one). The test asserts Passive and no call. Code unchanged.
+- 4.1 spoke of a Windows Cargo dependency to move; there is none (WinMM is linked in the source file).
+
 ## Review Triage Log
+
+| Finding | Verdict | Evidence, route |
+|---|---|---|
+| Gemini: disabled target gets no `ReleaseAll` on switching off | false | `enabled` changes in place only in test code; switching and settings changes release keys first. See change log. |
+| Gemini, Qwen: panel close resumes Active without `can_control()` | medium | Real, was so before. Deferred. |
+| Gemini: `release_pointer` leaves `cursor_visible` false | false | Only idle hide sets it false; same as `toggle_to_passive` before, and pointer motion at an edge restores it. |
+| Gemini: `init_ffmpeg` has no `Once` | false | One production caller, before any thread; the comment says so. |
+| Qwen: two lib tests call `ffmpeg::init()` in parallel | low | Was so before; tests run single-threaded. Rejected. |
+| Qwen: `--benchmark` runs before `init_ffmpeg()` | low | Was so before. Deferred. |
+| Qwen: key repeat counts towards the triple gesture | maybe-false | Was so before; trying it on a window would settle it. Deferred. |
+| Gemini: deferred entry names `switch N`, the command is `feed N` | low | Fixed. |
+| Qwen: uncommitted `review: quick` in the plan file | false | Set by the workflow; no code defect. |
 
 ## Design Notes
 
