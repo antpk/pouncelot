@@ -61,6 +61,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T5 | `refactor/small-cleanups` | 4.1, 4.2, 4.5, 4.7 | One `timer_precision.rs`; no unused telemetry call; the mouse pointer always comes back; FFmpeg errors are logged with their text |
 | T5c | `fix/control-and-fps` | 4.8 to 4.12 | Holding Right Ctrl is one press; the pointer comes back after a source switch and after the settings close; `--benchmark` errors have their text; the frame rate can be switched on |
 | T5b | `refactor/fewer-tests` | 4.6 | The owner has seen the list, the agreed tests are gone, and no behaviour lost its only test |
+| T5d | `fix/review-of-t3-t4-t5c` | 4.13 | The riskiest merged parts had BMad's thorough review; real findings are fixed or in `deferred-work.md` |
 | T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6 | Crates are in `crates/`, leftovers are gone, all three systems build |
 | T6b | `refactor/source-folders` | 2.7 | The sources of `windowing` and `cli_interface` are in folders, one level deep; same tests, same behaviour |
 | T7 | `chore/update-libraries` | 3.1 to 3.7 | Everything but the drawing library is current |
@@ -161,6 +162,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 4.10 Bug: `--benchmark` runs before `init_ffmpeg()`, so its devices are not registered and its errors have no text. The other early commands stay as fast and quiet as now. **Done 2026-12-27.**
 - 4.11 New: a switch "Show frame rate" in the settings, off by default. It counts new pictures from the active source per second, not redraws, and uses the telemetry strip, which has no writer since T5. On: at most about one extra redraw per second. Off: nothing changes. **Done 2026-12-27.**
 - 4.12 `second_save_before_restart_remaps_against_the_running_order` failed once on GitHub's Mac. Find out whether saving twice can really go wrong; fix that, or make the test sturdier and let it say which step failed. **Done 2026-12-27: saving twice is safe, the race was in the test.**
+- 4.13 Added by the owner on 2026-12-27, after T5b and before T6: review merged work again with BMad's own lenses (rule 5), because T1 to T5c were reviewed with self-written briefs. Only the riskiest parts, as they are on `main` now: key and pointer forwarding (T3), the error changes (T4), the control fixes (T5c). First the triaged findings; then small real bugs are fixed, each with a test that fails first, and larger ones go to the planning thread. What belongs to 6.5 stays there.
 
 ## Step 5: Sound
 
