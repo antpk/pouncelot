@@ -3590,6 +3590,37 @@ fn live_apply_cursor_dot_flags() {
     assert!(!wm.cursor_dot.enabled_in_kvm);
 }
 
+/// The pointer dot's visibility: the master switch off means never; while
+/// controlling, the in-kvm switch decides (whatever the system pointer
+/// does); otherwise the dot stands in for the hidden system pointer.
+#[test]
+fn dot_is_shown_follows_the_switches_and_the_control_state() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    // (name, dot on, dot in KVM, controlling, system pointer visible, shown)
+    let rows: &[(&str, bool, bool, bool, bool, bool)] = &[
+        // Master switch off: never shown, whatever else says.
+        ("off, not controlling, pointer hidden", false, true, false, false, false),
+        ("off, not controlling, pointer visible", false, true, false, true, false),
+        ("off, controlling, in-kvm on, pointer hidden", false, true, true, false, false),
+        ("off, controlling, in-kvm off, pointer visible", false, false, true, true, false),
+        // On and not controlling: only while the system pointer is hidden.
+        ("on, not controlling, pointer hidden", true, false, false, false, true),
+        ("on, not controlling, pointer visible", true, true, false, true, false),
+        // Controlling: the in-kvm switch decides, whatever the pointer is.
+        ("on, controlling, in-kvm on, pointer hidden", true, true, true, false, true),
+        ("on, controlling, in-kvm on, pointer visible", true, true, true, true, true),
+        ("on, controlling, in-kvm off, pointer hidden", true, false, true, false, false),
+        ("on, controlling, in-kvm off, pointer visible", true, false, true, true, false),
+    ];
+    for (name, enabled, in_kvm, controlling, cursor_visible, expected) in rows {
+        wm.cursor_dot.enabled = *enabled;
+        wm.cursor_dot.enabled_in_kvm = *in_kvm;
+        set_kvm(&mut wm, *controlling);
+        wm.cursor_visible = *cursor_visible;
+        assert_eq!(wm.dot_is_shown(), *expected, "{name}");
+    }
+}
+
 #[test]
 fn live_apply_screenshot_directory() {
     let mut wm = wm_running(two_source_config());

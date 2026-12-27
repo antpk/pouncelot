@@ -1407,6 +1407,15 @@ impl WindowManager {
         self.kvm_manager.as_ref().map_or(KvmState::Passive, |m| m.active_kvm_state())
     }
 
+    /// Whether the pointer dot is drawn right now: the master switch off
+    /// means never; while controlling, `enabled_in_kvm` decides (the dot
+    /// shows even over a visible system pointer); otherwise it only stands
+    /// in for the hidden system pointer.
+    fn dot_is_shown(&self) -> bool {
+        let dot = &self.cursor_dot;
+        dot.enabled && if self.kvm_active_state() { dot.enabled_in_kvm } else { !self.cursor_visible }
+    }
+
     /// The active target's input sink; None when there is no target or it is
     /// view only.
     fn get_kvm_sink(&self) -> Option<&dyn InputSink> {
@@ -2955,8 +2964,7 @@ impl WindowAppHandler {
         // it; the KVM gate decides whether it shows while KVM is on).
         // Capture before the renderer is borrowed below.
         let kvm_active_at_draw = self.wm.kvm_active_state();
-        let dot_in_kvm = kvm_active_at_draw && self.wm.cursor_dot.enabled_in_kvm;
-        let dot_shown = !kvm_active_at_draw && !self.wm.cursor_visible || dot_in_kvm;
+        let dot_shown = self.wm.dot_is_shown();
         let dot_alpha_at_draw =
             if dot_shown { self.wm.cursor_dot.alpha_at(Instant::now(), kvm_active_at_draw) } else { 0.0 };
         let dot_live_at_draw = dot_alpha_at_draw > 0.0;
@@ -4283,12 +4291,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 // mark the frame dirty and request a redraw (the dot's own
                 // hold/fade tail keeps frames coming until it goes invisible).
                 self.wm.cursor_dot.on_motion(Instant::now());
-                let kvm_active = self.wm.kvm_active_state();
-                let dot_visible = (kvm_active && self.wm.cursor_dot.enabled_in_kvm)
-                    || (!kvm_active && !self.wm.cursor_visible);
                 // An open list or panel shows hover feedback (and a combo
                 // popup tracks the pointer), so moves must reach egui.
-                if dot_visible || self.wm.list_open() {
+                if self.wm.dot_is_shown() || self.wm.list_open() {
                     self.frame_dirty = true;
                     if let Some(window) = &self.wm.window {
                         window.request_redraw();
