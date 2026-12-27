@@ -3791,6 +3791,37 @@ fn live_source_removal_of_all_clears_the_list() {
 }
 
 #[test]
+fn apply_sources_moves_the_control_status_to_the_new_active_source() {
+    // Source A is a GameStream feed with control on, B is a plain capture
+    // card (see-only). A is active, so the overlay shows "Connected".
+    // Removing A makes B the active source: the status must follow the
+    // new source instead of keeping the removed one's.
+    let mut cfg = two_source_config();
+    cfg.devices[0].gamestream =
+        Some(pouncelot_config::GameStreamConfig { host: "h".into(), ..Default::default() });
+    cfg.devices[0].kvm = Some(pouncelot_config::KvmConfig { enabled: true, ..Default::default() });
+    let mut wm = wm_running(cfg.clone());
+    wm.overlay = Some(crate::overlay::Overlay::default());
+    let mut manager = KvmManager::new(&cfg.devices, Arc::new(InputRegistry::new()));
+    manager.switch_target(0).expect("the first target is valid");
+    wm.set_kvm_manager(manager);
+    wm.update_kvm_connection_status();
+    assert_eq!(
+        wm.overlay.as_ref().unwrap().kvm_connection_status.as_deref(),
+        Some("Connected"),
+        "the controllable source shows Connected"
+    );
+
+    wm.apply_saved_config(&saved_with(|c| c.devices.retain(|d| d.name != "A")));
+
+    assert_eq!(
+        wm.overlay.as_ref().unwrap().kvm_connection_status.as_deref(),
+        Some("See-only"),
+        "the overlay must show the new active source's control status"
+    );
+}
+
+#[test]
 fn pending_apply_sources_is_retried_from_the_event_loop() {
     let (mut wm, _sink) = wm_with_fake_sink();
     set_kvm(&mut wm, false);

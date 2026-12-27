@@ -2215,6 +2215,10 @@ impl WindowManager {
         self.set_device_names(new_names.clone());
         // The OSD name follows the active source; an empty list has none.
         self.set_device_name(new_names.get(new_active).map(String::as_str).unwrap_or(""));
+        // The control status belongs to the active target too: it may be a
+        // different source now (or none), so the overlay must not keep the
+        // old one's status.
+        self.update_kvm_connection_status();
         if new_rt.is_empty() {
             self.last_frame = None;
         }
