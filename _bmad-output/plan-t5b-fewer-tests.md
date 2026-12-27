@@ -70,6 +70,7 @@ context:
 
 ## Implementation Notes
 
+- Kept, not merged (settings_panel.rs): the four `chooser_adds_*_and_refuses_empty_host` tests: the table needed two closures of long asserts per row and came out longer than the originals.
 - Kept, not merged (window_tests.rs): the 8 `open_settings_panel_*` tests of the third entry: the table came out as long as the originals and harder to read (four rows need their own configuration).
 - Kept, not merged (window_tests.rs): `hold_right_ctrl_toggles_kvm_after_the_hold_time` / `..._again_toggles_back_to_passive` and `settings_open_pauses_kvm_and_close_restores_it` / `..._with_kvm_off_leaves_kvm_off_on_close`: as tables they needed `if` branches per row, grew longer and read worse (stuck-key guards).
 - Kept, not merged: `test_mock_capture_source_frame` and `..._different_frames` (core_pipeline/src/mock_capture.rs): the table needed a loop with a "previous frame" to fit both and read worse.
