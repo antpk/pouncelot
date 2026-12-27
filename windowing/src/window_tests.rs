@@ -4889,3 +4889,176 @@ fn triple_right_ctrl_still_switches_off_after_the_source_stops_taking_input() {
     assert_eq!(wm.get_kvm_state(), KvmState::Passive);
     assert_eq!(fake.take(), vec![]);
 }
+
+// --- Control ("KVM Active") is per source: the pointer must follow it ---
+//
+// The pointer (confined + hidden) used to stay captured when a source change
+// (switch_feed, apply_sources) or a settings-panel close moved control to a
+// different source. These tests pin the pointer to the active source's
+// control state.
+
+/// A WindowManager with TWO separate RecordingSinks, both targets Passive,
+/// then control taken on the active source (feed 1) so the pointer is really
+/// captured. Both sinks are emptied before the test starts. `switch_feed`
+/// takes a 1-based number: `switch_feed(2)` selects source B (device index 1).
+fn wm_two_targets_control_on_first() -> (WindowManager, RecordingSink, RecordingSink) {
+    let (sink_a, sink_b) = (RecordingSink::default(), RecordingSink::default());
+    let mut wm = WindowManager::new(
+        WindowConfig::default(),
+        AppConfig::default(),
+        device_manager::YuvColorRange::default(),
+        0.0,
+        1.0,
+        2,
+    );
+    wm.set_kvm_manager(KvmManager::with_sinks(vec![
+        Box::new(sink_a.clone()),
+        Box::new(sink_b.clone()),
+    ]));
+    wm.set_app_config(two_source_config());
+    wm.set_device_names(vec!["A".into(), "B".into()]);
+    // Both targets are Passive (with_sinks starts Passive); taking control on
+    // the active one must capture the pointer for real.
+    wm.set_kvm_state(KvmState::Active);
+    assert!(wm.pointer_captured, "control is on: the pointer must be captured");
+    // Empty both sinks: the helper's own SetForwarding(true) is not the test's.
+    sink_a.take();
+    sink_b.take();
+    (wm, sink_a, sink_b)
+}
+
+#[test]
+fn switching_to_a_passive_source_releases_the_pointer() {
+    let (mut wm, sink_a, sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2); // source B is Passive
+    assert!(
+        !wm.pointer_captured,
+        "the pointer follows the new source's state: Passive means released"
+    );
+    assert!(
+        sink_a.take().contains(&Call::ReleaseAll),
+        "the old source is released before the switch"
+    );
+    assert!(sink_b.take().is_empty(), "nothing is sent to a Passive source");
+}
+
+#[test]
+fn switching_to_a_view_only_source_does_not_capture_the_pointer() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.kvm_manager.as_mut().unwrap().set_target_enabled(1, false);
+    wm.switch_feed(2);
+    assert!(
+        !wm.pointer_captured,
+        "a view-only source takes no control, so no pointer capture"
+    );
+}
+
+#[test]
+fn switching_back_to_the_controlled_source_captures_the_pointer_again() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2);
+    wm.switch_feed(1); // back to the Active source
+    assert!(
+        wm.pointer_captured,
+        "back on the controlled source the pointer is captured again"
+    );
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+}
+
+#[test]
+fn a_rejected_switch_back_keeps_control_and_the_pointer() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.switch_feed(2);
+    // The capture thread rejects: the window restores the running feed (0).
+    assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+    assert!(wm.pointer_captured, "the restored source was Active: pointer captured");
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+}
+
+#[test]
+fn removing_the_controlled_source_releases_the_pointer() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    // The active source (A) leaves the list; the remaining source is Passive.
+    wm.apply_saved_config(&saved_with(|c| {
+        c.devices.remove(0);
+    }));
+    assert!(!wm.pointer_captured, "the pointer does not outlive its source");
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+}
+
+#[test]
+fn closing_settings_does_not_resume_control_of_a_disabled_source() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.open_settings_panel(Section::Sources);
+    // While the panel is open the source stops taking input.
+    wm.kvm_manager.as_mut().unwrap().set_target_enabled(0, false);
+    let action = wm.settings_panel.request_close();
+    wm.apply_panel_action(action);
+    assert!(!wm.settings_panel_open());
+    assert_eq!(
+        wm.get_kvm_state(),
+        KvmState::Passive,
+        "a view-only source is not taken control of on close"
+    );
+    assert!(!wm.pointer_captured);
+}
+
+#[test]
+fn closing_settings_after_a_feed_switch_does_not_control_the_new_source() {
+    let (mut wm, _sink_a, sink_b) = wm_two_targets_control_on_first();
+    wm.open_settings_panel(Section::Sources);
+    wm.switch_feed(2);
+    let action = wm.settings_panel.request_close();
+    wm.apply_panel_action(action);
+    assert!(!wm.settings_panel_open());
+    assert_eq!(
+        wm.get_kvm_state(),
+        KvmState::Passive,
+        "closing must not take control of a different computer"
+    );
+    assert!(!wm.pointer_captured);
+    assert!(
+        !sink_b.take().contains(&Call::SetForwarding(true)),
+        "the new source never got forwarding enabled"
+    );
+}
+
+#[test]
+fn switching_feed_while_settings_are_open_pauses_the_source_it_lands_on() {
+    let (mut wm, sink_a, _sink_b) = wm_two_targets_control_on_first();
+    // Control source 1, then move to source 2: source 1 stays Active in the
+    // background (control is per source).
+    wm.switch_feed(2);
+    wm.open_settings_panel(Section::Sources);
+    sink_a.take();
+    // Switch back to source 1 while the panel is open.
+    wm.switch_feed(1);
+    assert_eq!(
+        wm.get_kvm_state(),
+        KvmState::Passive,
+        "nothing is controlled while the settings are open"
+    );
+    assert!(!wm.pointer_captured);
+    let calls = sink_a.take();
+    assert!(
+        calls.contains(&Call::SetForwarding(false)),
+        "the landed source is paused: {calls:?}"
+    );
+    assert!(calls.contains(&Call::ReleaseAll), "the landed source is released: {calls:?}");
+    // Closing keeps it Passive: the pause was not a "resume on close".
+    let action = wm.settings_panel.request_close();
+    wm.apply_panel_action(action);
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(!wm.pointer_captured);
+}
+
+#[test]
+fn closing_settings_without_a_change_restores_control_and_the_pointer() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    wm.open_settings_panel(Section::Sources);
+    assert!(!wm.kvm_active_state(), "the panel pauses control");
+    let action = wm.settings_panel.request_close();
+    wm.apply_panel_action(action);
+    assert!(wm.kvm_active_state(), "the same source keeps its control");
+    assert!(wm.pointer_captured, "control restored: the pointer is captured again");
+}

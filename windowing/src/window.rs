@@ -806,8 +806,7 @@ impl WindowManager {
             PanelAction::RestartRequested => self.restart_now(),
             PanelAction::Closed => {
                 self.last_edge_time = Some(Instant::now());
-                if self.panel_resume_kvm {
-                    self.panel_resume_kvm = false;
+                if std::mem::take(&mut self.panel_resume_kvm) && self.can_control() {
                     self.set_kvm_state(KvmState::Active);
                 }
                 // A modal closing invalidates any in-flight clipboard reply.
@@ -1696,6 +1695,21 @@ impl WindowManager {
         }
     }
 
+    /// Control is kept per source: after a change of source the pointer follows
+    /// the new one's state. While the settings are open nothing is controlled.
+    fn sync_pointer_to_control(&mut self) {
+        if self.settings_panel.is_open() {
+            self.set_kvm_state(KvmState::Passive);
+        }
+        let active = self.kvm_active_state();
+        if active && !self.pointer_captured {
+            self.capture_pointer();
+        }
+        if !active && self.pointer_captured {
+            self.release_pointer();
+        }
+    }
+
     /// Transition to Passive: disable forwarding, send ReleaseAll (safety net), and notify the input forwarder.
     fn toggle_to_passive(&mut self) {
         info!("KVM: entering PASSIVE — forwarding disabled, releasing keys");
@@ -1758,8 +1772,7 @@ impl WindowManager {
             return false;
         };
         if new_state == KvmState::Active && !self.can_control() {
-            // Nothing to take control of. The pointer may still be hidden from a
-            // source switched away from while controlling: give it back.
+            // Nothing to take control of; make sure the pointer is free.
             self.release_pointer();
             return true;
         }
@@ -2158,6 +2171,7 @@ impl WindowManager {
             }
         }
         // KVM state is per target: the new one may be Passive.
+        self.sync_pointer_to_control();
         self.sync_shortcut_inhibit();
         self.reclaim_pending_release_for_active();
 
@@ -2371,6 +2385,8 @@ impl WindowManager {
         debug!("Switching feed: {} → {} (device index {})", self.active_feed + 1, device_index + 1, device_index);
         // A hold was meant for the source it began on.
         self.hold_gesture.cancel();
+        // Closing the settings must not take control of a different computer.
+        self.panel_resume_kvm = false;
 
         // The pending must-deliver flags (ReleaseAll / ReleaseKeys /
         // mouse-button resend) belong to the OLD target: flush them to
@@ -2384,6 +2400,7 @@ impl WindowManager {
             }
         }
         // KVM state is per target: the new one may be Passive.
+        self.sync_pointer_to_control();
         self.sync_shortcut_inhibit();
 
         // Reset mouse tracking for the new target.
