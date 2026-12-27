@@ -567,6 +567,12 @@ impl WindowManager {
                 LiveChange::ScreenshotDir => {
                     self.config.screenshot_directory = merged.window.screenshot_directory.clone();
                 }
+                LiveChange::FrameRate => {
+                    self.config.show_frame_rate = merged.window.show_frame_rate;
+                    if let Some(overlay) = self.overlay.as_mut() {
+                        overlay.set_show_frame_rate(self.config.show_frame_rate, Instant::now());
+                    }
+                }
                 LiveChange::ToggleWindow(secs) => match Duration::try_from_secs_f64(*secs) {
                     Ok(d) => self.set_toggle_window(d),
                     Err(e) => warn!("Ignoring invalid KVM toggle_window {secs}: {e}"),
@@ -2893,7 +2899,9 @@ impl WindowAppHandler {
         self.wm.sync_shortcut_inhibit();
         self.wm.window = Some(window);
         self.wm.renderer = Some(renderer);
-        self.wm.overlay = Some(crate::overlay::Overlay::default());
+        let mut overlay = crate::overlay::Overlay::default();
+        overlay.set_show_frame_rate(self.wm.config.show_frame_rate, Instant::now());
+        self.wm.overlay = Some(overlay);
         self.wm.visible = true;
 
         info!("Renderer initialized successfully - window visible, surface configured");

@@ -3760,6 +3760,20 @@ fn live_apply_screenshot_directory() {
 }
 
 #[test]
+fn live_apply_show_frame_rate() {
+    let mut wm = wm_running(two_source_config());
+    wm.overlay = Some(crate::overlay::Overlay::default());
+    let report = wm.apply_saved_config(&saved_with(|c| c.window.show_frame_rate = true));
+    assert_eq!(report.applied, vec!["frame rate display".to_string()]);
+    assert!(report.restart.is_empty());
+    assert!(wm.overlay.as_ref().unwrap().has_telemetry());
+    let report = wm.apply_saved_config(&saved_with(|c| c.window.show_frame_rate = false));
+    assert_eq!(report.applied, vec!["frame rate display".to_string()]);
+    assert!(report.restart.is_empty());
+    assert!(!wm.overlay.as_ref().unwrap().has_telemetry());
+}
+
+#[test]
 fn live_apply_toggle_window_of_the_first_source() {
     let mut running = two_source_config();
     running.devices[0].kvm = Some(pouncelot_config::KvmConfig::default());

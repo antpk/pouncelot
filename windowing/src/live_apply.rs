@@ -42,6 +42,8 @@ pub enum LiveChange {
     CursorDot,
     /// `window.screenshot_directory`.
     ScreenshotDir,
+    /// `window.show_frame_rate`.
+    FrameRate,
     /// The Triple-Ctrl window (seconds) of the first running source.
     ToggleWindow(f64),
     /// Per-source YUV matrix / range.
@@ -59,6 +61,7 @@ impl LiveChange {
             LiveChange::InputRouting => "input routing",
             LiveChange::CursorDot => "cursor dot",
             LiveChange::ScreenshotDir => "screenshot folder",
+            LiveChange::FrameRate => "frame rate display",
             LiveChange::ToggleWindow(_) => "Right Ctrl press window",
             LiveChange::ColorSettings => "colour settings",
             LiveChange::Sources => "Sources",
@@ -246,8 +249,10 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
         ri.kvm_hold_seconds = ni.kvm_hold_seconds;
     }
 
-    // ---- window: only the screenshot folder is read at use ----
+    // ---- window: the screenshot folder and the frame-rate display are
+    // read at use ----
     merged.window.screenshot_directory = new.window.screenshot_directory.clone();
+    merged.window.show_frame_rate = new.window.show_frame_rate;
 
     // ---- state: nothing reads `AppConfig::state` (state.yaml is separate) ----
     merged.state = new.state;
@@ -354,6 +359,9 @@ fn live_changes(running: &AppConfig, merged: &AppConfig, sources_live: bool) -> 
     }
     if running.window.screenshot_directory != merged.window.screenshot_directory {
         live.push(LiveChange::ScreenshotDir);
+    }
+    if running.window.show_frame_rate != merged.window.show_frame_rate {
+        live.push(LiveChange::FrameRate);
     }
     let (old_toggle, new_toggle) = (toggle_window_secs(running), toggle_window_secs(merged));
     if old_toggle != new_toggle {
@@ -1003,6 +1011,12 @@ mod tests {
         assert_eq!(p.live, vec![LiveChange::ScreenshotDir]);
         assert!(p.restart_reasons.is_empty());
 
+        let mut new = base();
+        new.window.show_frame_rate = true;
+        let p = plan(&base(), &new);
+        assert_eq!(p.live, vec![LiveChange::FrameRate]);
+        assert!(p.restart_reasons.is_empty());
+
         for edit in [
             (|w: &mut pouncelot_config::WindowConfig| w.width = 800) as fn(&mut pouncelot_config::WindowConfig),
             |w| w.height = 600,
@@ -1432,7 +1446,7 @@ mod tests {
     fn every_window_field_is_classified() {
         let pouncelot_config::WindowConfig {
             title: _, width: _, height: _, x: _, y: _, monitor_index: _, decorationless: _,
-            transparent: _, resizable: _, screenshot_directory: _,
+            transparent: _, resizable: _, screenshot_directory: _, show_frame_rate: _,
         } = pouncelot_config::WindowConfig::default();
     }
 

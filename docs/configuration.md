@@ -141,6 +141,7 @@ Common fields:
 | `transparent` | bool | `false` | Transparent window background |
 | `resizable` | bool | `false` | Allow resizing |
 | `screenshot_directory` | string | `null` | `null` = `/tmp` on Linux, system temp dir elsewhere |
+| `show_frame_rate` | bool | `false` | Show the pictures per second of the active source, bottom left |
 
 ### `input`
 

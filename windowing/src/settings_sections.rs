@@ -519,7 +519,8 @@ fn optional_text_edit(ui: &mut egui::Ui, s: f32, slot: &mut Option<String>, hint
 // Display
 // ============================================================
 
-/// Window geometry and flags, the screenshot directory and the cursor dot.
+/// Window geometry and flags, the screenshot directory, the cursor dot and
+/// the frame-rate display.
 /// `screenshot_buf` is the panel-owned text buffer of the directory field.
 pub fn render_display(
     ui: &mut egui::Ui,
@@ -592,6 +593,9 @@ pub fn render_display(
             c |= ui
                 .checkbox(&mut config.input.cursor_dot_in_kvm, text(s, "Show while controlling a source"))
                 .changed();
+            ui.end_row();
+            ui.label(text(s, "Frame rate"));
+            c |= ui.checkbox(&mut w.show_frame_rate, text(s, "Show frame rate")).changed();
             ui.end_row();
             c
         });

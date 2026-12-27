@@ -22,6 +22,7 @@ fn to_windowing_config(config: &device_manager::WindowConfig) -> windowing::Wind
         transparent: config.transparent,
         resizable: config.resizable,
         screenshot_directory: config.screenshot_directory.clone(),
+        show_frame_rate: config.show_frame_rate,
     }
 }
 

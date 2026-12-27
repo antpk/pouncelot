@@ -23,6 +23,7 @@ fn config() -> WindowConfig {
         transparent: false,
         resizable: false,
         screenshot_directory: None,
+        show_frame_rate: false,
     }
 }
 

@@ -383,6 +383,7 @@ mod tests {
             transparent: false,
             resizable: false,
             screenshot_directory: None,
+            show_frame_rate: false,
         };
         let _wm = windowing::WindowManager::new(
             config,

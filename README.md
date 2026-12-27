@@ -95,6 +95,8 @@ While control (KVM) is active, keys go to the remote machine instead of Pouncelo
 
 **Top bar buttons:** active feed name (`F2`), **Apps** (`F3`, GameStream only), **Settings** (`F12`), **Control** (with gesture hint; only on controllable sources), **Full screen** (`F`), and **Quit**.
 
+**Frame rate:** switch on **Show frame rate** under **Settings > Display** to see at the bottom left how many new pictures per second the active source sends. 0 is normal while its picture stands still.
+
 ## Known Issues
 
 - **Unplugging a capture card while you watch it:** the picture stops, and Pouncelot must be started again. Network sources reconnect by themselves.
