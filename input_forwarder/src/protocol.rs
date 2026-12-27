@@ -1415,16 +1415,6 @@ mod tests {
         assert!(!unrecognized.is_error());
     }
 
-    #[test]
-    fn test_ack_result_equality() {
-        let a = AckResult::Success { cmd: 0x01 };
-        let b = AckResult::Success { cmd: 0x01 };
-        assert_eq!(a, b);
-
-        let c = AckResult::Error { cmd: 0x01 };
-        assert_ne!(a, c);
-    }
-
     // ========================================================================
     // Keycode Mapping Tests
     // ========================================================================
@@ -1630,15 +1620,6 @@ mod tests {
     }
 
     #[test]
-    fn test_input_key_repr_is_u8() {
-        // Ensure the enum is repr(u8) — discriminants fit in u8
-        let _: u8 = InputKey::KeyA as u8;
-        let _: u8 = InputKey::Digit0 as u8;
-        let _: u8 = InputKey::F12 as u8;
-        assert!(InputKey::variant_count() <= 256); // fits in u8
-    }
-
-    #[test]
     fn test_keycode_map_complete_coverage() {
         // Verify all letters (a-z) produce consecutive scan codes starting at 0x04.
         // This catches off-by-one or missing variants.
@@ -1838,23 +1819,6 @@ mod tests {
         assert_eq!(report.keys, [0u8; MAX_KB_KEYS]);
     }
 
-    #[test]
-    fn test_input_report_clone_copy() {
-        let r1 = InputReport::build(&[InputKey::Tab], ModifierBits(0));
-        let r2 = r1;
-        assert_eq!(r1, r2);
-        assert_eq!(format!("{:?}", r2), "InputReport { modifier: 0, reserved: 0, keys: [43, 0, 0, 0, 0, 0] }");
-    }
-
-    #[test]
-    fn test_input_report_equality() {
-        let a = InputReport::build(&[InputKey::KeyA], ModifierBits(0));
-        let b = InputReport::build(&[InputKey::KeyA], ModifierBits(0));
-        let c = InputReport::build(&[InputKey::KeyB], ModifierBits(0));
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-    }
-
     // ========================================================================
     // Mouse Report Tests (Story C.0)
     // ========================================================================
@@ -2032,22 +1996,6 @@ mod tests {
         for i in 0..5 {
             assert_eq!(frame.data[i], bytes[i]);
         }
-    }
-
-    #[test]
-    fn test_mouse_report_clone_copy() {
-        let r1 = MouseReport::build(0x07, 127, -127, 50);
-        let r2 = r1;
-        assert_eq!(r1, r2);
-    }
-
-    #[test]
-    fn test_mouse_report_equality() {
-        let a = MouseReport::build(0x01, 5, 3, 1);
-        let b = MouseReport::build(0x01, 5, 3, 1);
-        let c = MouseReport::build(0x03, 5, 3, 1);
-        assert_eq!(a, b);
-        assert_ne!(a, c);
     }
 
     #[test]

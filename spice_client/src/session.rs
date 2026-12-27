@@ -1370,8 +1370,14 @@ mod tests {
     }
 
     /// The drop checks: on_end never runs, the entry is gone within 1 s
-    /// and every accepted connection is closed within 1 s.
-    fn drop_while_connecting(target: SpiceTarget, notes_rx: Receiver<Note>, delay_ms: u64) {
+    /// and every accepted connection is closed within 1 s. `name` labels
+    /// the target flavour (plain or TLS) in the failure messages.
+    fn drop_while_connecting(
+        target: SpiceTarget,
+        notes_rx: Receiver<Note>,
+        delay_ms: u64,
+        name: &str,
+    ) {
         let (tx, rx) = mpsc::channel();
         let handle =
             open(target, None, Limits::default(), None, |_frame| {}, || {}, move |error| {
@@ -1385,12 +1391,12 @@ mod tests {
         // runs, not even when the connection was still being made.
         assert!(
             rx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "on_end ran after the drop at {delay_ms} ms"
+            "{name}: on_end ran after the drop at {delay_ms} ms"
         );
         // The teardown finishes within 1 s and the entry is gone.
         assert!(
             eventually(|| entry_gone(id), Duration::from_secs(1)),
-            "the entry stayed in the session map after {delay_ms} ms"
+            "{name}: the entry stayed in the session map after {delay_ms} ms"
         );
         // Every accepted connection is closed within 1 s; the 0 ms
         // case may have no connection at all.
@@ -1404,26 +1410,23 @@ mod tests {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        assert_eq!(open, 0, "a connection stayed open after {delay_ms} ms");
+        assert_eq!(open, 0, "{name}: a connection stayed open after {delay_ms} ms");
     }
 
+    /// Both flavours: over plain TCP, and over TLS where the silent
+    /// listener never answers the handshake; the drop must still end the
+    /// session cleanly.
     #[test]
     fn a_drop_while_connecting_never_calls_on_end() {
-        for delay_ms in [0u64, 1, 5, 50] {
-            let (notes_tx, notes_rx) = mpsc::channel();
-            let (port, _listener) = silent_listener(notes_tx);
-            drop_while_connecting(target(port), notes_rx, delay_ms);
-        }
-    }
-
-    /// The same drop over TLS: the silent listener never answers the
-    /// handshake, and the drop must still end the session cleanly.
-    #[test]
-    fn a_drop_while_connecting_over_tls_never_calls_on_end() {
-        for delay_ms in [0u64, 1, 5, 50] {
-            let (notes_tx, notes_rx) = mpsc::channel();
-            let (port, _listener) = silent_listener(notes_tx);
-            drop_while_connecting(tls_target(port), notes_rx, delay_ms);
+        for (name, make_target) in [
+            ("plain", target as fn(u16) -> SpiceTarget),
+            ("tls", tls_target as fn(u16) -> SpiceTarget),
+        ] {
+            for delay_ms in [0u64, 1, 5, 50] {
+                let (notes_tx, notes_rx) = mpsc::channel();
+                let (port, _listener) = silent_listener(notes_tx);
+                drop_while_connecting(make_target(port), notes_rx, delay_ms, name);
+            }
         }
     }
 

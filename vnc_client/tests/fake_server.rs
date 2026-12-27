@@ -1150,81 +1150,54 @@ fn copy_rect_moves_pixels() {
     assert_ne!(dst_before, dst_after, "the copy must change pixels");
 }
 
-/// E09-REQ-06 "Resize": the server announces 32x24 (DesktopSizePseudo);
+/// E09-REQ-06 "Resize": the server announces 32x24 (DesktopSizePseudo,
+/// and the extended pseudo-encoding what wayvnc and QEMU actually use);
 /// the next frame is 32x24.
 #[test]
 fn resize_announces_new_size() {
-    let base = pattern(64, 48);
-    let script = Script {
-        updates: vec![
-            Update::Raw {
-                x: 0,
-                y: 0,
-                w: 64,
-                h: 48,
-                pixels: base.clone(),
-            },
-            Update::Resize { w: 32, h: 24 },
-        ],
-        gate_updates: true,
-        ..Script::new()
-    };
-    let server = FakeServer::start(script);
-    let mut provider = VncProvider::connect(server.target(VncLogin::None));
+    for (name, update) in [
+        ("resize", Update::Resize { w: 32, h: 24 }),
+        ("extended_resize", Update::ExtendedResize { w: 32, h: 24 }),
+    ] {
+        let base = pattern(64, 48);
+        let script = Script {
+            updates: vec![
+                Update::Raw {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 48,
+                    pixels: base.clone(),
+                },
+                update,
+            ],
+            gate_updates: true,
+            ..Script::new()
+        };
+        let server = FakeServer::start(script);
+        let mut provider = VncProvider::connect(server.target(VncLogin::None));
 
-    let base_frame = expected_frame(64, 48, &base);
-    wait_for_exact_frame(&mut provider, &base_frame)
-        .expect("the full picture must arrive first");
-    // The base picture is read; let the resize announcement through.
-    server.open_gate();
+        let base_frame = expected_frame(64, 48, &base);
+        wait_for_exact_frame(&mut provider, &base_frame)
+            .unwrap_or_else(|| panic!("{name}: the full picture must arrive first"));
+        // The base picture is read; let the resize announcement through.
+        server.open_gate();
 
-    // The resize clears the kept screen to opaque black; the next frame
-    // is the new geometry.
-    let resized = wait_for_frame(&mut provider, FRAME_DEADLINE, |frame| {
-        frame.width == 32 && frame.height == 24
-    })
-    .expect("a 32x24 frame must follow the resize announcement");
-    assert_eq!(resized.rgba.len(), 32 * 24 * 4);
-    for chunk in resized.rgba.chunks_exact(4) {
-        assert_eq!(chunk[3], 255, "alpha stays 255 after a resize");
+        // The resize clears the kept screen to opaque black; the next frame
+        // is the new geometry.
+        let resized = wait_for_frame(&mut provider, FRAME_DEADLINE, |frame| {
+            frame.width == 32 && frame.height == 24
+        })
+        .unwrap_or_else(|| {
+            panic!("{name}: a 32x24 frame must follow the resize announcement")
+        });
+        assert_eq!(resized.rgba.len(), 32 * 24 * 4, "{name}");
+        for chunk in resized.rgba.chunks_exact(4) {
+            assert_eq!(chunk[3], 255, "{name}: alpha stays 255 after a resize");
+        }
+        assert!(!provider.is_end_of_stream(), "{name}");
+        assert!(provider.last_error().is_none(), "{name}");
     }
-    assert!(!provider.is_end_of_stream());
-    assert!(provider.last_error().is_none());
-}
-
-/// E09-REQ-06 "Resize" over the extended pseudo-encoding (what wayvnc
-/// and QEMU actually use): same expectation, different wire message.
-#[test]
-fn extended_resize_announces_new_size() {
-    let base = pattern(64, 48);
-    let script = Script {
-        updates: vec![
-            Update::Raw {
-                x: 0,
-                y: 0,
-                w: 64,
-                h: 48,
-                pixels: base.clone(),
-            },
-            Update::ExtendedResize { w: 32, h: 24 },
-        ],
-        gate_updates: true,
-        ..Script::new()
-    };
-    let server = FakeServer::start(script);
-    let mut provider = VncProvider::connect(server.target(VncLogin::None));
-
-    let base_frame = expected_frame(64, 48, &base);
-    wait_for_exact_frame(&mut provider, &base_frame)
-        .expect("the full picture must arrive first");
-    // The base picture is read; let the resize announcement through.
-    server.open_gate();
-
-    let resized = wait_for_frame(&mut provider, FRAME_DEADLINE, |frame| {
-        frame.width == 32 && frame.height == 24
-    })
-    .expect("a 32x24 frame must follow the extended resize announcement");
-    assert_eq!(resized.rgba.len(), 32 * 24 * 4);
 }
 
 /// E09-REQ-06 "Still screen" + the E09-REQ-06 acceptance criterion:

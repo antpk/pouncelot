@@ -685,131 +685,79 @@ mod tests {
     }
 
     #[test]
-    fn rect_partly_outside_all_four_sides() {
-        // 6x6 picture; the surface is a grid of distinct colours so a
-        // mis-clipped rect shows up as the wrong colour anywhere.
-        let mut surface = vec![0u8; 6 * 6 * 4];
-        for y in 0..6 {
-            for x in 0..6 {
-                let i = (y * 6 + x) * 4;
-                surface[i..i + 4].copy_from_slice(&bgr(x as u8, y as u8, 0));
+    fn rect_partly_outside_clips_to_the_picture() {
+        // The surface is a grid of distinct colours so a mis-clipped rect
+        // shows up as the wrong colour anywhere.
+        let rows: [(&str, u32, Rect, &[(u32, u32)], &[(u32, u32)]); 2] = [
+            // A 6x4 rect hanging over the left edge (x = -2) and the top
+            // edge (y = -1): rect columns -2..4 map to picture columns
+            // 0..4; rect rows -1..3 map to picture rows 0..3.
+            (
+                "left/top",
+                6,
+                Rect { x: -2, y: -1, width: 6, height: 4 },
+                &[(0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (1, 1), (2, 1), (3, 1), (0, 2), (1, 2), (2, 2), (3, 2)],
+                &[(5, 0), (0, 5), (5, 5), (4, 3), (4, 0)],
+            ),
+            // A 4x4 rect hanging over the right and bottom edges; rows and
+            // columns past the edge changed nothing.
+            (
+                "right/bottom",
+                4,
+                Rect { x: 2, y: 3, width: 4, height: 4 },
+                &[(2, 3), (3, 3)],
+                &[(0, 0), (1, 2)],
+            ),
+        ];
+        for (name, size, rect, changed, untouched) in rows {
+            let mut surface = vec![0u8; (size * size * 4) as usize];
+            for y in 0..size {
+                for x in 0..size {
+                    let i = ((y * size + x) * 4) as usize;
+                    surface[i..i + 4].copy_from_slice(&bgr(x as u8, y as u8, 0));
+                }
+            }
+            let mut p = Picture::new(size, size).unwrap();
+            assert!(
+                p.update(rect, SurfaceFormat::Xrgb8888, (size * 4) as usize, &surface)
+                    .unwrap(),
+                "{name}: the update must succeed"
+            );
+            // Each pixel inside the clipped rect shows the grid colour.
+            for &(x, y) in changed {
+                assert_eq!(pixel(&p, x, y), [0, y as u8, x as u8, 255], "{name} ({x},{y})");
+            }
+            // Outside the rect on every side: untouched black.
+            for &(x, y) in untouched {
+                assert_eq!(pixel(&p, x, y), [0, 0, 0, 255], "{name} ({x},{y})");
             }
         }
-        let mut p = Picture::new(6, 6).unwrap();
-        // A 6x4 rect hanging over the left edge (x = -2) and the top edge
-        // (y = -1): the parts outside must not land.
-        let rect = Rect {
-            x: -2,
-            y: -1,
-            width: 6,
-            height: 4,
-        };
-        assert!(p.update(rect, SurfaceFormat::Xrgb8888, 6 * 4, &surface).unwrap());
-        // Rect columns -2..4 map to picture columns 0..4; rect rows -1..3
-        // map to picture rows 0..3.
-        for y in 0..3 {
-            for x in 0..4 {
-                assert_eq!(pixel(&p, x, y), [0, y as u8, x as u8, 255], "({x},{y})");
-            }
-        }
-        // Outside the rect on every side: untouched black.
-        assert_eq!(pixel(&p, 5, 0), [0, 0, 0, 255]);
-        assert_eq!(pixel(&p, 0, 5), [0, 0, 0, 255]);
-        assert_eq!(pixel(&p, 5, 5), [0, 0, 0, 255]);
-        assert_eq!(pixel(&p, 4, 3), [0, 0, 0, 255]);
-        assert_eq!(pixel(&p, 4, 0), [0, 0, 0, 255]);
     }
 
     #[test]
-    fn rect_partly_outside_right_and_bottom() {
-        let mut surface = vec![0u8; 4 * 4 * 4];
-        for y in 0..4 {
-            for x in 0..4 {
-                let i = (y * 4 + x) * 4;
-                surface[i..i + 4].copy_from_slice(&bgr(x as u8, y as u8, 0));
-            }
-        }
-        let mut p = Picture::new(4, 4).unwrap();
-        let rect = Rect {
-            x: 2,
-            y: 3,
-            width: 4,
-            height: 4,
-        };
-        assert!(p.update(rect, SurfaceFormat::Xrgb8888, 4 * 4, &surface).unwrap());
-        assert_eq!(pixel(&p, 2, 3), [0, 3, 2, 255]);
-        assert_eq!(pixel(&p, 3, 3), [0, 3, 3, 255]);
-        // Rows and columns past the edge changed nothing.
-        assert_eq!(pixel(&p, 0, 0), [0, 0, 0, 255]);
-        assert_eq!(pixel(&p, 1, 2), [0, 0, 0, 255]);
-    }
-
-    #[test]
-    fn rect_wholly_outside() {
-        let mut p = Picture::new(4, 4).unwrap();
-        let before = p.rgba().to_vec();
-        let surface = vec![0xFF; 4 * 4 * 4];
-        // Right of the picture.
-        assert!(!p
-            .update(
-                Rect { x: 4, y: 0, width: 2, height: 2 },
-                SurfaceFormat::Xrgb8888,
-                4 * 4,
-                &surface,
-            )
-            .unwrap());
-        // Below the picture.
-        assert!(!p
-            .update(
-                Rect { x: 0, y: 4, width: 2, height: 2 },
-                SurfaceFormat::Xrgb8888,
-                4 * 4,
-                &surface,
-            )
-            .unwrap());
-        // Entirely left of it.
-        assert!(!p
-            .update(
-                Rect { x: -5, y: 0, width: 2, height: 2 },
-                SurfaceFormat::Xrgb8888,
-                4 * 4,
-                &surface,
-            )
-            .unwrap());
-        // Touching an edge but zero wide.
-        assert!(!p
-            .update(
-                Rect { x: 4, y: 0, width: 0, height: 2 },
-                SurfaceFormat::Xrgb8888,
-                4 * 4,
-                &surface,
-            )
-            .unwrap());
-        assert_eq!(p.rgba(), before.as_slice());
-    }
-
-    #[test]
-    fn rect_negative_size() {
+    fn rect_outside_or_negative_size_changes_nothing() {
+        let rows: [(&str, Rect); 6] = [
+            // Right of the picture.
+            ("right", Rect { x: 4, y: 0, width: 2, height: 2 }),
+            // Below the picture.
+            ("below", Rect { x: 0, y: 4, width: 2, height: 2 }),
+            // Entirely left of it.
+            ("left", Rect { x: -5, y: 0, width: 2, height: 2 }),
+            // Touching an edge but zero wide.
+            ("zero-width", Rect { x: 4, y: 0, width: 0, height: 2 }),
+            ("negative-width", Rect { x: 1, y: 1, width: -3, height: 2 }),
+            ("negative-height", Rect { x: 1, y: 1, width: 2, height: -3 }),
+        ];
         let mut p = Picture::new(4, 4).unwrap();
         let before = p.rgba().to_vec();
         let surface = vec![0xFF; 4 * 4 * 4];
-        assert!(!p
-            .update(
-                Rect { x: 1, y: 1, width: -3, height: 2 },
-                SurfaceFormat::Xrgb8888,
-                4 * 4,
-                &surface,
-            )
-            .unwrap());
-        assert!(!p
-            .update(
-                Rect { x: 1, y: 1, width: 2, height: -3 },
-                SurfaceFormat::Xrgb8888,
-                4 * 4,
-                &surface,
-            )
-            .unwrap());
-        assert_eq!(p.rgba(), before.as_slice());
+        for (name, rect) in rows {
+            assert!(
+                !p.update(rect, SurfaceFormat::Xrgb8888, 4 * 4, &surface).unwrap(),
+                "{name}: the update must report no change"
+            );
+            assert_eq!(p.rgba(), before.as_slice(), "{name}");
+        }
     }
 
     #[test]
