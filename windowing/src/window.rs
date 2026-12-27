@@ -356,6 +356,8 @@ pub struct WindowManager {
     /// KVM forwarding was Active when the panel opened and must be restored
     /// when it closes.
     panel_resume_kvm: bool,
+    /// Whether the pointer is confined to the window and hidden for control.
+    pointer_captured: bool,
     /// Ticket 11: replaces actually spawning a new window when set (tests).
     new_window_spawner: Option<Box<dyn Fn(&str)>>,
 }
@@ -478,6 +480,7 @@ impl WindowManager {
             swallow_press_at: None,
             swallow_release: false,
             panel_resume_kvm: false,
+            pointer_captured: false,
         }
     }
 
@@ -1629,21 +1632,7 @@ impl WindowManager {
         let has_manager = self.kvm_manager.is_some();
         let feed_idx = self.active_feed;
         info!("KVM: entering ACTIVE — forwarding enabled (has_manager={}, active_feed={:?})", has_manager, feed_idx);
-        // Capture cursor to window during KVM Active so mouse input reaches target.
-        if let Some(ref window) = self.window {
-            // winit pins a hidden confined pointer to the middle of the window
-            // on Windows, so there it only gets a see-through picture.
-            #[cfg(windows)]
-            {
-                window.set_cursor_visible(true);
-                if let Some(cursor) = &self.blank_cursor {
-                    window.set_cursor(cursor.clone());
-                }
-            }
-            let _ = window.set_cursor_grab(CursorGrabMode::Confined);
-            #[cfg(not(windows))]
-            window.set_cursor_visible(false);
-        }
+        self.capture_pointer();
         // Send ToggleForward(true) to the CH9329 worker thread (from active target).
         // If the channel is full, remember the value for retry in about_to_wait;
         // dropping it would leave the target with forwarding disabled.
@@ -1677,8 +1666,28 @@ impl WindowManager {
         self.update_kvm_connection_status();
     }
 
+    /// Capture cursor to window during KVM Active so mouse input reaches target.
+    fn capture_pointer(&mut self) {
+        self.pointer_captured = true;
+        if let Some(ref window) = self.window {
+            // winit pins a hidden confined pointer to the middle of the window
+            // on Windows, so there it only gets a see-through picture.
+            #[cfg(windows)]
+            {
+                window.set_cursor_visible(true);
+                if let Some(cursor) = &self.blank_cursor {
+                    window.set_cursor(cursor.clone());
+                }
+            }
+            let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+            #[cfg(not(windows))]
+            window.set_cursor_visible(false);
+        }
+    }
+
     /// Release cursor capture — mouse returns to host OS control.
-    fn release_pointer(&self) {
+    fn release_pointer(&mut self) {
+        self.pointer_captured = false;
         if let Some(ref window) = self.window {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             #[cfg(windows)]
