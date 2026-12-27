@@ -3380,7 +3380,7 @@ fn two_source_config() -> pouncelot_config::AppConfig {
 }
 
 /// Poll the save worker until it reports (bounded wait).
-fn wait_for_save(wm: &mut WindowManager) {
+fn wait_for_save(wm: &mut WindowManager, step: &str) {
     for _ in 0..500 {
         wm.poll_save_result();
         if wm.save_rx.is_none() {
@@ -3388,7 +3388,7 @@ fn wait_for_save(wm: &mut WindowManager) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("save worker did not report");
+    panic!("the save worker did not report within 5 s: {step}");
 }
 
 #[test]
@@ -3412,7 +3412,7 @@ fn save_runs_on_worker_writes_file_and_reports_saved() {
 
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
     assert!(wm.settings_panel.is_saving());
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "save");
 
     assert!(!wm.settings_panel.is_saving() && !wm.settings_panel.is_dirty());
     assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
@@ -3599,9 +3599,9 @@ fn second_save_before_restart_remaps_against_the_running_order() {
     wm.settings_panel.working_mut().devices.rotate_right(1);
     wm.settings_panel.mark_edited();
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
-    assert_eq!(stored(), Some(0));
-    assert_eq!(wm.full_config.devices[0].name, "C");
+    wait_for_save(&mut wm, "first save");
+    assert_eq!(stored(), Some(0), "after the first save, state.yaml remembers the running source C at index 0");
+    assert_eq!(wm.full_config.devices[0].name, "C", "after the first save, C is at the front of the applied config");
 
     // Second save before restart: B, C, A. Still running on C.
     wm.settings_panel.working_mut().devices.rotate_right(1);
@@ -3609,9 +3609,12 @@ fn second_save_before_restart_remaps_against_the_running_order() {
     let names: Vec<_> = wm.settings_panel.working().devices.iter().map(|d| d.name.clone()).collect();
     assert_eq!(names, ["B", "C", "A"].map(String::from), "setup: C is in the middle");
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "second save");
+    // The StateSaver may still hold a write from either save. Stopping it, as
+    // the program does at its end, writes what is waiting: check what is left.
+    wm.state_saver.as_mut().expect("saver").stop();
     assert_eq!(stored(), Some(1), "state.yaml points at the running source C");
-    assert_eq!(wm.full_config.devices[1].name, "C");
+    assert_eq!(wm.full_config.devices[1].name, "C", "after the second save, C is in the middle of the applied config");
 }
 
 #[test]
@@ -3634,7 +3637,7 @@ fn save_from_a_window_without_a_state_saver_does_not_write_state_yaml() {
     wm.active_feed = 1;
 
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "save");
 
     assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
     assert_eq!(
@@ -4011,7 +4014,7 @@ fn hotkey_only_save_applies_without_a_restart_prompt() {
     wm.settings_panel.working_mut().input.feed_menu_key = "F4".into();
     wm.settings_panel.mark_edited();
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "save");
     assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
     assert!(!wm.settings_panel.restart_needed());
     assert_eq!(wm.settings_panel.apply_report().applied, vec!["hotkeys".to_string()]);
@@ -4031,14 +4034,14 @@ fn window_save_lists_its_reason_and_a_later_hotkey_save_keeps_it() {
     wm.settings_panel.working_mut().window.width = 800;
     wm.settings_panel.mark_edited();
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "window save");
     assert!(wm.settings_panel.restart_needed());
     assert_eq!(wm.settings_panel.apply_report().restart, vec!["window settings".to_string()]);
 
     wm.settings_panel.working_mut().input.feed_menu_key = "F4".into();
     wm.settings_panel.mark_edited();
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "hotkey save");
     assert_eq!(wm.settings_panel.apply_report().restart, vec!["window settings".to_string()]);
     assert_eq!(wm.settings_panel.apply_report().applied, vec!["hotkeys".to_string()]);
     assert_eq!(wm.menu_keys.feeds, key(KeyCode::F4));
@@ -4076,7 +4079,7 @@ fn external_edit_prompts_then_overwrite_saves() {
     wm.settings_panel.mark_edited();
 
     wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "save");
     assert!(wm.settings_panel.is_conflict());
     assert!(wm.settings_panel.is_dirty());
     assert_eq!(std::fs::read_to_string(&path).expect("read"), "devices: []\n# hand edit\n");
@@ -4084,7 +4087,7 @@ fn external_edit_prompts_then_overwrite_saves() {
     let action = wm.settings_panel.resolve_conflict(true);
     assert_eq!(action, crate::settings_panel::PanelAction::SaveOverwriteRequested);
     wm.apply_panel_action(action);
-    wait_for_save(&mut wm);
+    wait_for_save(&mut wm, "overwrite save");
     assert_eq!(wm.settings_panel.status(), Some(&Ok(())));
     let loaded = device_manager::load_config(path.to_str().expect("utf8")).expect("load");
     assert!(!loaded.devices[0].enabled);
