@@ -59,7 +59,7 @@ context:
 - [x] `windowing/src/{new_window,video_rect,welcome}.rs` -- listed merges
 - [x] `cli_interface/src/main.rs`, `device_manager/src/config.rs` -- move the seven tests; delete the listed ones and their unused helpers
 - [x] `cli_interface/src/driver_feed.rs` -- two tables
-- [ ] `device_manager`, `pouncelot-config`, `pouncelot-types` -- listed entries
+- [x] `device_manager`, `pouncelot-config`, `pouncelot-types` -- listed entries
 - [ ] `gamestream_client`, `incus_client`, `rdp_client` -- listed entries
 - [ ] `spice_client`, `vnc_client`, `input_forwarder` -- listed entries
 
