@@ -3,7 +3,7 @@ title: 'Update libraries (T7: items 3.1 to 3.7)'
 type: chore
 ticket: 'T7'
 created: '2026-12-28'
-status: in-review
+status: built
 baseline_revision: '0d25529'
 route: 'full'
 route_source: 'pinned'
@@ -93,6 +93,9 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 - png 0.18 made `output_buffer_size` optional: one small change in `welcome.rs`.
 - `cargo deny` and `cargo audit` are neither installed nor in the image, so there is no before/after comparison.
 - 3.3, read before planning: the library's new server identity check runs only when `expectedServerId` is set. With null the pairing state machine and the stored host certificate are as before (`Pairing.c` gains 461 lines and loses 2). So 3.3 stays in; using the check is an open question for the owner.
+
+- Final run on the finished tree: the `ci-local` commands (1847 passed, 57 ignored, as at the start), `check-windows`, `check-macos`, `check-source-kinds.sh`, the AppImage and the Windows zip all pass. The AppImage still needs glibc 2.35 at most and bundles the same libraries as T6b's. A debug build under Xvfb shut down cleanly on SIGTERM.
+- The review patch that put egui and wgpu back also moved `bindgen` to `syn` 2, which does not compile; only the final run caught it. Fixed in its own commit: after any `cargo update`, compare the lock file's dependency choices, not only its versions.
 
 ## Plan Change Log
 
