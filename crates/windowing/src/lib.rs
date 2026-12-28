@@ -4,7 +4,9 @@
 
 #[path = "settings/config.rs"]
 pub mod config;
+#[path = "window/window.rs"]
 pub mod window;
+#[path = "window/clipboard.rs"]
 pub mod clipboard;
 #[path = "input/input.rs"]
 pub mod input;
@@ -20,9 +22,11 @@ pub mod kvm_gesture;
 pub mod kvm_manager;
 #[path = "render/trigger_latency.rs"]
 pub mod trigger_latency;
+#[path = "window/state_saver.rs"]
 pub mod state_saver;
 #[path = "render/renderer.rs"]
 pub mod renderer;
+#[path = "window/window_surface.rs"]
 pub mod window_surface;
 #[cfg(target_os = "macos")]
 #[path = "platform/mac_gl.rs"]
@@ -78,12 +82,15 @@ pub mod pc_scancode;
 pub mod config_save;
 #[path = "settings/config_watch.rs"]
 pub mod config_watch;
+#[path = "window/new_window.rs"]
 pub mod new_window;
 #[path = "settings/settings_sections.rs"]
 pub mod settings_sections;
+#[path = "window/welcome.rs"]
 pub mod welcome;
 #[path = "settings/live_apply.rs"]
 pub mod live_apply;
+#[path = "window/telemetry.rs"]
 pub mod telemetry;
 
 pub use kvm_manager::{KvmManager, RemovedTarget, TargetKvmState};
