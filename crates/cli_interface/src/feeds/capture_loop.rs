@@ -751,7 +751,7 @@ fn publish_no_source(
 
 /// The path to open a card at: the by-id symlink, else the video node when
 /// it is set and not empty. `None` when the card has no path at all.
-fn card_path(device: &ConfigDevice) -> Option<&str> {
+pub(crate) fn card_path(device: &ConfigDevice) -> Option<&str> {
     if !device.by_id.is_empty() {
         Some(&device.by_id)
     } else {
