@@ -3,14 +3,14 @@ title: 'T6b: source folders for windowing and cli_interface'
 type: refactor
 ticket: ''
 created: '2026-12-28'
-status: ready-for-dev
+status: done
 baseline_revision: '5018be2'
 route: full
 route_source: pinned
 risk: low
-review: ''
-review_source: ''
-lenses_ran: []
+review: thorough
+review_source: pinned
+lenses_ran: ['blind-hunter', 'edge-case-hunter', 'verification-gap', 'intent-alignment']
 review_loop_iteration: 0
 context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md']
 ---
@@ -108,7 +108,39 @@ the unit/e2e test files (all were `#[cfg(test)]` in `main.rs`).
 
 ## Review Triage Log
 
+Pass 1, diff `5018be2..b47018f` with renames detected, plan files left out. Lenses: adversarial (`bmad-review/references/lens-adversarial.md`, in the place of blind-hunter) by Qwen (medium) and by Gemini Helium; edge cases, verification gaps and intent alignment by Gemini Helium. Q = Qwen, H = Helium adversarial, E = edge cases, V = verification gaps.
+
+Counts: high 0, medium 0, low 16, false 7, maybe-false 0. No intent gap, no bad plan, no loopback.
+
+| Finding | Verdict | Route | Evidence or action |
+|---|---|---|---|
+| E1 search paths had `src//*.rs` | low | patch | Trailing slash dropped. |
+| Q1, H4 nothing proves the search matches a file | low | patch | The script now fails when a search pattern matches no file, and says that `*` also matches `/`. Shown with a made-up crate name. |
+| H5 `driver_feed.rs` comment names the old place | low | patch | Comment updated. |
+| H10, Q8 log names not recorded at item 2.7 | low | patch | One sentence added to the initiative plan. |
+| H11, Q6 `AGENTS.md` rule vague about where to declare | low | patch | The rule is part of this task's own intent, so it was fixed here and not deferred. |
+| H12 architecture tree shows no folders | low | patch | Folders named for both crates. |
+| Q2 a failing `grep -vE` passes | low | defer | Older than this change; in `deferred-work.md`. |
+| H3 allow entries that are no longer used | low | defer | Older than this change. |
+| Q11 `tests/` folders not searched | low | defer | Older than this change. |
+| Q4, H1, E5 `*_feed.rs` allows more names than `[a-z]+_feed.rs` | low | reject | Only a new file with `_` or a digit in its first part; it would be a feed all the same. |
+| Q9, E2 only the first missing path is named | low | reject | The next run names the next one. |
+| V1 no automatic test for the script's failure paths | low | reject | Needs a new test harness; checked by hand (planted lines, missing file, empty search). |
+| Q10 folder `input` has a module of the same name | low | reject | The `#[path]` line is right above the declaration; a wrong one does not build. |
+| Q12 older planning files name old paths | low | reject | Records of their time; not rewritten. |
+| H9 `capture_loop` sits between start-up lines in `main.rs` | low | reject | Lines did not move; reordering is a clean-up. |
+| H13 no check enforces the folder rule | low | reject | New machinery for a style rule. |
+| Q3 only `.` is escaped | false | reject | Every listed path is fixed text without other pattern characters. |
+| E3 same, metacharacters | false | reject | As above. |
+| E4 `allow` with no paths | false | reject | Every call passes fixed paths. |
+| H2 a deleted file under a glob is not noticed | false | reject | Nothing stale is left: the pattern holds only files that exist. |
+| H6 `include_bytes!` depth is fragile | false | reject | A wrong path stops the build. |
+| H7, H8 gated files and test hooks may not be compiled | false | reject | `--all-features` clippy and tests and `check-windows` pass; the macOS-only paths were checked to exist and the GitHub Mac build compiles them. |
+| Q5, intent audit | false | reject | No defect named: plan files are the build's own account, and the audit only describes (folders only, flat module tree). |
+
 ## Verification
+
+Result 2026-12-28, on the finished tree: `ci-local` in `pouncelot-build-public` passes (1847 passed, 0 failed, 57 ignored; the same per-program totals and clippy warning counts as before); the same 1904 test names (three doc-test names hold the new file path); `check-windows`, `check-macos` and `scripts/check-source-kinds.sh` pass. `check-macos` compiles four library crates only, so the macOS-only files are left to the Mac build on GitHub.
 
 **Commands:**
 - `make ci-local` with the image name replaced by `pouncelot-build-public` -- expected: passes, 1847 passed, 57 ignored
