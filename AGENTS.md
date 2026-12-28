@@ -29,7 +29,7 @@ Pouncelot (called Project X until December 2026): watch and control computers fr
 
 ## Conventions that differ from defaults
 
-- One file per module. A crate with more than about 20 files (`windowing`, `cli_interface`) puts them in folders under `src/`, one level deep and no deeper; `lib.rs` or `main.rs` stays on top. Folders are only for finding files: the module tree stays flat, so declare each file where it is declared now with `#[path = "folder/file.rs"]`; no `mod.rs`.
+- One file per module. A crate with more than about 20 files (`windowing`, `cli_interface`) puts them in folders under `src/`, one level deep and no deeper; `lib.rs` or `main.rs` stays on top. Folders are only for finding files: the module tree stays flat, so declare every file in `lib.rs` or `main.rs` (or in the module that owns it) with `#[path = "folder/file.rs"]`, which is read from the declaring file's folder; no `mod.rs`.
 - A file that holds only tests has a name ending in `_tests.rs`.
 - No `.unwrap()` in production code, especially on FFmpeg device, format, and decode calls — propagate with `?`. Release uses `panic = "abort"`, so a panic kills the app with no backtrace.
 - Library crates log through `log`; never `println!`/`eprintln!` outside `main`.

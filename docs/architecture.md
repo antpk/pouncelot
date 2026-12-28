@@ -66,7 +66,7 @@ pouncelot/
 ├── docs/                       # The guides this page belongs to
 ├── .github/workflows/          # ci.yml (clippy + tests), build.yml (AppImage, zip, macOS app)
 ├── crates/                     # The workspace crates
-│   ├── cli_interface/          # pouncelot binary
+│   ├── cli_interface/          # pouncelot binary; src/: startup, feeds, tests
 │   ├── core_pipeline/          # Capture, conversion, pool, audio, benchmark, telemetry
 │   ├── device_manager/         # Discovery, monitor, config, paths, secrets, claims
 │   ├── gamestream_client/      # Sunshine / GameStream client
@@ -79,7 +79,7 @@ pouncelot/
 │   ├── spice_client/           # SPICE driver (spice-client-glib)
 │   ├── rdp_client/             # RDP driver (IronRDP)
 │   ├── vnc_client/             # VNC driver (vnc-rs)
-│   └── windowing/              # winit + wgpu + egui UI, settings, welcome screen
+│   └── windowing/              # UI; src/: window, settings, menus, input, render, platform
 ├── scripts/                    # Packaging, cross-build and SSH test scripts
 ├── tools/                      # linuxdeploy & appimagetool (not in git)
 ├── _bmad/                      # BMad config
