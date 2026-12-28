@@ -67,6 +67,8 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T6b | `refactor/source-folders` | 2.7 | The sources of `windowing` and `cli_interface` are in folders, one level deep; same tests, same behaviour |
 | T7 | `chore/update-libraries` | 3.1 to 3.7 | Everything but the drawing library is current |
 | T8 | `chore/update-wgpu-egui` | 3.8 | Same pictures as before on every page; the earlier Windows and Mac builds are kept |
+| T8b | `chore/remove-unused-code` | 2.9 | The `telemetry` feature and the two benchmark functions without callers are gone; `--benchmark` works as before |
+| T8c | `feat/capture-card-comes-back` | 4.17 | A card that is plugged in again shows its picture without a choice, and never pulls the user away from another source |
 | T9 | `feat/sound-player` | 5.1 to 5.5 | The player accepts any device format and ready sound from any source |
 | T10 | `feat/spice-sound` | 5.6, 5.7, SPICE part of 5.10 | The owner hears a VM |
 | T11 | `feat/rdp-sound` | 5.8, 5.9, RDP part of 5.10 | The owner hears a Windows machine |
@@ -74,7 +76,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection |
 | T14 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
 
-No thread yet: 6.4 (last, needs a card on a real PC).
+No thread yet: 6.4 (last, needs a card on a real PC); 3.9.
 
 ### Rules for every thread
 
@@ -135,6 +137,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
   - Log names change with the module paths: check that the log filters and the documented `RUST_LOG` examples still work.
   - Change the rule in `AGENTS.md` ("no nested module directories") to: one level of folders, in crates with more than about 20 files. **Done 2026-12-28.** The module tree stayed flat (`#[path]`), so module, test and log names did not change.
 - 2.8 Remove the production code that only tests use, with its tests, as listed under "What else turned up" in `test-review.md`. Check each for callers on all three systems and behind every feature first. Built in T6, in its own commits. (Owner, 2026-12-27.) **Done 2026-12-28.**
+- 2.9 Remove the `telemetry` feature, which no build switches on, with its code and tests, and `benchmark::run_benchmark` and `report_stats`, which nothing calls. Check for callers on all three systems first. `--benchmark` and the frame-rate display stay. (Owner, 2026-12-28.)
 
 These stay in the root because tools look for them there: `.agents`, `.claude`, `.opencode`, `.github`, `.cargo`, `.bmad-loop`, `_bmad`, `_bmad-output`, `skills-lock.json`.
 
@@ -148,8 +151,11 @@ Verify: `make ci-local`, `check-windows`, `check-macos`, `scripts/check-source-k
 - 3.4 Remove `chrono`: unused in `input_forwarder`, one use in `core_pipeline/src/telemetry.rs:180`. 40 lines. **Done 2026-12-28.**
 - 3.5 Packages with larger version jumps, two or three per task: `dirs`, `signal-hook`, `png`; `notify`; `rcgen`, `tokio-tungstenite`, `rand`, `quick-xml`; `secret-service` with its keyring store (test that saved passwords can still be read). **Done 2026-12-28.**
 - 3.6 dav1d 1.6.0 in the image; newer GitHub actions. **Done 2026-12-28.**
-- 3.7 `heapless` (nine advisories) comes in through the smart card part of IronRDP's login library. Find out whether our login can reach it, and whether that part can be left out. Read only. **Done 2026-12-28**: our login cannot reach it, and it cannot be switched off from our side; see `plan-t7-update-libraries.md`.
+- 3.7 `heapless` (nine advisories) comes in through the smart card part of IronRDP's login library. Find out whether our login can reach it, and whether that part can be left out. Read only. **Done 2026-12-28**: our login cannot reach it, and it cannot be switched off from our side; see `plan-t7-update-libraries.md`. The owner decided on 2026-12-28 to leave it at that: it is documented, and we do not ask the IronRDP project for a change.
 - 3.8 wgpu 29 to 30 with egui 0.34 to 0.38. A change of its own, after step 1's tests. wgpu 31 is not possible until egui supports it. Compare pictures of every settings page and the overlay, on all three systems. Not a Qwen task as a whole; split after the first compile.
+  - Opus runs the thread (owner, 2026-12-28), because it touches every screen on all three systems.
+  - `glow` 0.17 to 0.18 goes with it if the new versions ask for it.
+- 3.9 Later, no thread yet: use the server identity check that moonlight-common-c now offers when pairing. It needs a stored ID for each server and a message for a mismatch. Off until then. (Owner, 2026-12-28.)
 
 Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older systems) and the patched `vnc-rs` (its fix is still not accepted).
 
@@ -178,6 +184,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
   - Decided by the owner on 2026-12-27, because a limit that works again would hold back a faster source: a source's own rate wins when it is higher than `pipeline.fps`. GameStream: its `fps`. Capture cards: `target_fps`, only if it is set. VNC, SPICE and RDP follow `pipeline.fps`. The limit is that of the source on screen.
   - Decided by the owner on 2026-12-27: a new source is saved without a `target_fps` ("Auto" in the settings) instead of 60, a rate nobody chose. Cards are still opened at 60. Sources already saved keep what they have.
 - 4.16 Found by T5d (O1 in `review-t3-t4-t5c.md`), by reading; owner's yes on 2026-12-27. Eleven read errors in a row, for example after a capture card is unplugged, end the capture thread for good: the last picture stays, there is no message, and no source can be chosen until a restart. New: the reason is shown, the thread goes on, every source can be chosen, and choosing the card again opens it. Built in T5e, before T6. **Done 2026-12-28.**
+- 4.17 A lost capture card (4.16) comes back by itself when it is plugged in again, as long as the user has not chosen another source. It needs a limit, so that a loose cable does not make it flicker. The approach is under "Answer for the owner" in `plan-t5e-lost-capture-card.md`. (Owner, 2026-12-28.)
 
 ## Step 5: Sound
 
