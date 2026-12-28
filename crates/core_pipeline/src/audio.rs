@@ -1861,6 +1861,20 @@ impl AudioPipeline {
             .unwrap_or(false)
     }
 
+    /// The restart the capture loop's tests use (feature `test-support`):
+    /// the same body as [`Self::restart_capture`] — a stopped test capture
+    /// is closed before the search — but the device search always fails, the
+    /// USB lookup answers "no sound card yet" and no detection runs, so a
+    /// loop test can never reach the computer's sound cards. An unknown name
+    /// still does nothing; a running capture still stays untouched.
+    #[cfg(feature = "test-support")]
+    pub fn restart_test_capture(&mut self, name: &str) -> Result<(), AudioError> {
+        fn never_find(_host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
+            Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
+        }
+        self.restart_capture_inner(name, never_find, || UsbSound::NoSoundCardYet, || None)
+    }
+
     pub fn stop(&mut self) {
         for capture in self.captures.values_mut() {
             let _ = capture.stop();

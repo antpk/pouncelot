@@ -125,6 +125,91 @@ impl ReturnHistory {
     }
 }
 
+/// The wait before each further sound try, counted from the try before it
+/// (plan T9): the first try runs at the switch, then the card's sound is
+/// searched for again after 500 ms, 1 s, 2 s and 4 s.
+#[cfg(feature = "audio")]
+pub(crate) const SOUND_RETRY_WAITS: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// Restarts the search for a card's sound: the pipeline, the card's name,
+/// and its path (the by-id link or the video node) when it is known. `Err`
+/// means the sound was not found — the capture loop retries, it never warns
+/// about a single try (plan T9).
+#[cfg(feature = "audio")]
+pub(crate) type SoundRestart = Box<
+    dyn FnMut(&mut core_pipeline::audio::AudioPipeline, &str, Option<&str>) -> Result<(), core_pipeline::audio::AudioError>
+        + Send,
+>;
+
+/// The capture loop's sound-retry setup (plan T9): the waits before the
+/// further tries, and the restart the loop calls for the first try and every
+/// further one. The production setup is [`SoundRetry::production`]; the loop
+/// tests pass their own, with a restart that never reaches a sound device.
+#[cfg(feature = "audio")]
+pub(crate) struct SoundRetry {
+    /// The wait before try 1, 2, 3, 4, counted from the try before it.
+    pub(crate) waits: Vec<Duration>,
+    /// The restart of the sound search.
+    pub(crate) restart: SoundRestart,
+}
+
+#[cfg(feature = "audio")]
+impl SoundRetry {
+    /// The production setup: the four waits of [`SOUND_RETRY_WAITS`] and the
+    /// real restart, [`core_pipeline::audio::AudioPipeline::restart_capture`],
+    /// which returns `Ok` for a running capture — a try never disturbs a
+    /// sound that plays.
+    pub(crate) fn production() -> Self {
+        Self {
+            waits: SOUND_RETRY_WAITS.to_vec(),
+            restart: Box::new(|audio, name, path| audio.restart_capture(name, path)),
+        }
+    }
+}
+
+/// A sound retry in flight (plan T9): how many tries have failed, and when
+/// the next one is due. `now` is passed in — the type never reads the clock,
+/// like [`ReturnHistory`] — so the tests drive it with made-up instants.
+/// Only the capture thread owns it, and it is a local of one run: every way
+/// out of the inner loop (shutdown, a lost card, a recreate, an idle list)
+/// drops it, so pending tries end by themselves.
+#[cfg(feature = "audio")]
+pub(crate) struct PendingSound {
+    /// The tries that have failed so far; the first try is the one at the
+    /// switch, before any state exists.
+    done: usize,
+    /// When the next try is due.
+    due: Instant,
+}
+
+#[cfg(feature = "audio")]
+impl PendingSound {
+    /// The state after the first try failed at `now`: the next try is due
+    /// after the first wait. `None` when there is no wait left — an empty
+    /// list gives up at once.
+    pub(crate) fn start(waits: &[Duration], now: Instant) -> Option<Self> {
+        waits.first().map(|wait| Self { done: 1, due: now + *wait })
+    }
+
+    /// Whether the next try is due at `now`.
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        now >= self.due
+    }
+
+    /// The state after the try that just failed: the next try is due after
+    /// the next wait. `None` means give up — every wait has been used, and
+    /// the loop warns once.
+    pub(crate) fn failed(&self, waits: &[Duration], now: Instant) -> Option<Self> {
+        let done = self.done + 1;
+        waits.get(done - 1).map(|wait| Self { done, due: now + *wait })
+    }
+}
+
 /// Why a feed could not be opened: the text the overlay shows, and whether
 /// another Pouncelot copy holds the device.
 #[derive(Debug)]
@@ -672,6 +757,8 @@ pub(crate) fn switch_capture_for_feed(
     app_overrides: &std::collections::HashMap<String, String>,
     shared: &Shared<'_>,
     #[cfg(feature = "audio")] audio_pipeline: &Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
+    #[cfg(feature = "audio")] sound_retry: &mut SoundRetry,
+    #[cfg(feature = "audio")] pending_sound: &mut Option<PendingSound>,
 ) -> Result<(), SwitchRejection> {
     info!("Feed switch requested: {} → {}", current.feed, idx);
     // A new attempt clears the line about the last capture problem. The
@@ -684,7 +771,10 @@ pub(crate) fn switch_capture_for_feed(
             info!("Capture reinitialized for feed {}", idx);
             #[cfg(feature = "audio")]
             if let Some(device) = app_config.devices.get(idx) {
-                switch_audio(audio_pipeline, device);
+                // A new source replaces the sound-retry state, also with
+                // None: the pending tries of the old source must not go on
+                // (plan T9).
+                *pending_sound = first_sound_try(audio_pipeline, device, sound_retry);
             }
             Ok(())
         }
@@ -697,28 +787,51 @@ pub(crate) fn switch_capture_for_feed(
     }
 }
 
+/// The first sound try of a source that just started (plan T9):
+/// [`switch_audio`] reports whether the sound was not found; a failed first
+/// try starts the retry state, a found sound — or a network source, which
+/// never reports "not found" — leaves it empty.
+#[cfg(feature = "audio")]
+fn first_sound_try(
+    pipeline: &Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
+    device: &ConfigDevice,
+    sound_retry: &mut SoundRetry,
+) -> Option<PendingSound> {
+    match switch_audio(pipeline, device, &mut sound_retry.restart) {
+        Ok(()) => None,
+        Err(_) => PendingSound::start(&sound_retry.waits, std::time::Instant::now()),
+    }
+}
+
 /// Lets the sound follow the picture. A network source starts silent; its own
 /// sound, if it has any, comes with the stream.
+///
+/// The first sound try is the `restart` call; its error means the sound was
+/// not found. That is no warning here — the capture loop schedules the
+/// retries (plan T9) — only a debug line. The result tells the caller
+/// whether to start the retry state.
 #[cfg(feature = "audio")]
 fn switch_audio(
     pipeline: &std::sync::Mutex<core_pipeline::audio::AudioPipeline>,
     device: &ConfigDevice,
-) {
+    restart: &mut SoundRestart,
+) -> Result<(), core_pipeline::audio::AudioError> {
     let name = device.name.as_str();
     let Ok(mut audio) = pipeline.lock() else {
-        return;
+        return Ok(());
     };
     if !device.caps().local_device {
         network_feed::activate_network_audio_placeholder(&mut audio, name);
-        return;
+        return Ok(());
     }
     // A card that was lost, or one that was missing at start-up, has
     // something to restart: its sound is searched for again — by-hand name
     // first, then the sound card on the same USB device, then the stored
     // name, then the old detection for a node not on USB. When its own
     // sound device is not there, its stream stays closed: silence.
-    if let Err(e) = audio.restart_capture(name, card_path(device)) {
-        warn!("No sound from '{}': {}", name, e);
+    let found = restart(&mut audio, name, card_path(device));
+    if let Err(e) = &found {
+        debug!("No sound from '{}' yet: {}", name, e);
     }
     if let Err(e) = audio.set_active_device(name) {
         warn!("Failed to switch audio to '{}': {}", name, e);
@@ -728,6 +841,7 @@ fn switch_audio(
     } else {
         info!("Audio switched to '{}'", name);
     }
+    found
 }
 
 /// No source at all: no status, no app menu, no sound, and the picture
@@ -1115,6 +1229,7 @@ pub(crate) fn spawn_capture_thread(
     driver_for: DriverFactory,
     open_card: CardOpener,
     card_return: CardReturn,
+    #[cfg(feature = "audio")] mut sound_retry: SoundRetry,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -1304,9 +1419,15 @@ pub(crate) fn spawn_capture_thread(
 
             info!("Capture thread initialized for feed {}", next_feed);
 
+            // Plan T9: the sound-retry state of the source that just
+            // started, set from the first try's result. A local of this
+            // run: every way out of the inner loop drops it, so pending
+            // tries end by themselves.
+            #[cfg(feature = "audio")]
+            let mut pending_sound: Option<PendingSound> = None;
             #[cfg(feature = "audio")]
             if let Some(device) = app_config.devices.get(next_feed) {
-                switch_audio(&audio_pipeline, device);
+                pending_sound = first_sound_try(&audio_pipeline, device, &mut sound_retry);
             }
 
             let mut capture_count: u64 = 0; // Increments on every successful capture+conversion
@@ -1331,6 +1452,49 @@ pub(crate) fn spawn_capture_thread(
                     if std::time::Instant::now() >= until {
                         problem_clear_at = None;
                         publish_capture_problem(&redraw_proxy_holder, None);
+                    }
+                }
+                // Plan T9: a sound retry that is due. It runs only when no
+                // command waits — a command that just arrived must win, the
+                // same rule as the idle loop's return tries. The pipeline
+                // lock is taken here and released again before the picture;
+                // nothing else in the loop holds it. The loop never sleeps
+                // for a try, and there is no `continue` after one: the
+                // picture goes on either way.
+                #[cfg(feature = "audio")]
+                if let Some(device) = app_config.devices.get(current.feed) {
+                    let now = std::time::Instant::now();
+                    let due = pending_sound.as_ref().is_some_and(|pending| pending.is_due(now))
+                        && feed_switch_rx.is_empty();
+                    if due {
+                        let result = match audio_pipeline.lock() {
+                            Ok(mut audio) => {
+                                (sound_retry.restart)(&mut audio, &device.name, card_path(device))
+                            }
+                            // A poisoned pipeline cannot be restarted;
+                            // count it as a failed try so the schedule
+                            // keeps moving.
+                            Err(_) => Err(core_pipeline::audio::AudioError::NoCaptureDevice(
+                                "the audio pipeline is poisoned".to_string(),
+                            )),
+                        };
+                        match result {
+                            Ok(()) => {
+                                info!("Sound of '{}' found", device.name);
+                                pending_sound = None;
+                            }
+                            Err(e) => match pending_sound.take().and_then(|pending| {
+                                pending.failed(&sound_retry.waits, now)
+                            }) {
+                                Some(next) => {
+                                    debug!("No sound from '{}' yet: {}", device.name, e);
+                                    pending_sound = Some(next);
+                                }
+                                // Every wait is used: one warning, and no
+                                // further tries.
+                                None => warn!("No sound from '{}': {}", device.name, e),
+                            },
+                        }
                     }
                 }
                 #[cfg(feature = "audio")]
@@ -1457,6 +1621,10 @@ pub(crate) fn spawn_capture_thread(
                             &shared,
                             #[cfg(feature = "audio")]
                             &audio_pipeline,
+                            #[cfg(feature = "audio")]
+                            &mut sound_retry,
+                            #[cfg(feature = "audio")]
+                            &mut pending_sound,
                         ) {
                             error!(
                                 "Failed to switch to feed {}: {} — capture still on feed {} (rejection seq {}, epoch {})",
@@ -2225,6 +2393,10 @@ mod tests {
         let audio_pipeline = Arc::new(Mutex::new(core_pipeline::audio::AudioPipeline::new(
             core_pipeline::audio::AudioConfig::default(),
         )));
+        #[cfg(feature = "audio")]
+        let mut sound_retry = test_support::test_sound_retry();
+        #[cfg(feature = "audio")]
+        let mut pending_sound: Option<PendingSound> = None;
         let result = test_support::with_shared(&window, &InputRegistry::new(), |shared| {
             switch_capture_for_feed(
                 &config,
@@ -2236,6 +2408,10 @@ mod tests {
                 shared,
                 #[cfg(feature = "audio")]
                 &audio_pipeline,
+                #[cfg(feature = "audio")]
+                &mut sound_retry,
+                #[cfg(feature = "audio")]
+                &mut pending_sound,
             )
         });
         drop(held);
@@ -2316,5 +2492,61 @@ mod tests {
         assert!(history.reached(base + Duration::from_secs(3)));
         history.clear();
         assert!(!history.reached(base + Duration::from_secs(3)));
+    }
+
+    // Plan T9 rows N8–N12: the sound-retry schedule. The instants are made
+    // up (`base + Duration`), so the type never reads the clock and the tests
+    // never wait for a second.
+
+    /// The production setup carries the four waits of `SOUND_RETRY_WAITS`.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn sound_retry_production_has_the_four_waits() {
+        let retry = SoundRetry::production();
+        assert_eq!(retry.waits, SOUND_RETRY_WAITS.to_vec());
+    }
+
+    /// After the first try fails, the next try is due after the first wait —
+    /// not one millisecond earlier.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn pending_sound_first_wait_is_not_due_one_millisecond_early() {
+        let base = Instant::now();
+        let waits = SOUND_RETRY_WAITS;
+        let pending = PendingSound::start(&waits, base).expect("a first try that failed starts a retry");
+        assert!(!pending.is_due(base + Duration::from_millis(500 - 1)));
+        assert!(pending.is_due(base + Duration::from_millis(500)));
+    }
+
+    /// Every further wait is counted from the try before it: 0.5 s, 1 s, 2 s,
+    /// 4 s; the fourth failure uses the last wait and the fifth gives up.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn pending_sound_waits_are_counted_from_the_try_before_and_then_give_up() {
+        let base = Instant::now();
+        let waits = SOUND_RETRY_WAITS;
+        let pending = PendingSound::start(&waits, base).expect("start");
+        // Try 2 is due at +0.5 s; after it fails, try 3 at +1 s.
+        let after = base + Duration::from_millis(500);
+        let pending = pending.failed(&waits, after).expect("not given up yet");
+        assert!(!pending.is_due(after + Duration::from_secs(1) - Duration::from_millis(1)));
+        assert!(pending.is_due(after + Duration::from_secs(1)));
+        // Try 3 fails: try 4 at +2 s; try 4 fails: try 5 at +4 s.
+        let after = after + Duration::from_secs(1);
+        let pending = pending.failed(&waits, after).expect("not given up yet");
+        let after = after + Duration::from_secs(2);
+        let pending = pending.failed(&waits, after).expect("not given up yet");
+        let after = after + Duration::from_secs(4);
+        assert!(pending.is_due(after));
+        // The fifth try fails: every wait is used — give up, no further tries.
+        assert!(pending.failed(&waits, after).is_none());
+    }
+
+    /// An empty list of waits gives up at once: no try is ever scheduled.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn pending_sound_empty_waits_gives_up_at_once() {
+        let base = Instant::now();
+        assert!(PendingSound::start(&[], base).is_none());
     }
 }

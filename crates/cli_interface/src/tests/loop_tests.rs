@@ -3,7 +3,8 @@
 //! plan of story 11.1. The real drivers have their own tests.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
@@ -2052,6 +2053,358 @@ mod cards {
             script().pictures > before
         });
         assert_eq!(calls("card open"), 5, "the start, three tries and one more: {:?}", script().calls);
+        running.stop();
+    }
+
+    // ---- Plan T9: the capture loop's sound retries (rows N8–N12) ----
+    //
+    // The tests drive the loop's own sound-retry setup: a recording fake
+    // restart that never touches a sound device, and waits of
+    // `Duration::ZERO` where the tries must run back to back. A due try
+    // fires on the next loop pass, so a chain's call count is stable once
+    // it ends — the tests read the count, wait for more pictures, and
+    // compare; never a sleep.
+
+    /// The sound calls a recording fake restart was given, in order: the
+    /// card's name and the path it was called with.
+    #[cfg(feature = "audio")]
+    type SoundCalls = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    /// A restart that records every call and succeeds from call
+    /// `succeed_from` onwards (1-based); the calls before it fail with a
+    /// scripted error. It never touches the pipeline, so a loop test can
+    /// never reach a sound device.
+    #[cfg(feature = "audio")]
+    fn recording_restart(calls: SoundCalls, succeed_from: Arc<AtomicUsize>) -> crate::capture_loop::SoundRestart {
+        Box::new(move |_audio, name: &str, path: Option<&str>| {
+            let count = {
+                let mut calls = calls.lock().expect("the sound calls are not poisoned");
+                calls.push((name.to_string(), path.map(str::to_string)));
+                calls.len()
+            };
+            if count >= succeed_from.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(core_pipeline::audio::AudioError::NoCaptureDevice(format!(
+                    "Device '{name}' not found"
+                )))
+            }
+        })
+    }
+
+    /// The sound calls recorded so far, in order.
+    #[cfg(feature = "audio")]
+    fn sound_calls(calls: &SoundCalls) -> Vec<(String, Option<String>)> {
+        calls.lock().expect("the sound calls are not poisoned").clone()
+    }
+
+    /// Waits until `count` sound calls were recorded.
+    #[cfg(feature = "audio")]
+    fn wait_sound_calls(running: &TestLoop, calls: &SoundCalls, count: usize) {
+        wait(
+            &format!("{count} sound calls"),
+            running,
+            || sound_calls(calls).len() >= count,
+        );
+    }
+
+    /// "No more calls while more pictures arrive": the count is read, then
+    /// the test waits until more pictures came through the scripted card —
+    /// never a sleep — and the count is compared.
+    #[cfg(feature = "audio")]
+    fn no_more_sound_calls(running: &TestLoop, calls: &SoundCalls) {
+        let count = sound_calls(calls).len();
+        let before = script().pictures;
+        wait("more pictures", running, || script().pictures > before + 5);
+        assert_eq!(sound_calls(calls).len(), count, "no sound call while the picture goes on");
+    }
+
+    /// Starts the loop on the first of `devices` with a sound-retry setup
+    /// the test drives (plan T9): `waits` between the tries — usually
+    /// `Duration::ZERO`, so a due try fires on the next loop pass — and the
+    /// recording restart that succeeds from call `succeed_from` onwards.
+    /// Returns the loop, the calls the restart was given, and the card
+    /// watch. Built like [`start_returning`].
+    #[cfg(feature = "audio")]
+    fn start_retrying(
+        devices: Vec<ConfigDevice>,
+        waits: Vec<Duration>,
+        succeed_from: usize,
+        setup: impl FnOnce(&mut Script),
+    ) -> (TestLoop, SoundCalls, device_manager::CardWatch) {
+        start_retrying_until(devices, waits, Arc::new(AtomicUsize::new(succeed_from)), setup)
+    }
+
+    /// Like [`start_retrying`], for a test that decides later from which
+    /// call on the sound is found.
+    #[cfg(feature = "audio")]
+    fn start_retrying_until(
+        devices: Vec<ConfigDevice>,
+        waits: Vec<Duration>,
+        succeed_from: Arc<AtomicUsize>,
+        setup: impl FnOnce(&mut Script),
+    ) -> (TestLoop, SoundCalls, device_manager::CardWatch) {
+        std::env::remove_var("POUNCELOT_MOCK");
+        let watch = device_manager::CardWatch::default();
+        let calls: SoundCalls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut script = script();
+            *script = Script::new();
+            setup(&mut script);
+        }
+        let config = AppConfig { devices, ..Default::default() };
+        let sound_retry = crate::capture_loop::SoundRetry {
+            waits,
+            restart: recording_restart(Arc::clone(&calls), succeed_from),
+        };
+        let running = TestLoop::start_with_sound_retry(
+            config,
+            0,
+            fake_for,
+            open_fake_card,
+            crate::capture_loop::CardReturn { watch: watch.clone(), delay: Duration::ZERO },
+            sound_retry,
+        );
+        (running, calls, watch)
+    }
+
+    /// Plan T9, row N8: the first two tries fail, the third succeeds —
+    /// exactly three calls, then none while more pictures arrive. Every
+    /// call carries the card's name and its path.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_sound_found_on_the_third_try_stops_there() {
+        let path = CardPath::new();
+        let (running, calls, _watch) = start_retrying(
+            vec![path.device()],
+            vec![Duration::ZERO; 4],
+            3,
+            |script| script.video = Video::Pictures,
+        );
+        wait_sound_calls(&running, &calls, 3);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), 3, "exactly three calls: {recorded:?}");
+        for (name, call_path) in &recorded {
+            assert_eq!(name, "card", "the card's name");
+            assert_eq!(call_path.as_deref(), Some(path.path.as_str()), "the card's path");
+        }
+        no_more_sound_calls(&running, &calls);
+        running.stop();
+    }
+
+    /// Plan T9, row N9: every try fails — exactly 1 + 4 calls, then none
+    /// while more pictures arrive, and the picture goes on.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_sound_never_found_tries_once_and_four_retries() {
+        let path = CardPath::new();
+        let (running, calls, _watch) = start_retrying(
+            vec![path.device()],
+            vec![Duration::ZERO; 4],
+            usize::MAX,
+            |script| script.video = Video::Pictures,
+        );
+        wait_sound_calls(&running, &calls, 5);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), 5, "the try at the switch and four retries: {recorded:?}");
+        for (name, call_path) in &recorded {
+            assert_eq!(name, "card");
+            assert_eq!(call_path.as_deref(), Some(path.path.as_str()));
+        }
+        assert!(!running.thread.is_finished(), "the thread lives on");
+        no_more_sound_calls(&running, &calls);
+        running.stop();
+    }
+
+    /// Plan T9, row N10: a card whose sound is not found waits a long time
+    /// — an hour, so no retry of it can fall due in a test. A switch to
+    /// another card whose sound is found at once ends the first card's
+    /// tries: no call for it any more.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_switched_away_card_does_not_try_again() {
+        let path = CardPath::new();
+        let other_path = CardPath::new();
+        let mut other = other_path.device();
+        other.name = "other".to_string();
+        let (running, calls, _watch) = start_retrying(
+            vec![path.device(), other],
+            // An hour: no retry of the first card can fall due in a test.
+            vec![Duration::from_secs(3600); 4],
+            // The first try fails; every call after the switch succeeds.
+            2,
+            |script| script.video = Video::Pictures,
+        );
+        wait_sound_calls(&running, &calls, 1);
+        settle();
+        assert_eq!(
+            sound_calls(&calls).len(),
+            1,
+            "the hour's wait keeps the first card's tries away"
+        );
+        switch(&running, 1);
+        wait_sound_calls(&running, &calls, 2);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), 2, "the switch replaced the old state: {recorded:?}");
+        assert_eq!(recorded[0], ("card".to_string(), Some(path.path.clone())));
+        assert_eq!(recorded[1], ("other".to_string(), Some(other_path.path.clone())));
+        no_more_sound_calls(&running, &calls);
+        running.stop();
+    }
+
+    /// Plan T9, row N10 with zero waits: the first card's tries run and
+    /// give up; a switch to another card starts the new source's own chain
+    /// — the calls after the switch are for the new card only.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn the_calls_after_a_switch_are_for_the_new_card_only() {
+        let path = CardPath::new();
+        let other_path = CardPath::new();
+        let mut other = other_path.device();
+        other.name = "other".to_string();
+        let (running, calls, _watch) = start_retrying(
+            vec![path.device(), other],
+            vec![Duration::ZERO; 4],
+            usize::MAX,
+            |script| script.video = Video::Pictures,
+        );
+        // The first card's chain: the try at the switch and four retries.
+        wait_sound_calls(&running, &calls, 5);
+        switch(&running, 1);
+        // The new source's own chain runs for the new card.
+        wait_sound_calls(&running, &calls, 10);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), 10, "two chains of 1 + 4: {recorded:?}");
+        for (name, call_path) in &recorded[..5] {
+            assert_eq!(name, "card");
+            assert_eq!(call_path.as_deref(), Some(path.path.as_str()));
+        }
+        for (name, call_path) in &recorded[5..] {
+            assert_eq!(name, "other", "the calls after the switch are for the new card");
+            assert_eq!(call_path.as_deref(), Some(other_path.path.as_str()));
+        }
+        no_more_sound_calls(&running, &calls);
+        running.stop();
+    }
+
+    /// Plan T9, row N10b: a rejected switch does not end the running card's
+    /// tries — the old source goes on, and the next due try still runs for
+    /// it.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_rejected_switch_does_not_end_the_tries() {
+        let path = CardPath::new();
+        let other_path = CardPath::new();
+        let mut other = other_path.device();
+        other.name = "other".to_string();
+        // The other card is claimed by another window: the switch is
+        // rejected and the old source goes on.
+        let _held = device_manager::claims::try_claim(&other_path.path).expect("hold the other claim");
+        let (running, calls, _watch) = start_retrying(
+            vec![path.device(), other],
+            // One try soon after the rejection, the one after it never: the
+            // count below cannot depend on how fast the test runs.
+            vec![Duration::from_millis(300), Duration::from_secs(3600)],
+            usize::MAX,
+            |script| script.video = Video::Pictures,
+        );
+        // The first card's try at the switch fails; the first retry is due
+        // 300 ms later.
+        wait_sound_calls(&running, &calls, 1);
+        switch(&running, 1);
+        wait(
+            "the rejection",
+            &running,
+            || {
+                problems(&running).last()
+                    == Some(&Some("other is in use in another Pouncelot window".to_string()))
+            },
+        );
+        // The running card's tries go on: the next retry still runs for it.
+        wait_sound_calls(&running, &calls, 2);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), 2, "the rejected switch changed nothing: {recorded:?}");
+        assert_eq!(recorded[1], ("card".to_string(), Some(path.path.clone())));
+        running.stop();
+    }
+
+    /// Plan T9, row N11 (plan T8c): a card is lost and comes back. The
+    /// retries pending at the loss do not go on — while the card is away
+    /// there are no calls — and the card that came back gets a new chain:
+    /// its first try fails, the next succeeds, all through the same path.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_returning_card_restarts_its_sound_tries() {
+        let path = CardPath::new();
+        let succeed_from = Arc::new(AtomicUsize::new(usize::MAX));
+        let (running, calls, watch) = start_retrying_until(
+            vec![path.device()],
+            vec![Duration::from_millis(300); 4],
+            Arc::clone(&succeed_from),
+            |script| script.video = Video::Pictures,
+        );
+        // The try at the switch fails; the retry is due 300 ms later.
+        wait_sound_calls(&running, &calls, 1);
+        // The card is lost while its retry is pending: its stream ends and
+        // its path is gone.
+        path.unplug();
+        script().video = Video::Ended;
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        // The pending retry did not go on: while the card is away there are
+        // no calls. A slow computer may have run a retry before the loss, so
+        // the calls are counted from here. The first try of the new chain
+        // fails, the one after it finds the sound.
+        let lost_at = sound_calls(&calls).len();
+        succeed_from.store(lost_at + 2, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(sound_calls(&calls).len(), lost_at, "the pending retry ended with the run");
+        // The card comes back by itself: the idle loop's return try opens
+        // it, and the run that starts gives it a new chain.
+        path.plug();
+        script().video = Video::Pictures;
+        let before = script().pictures;
+        wait(
+            "the card to come back",
+            &running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+        // The first try of the new chain fails, the next succeeds.
+        wait_sound_calls(&running, &calls, lost_at + 2);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), lost_at + 2, "the retry of the new chain found it: {recorded:?}");
+        for (name, call_path) in &recorded {
+            assert_eq!(name, "card");
+            assert_eq!(call_path.as_deref(), Some(path.path.as_str()), "all through the same path");
+        }
+        no_more_sound_calls(&running, &calls);
+        running.stop();
+    }
+
+    /// A network source never leads to a sound call: its first "try"
+    /// starts silent, and the loop never searches for its sound.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_network_source_never_leads_to_a_sound_call() {
+        let (running, calls, _watch) = start_retrying(
+            vec![game()],
+            vec![Duration::ZERO; 4],
+            usize::MAX,
+            |script| script.video = Video::Pictures,
+        );
+        wait_calls(&running, "game open -", 1);
+        settle();
+        assert!(sound_calls(&calls).is_empty(), "a network source never leads to a call: {:?}", sound_calls(&calls));
+        assert!(!running.thread.is_finished(), "the thread lives on");
         running.stop();
     }
 }
