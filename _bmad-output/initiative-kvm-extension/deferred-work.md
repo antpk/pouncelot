@@ -105,3 +105,15 @@
 - source_plan: `_bmad-output/plan-t5e-lost-capture-card.md`
   summary: A capture card whose sound could not start with Pouncelot has no sound until a restart, also when it is plugged in and chosen later.
   evidence: Found by reading. `restart_capture` (`core_pipeline/src/audio.rs`) leaves a capture alone that never had a stream, and nothing else starts one after `AudioPipeline::start`. The strict restart could be used for it.
+- source_plan: `_bmad-output/plan-t6-tidy-repository.md`
+  summary: The test `vnc_input_a_b_a_keeps_each_source_clean` (`crates/cli_interface/src/vnc_e2e_tests.rs`) failed once in the Mac build on 28 December 2026 and passed on the second run of the same commit; the cause is unknown.
+  evidence: It checks that key presses do not reach the wrong source. It did not fail again on the same commit, so it looks like a flake; left to watch for a repeat before digging in.
+- source_plan: `_bmad-output/plan-t6-tidy-repository.md`
+  summary: The `telemetry` feature is enabled nowhere: its code in cli_interface and core_pipeline is never built in a release and its tests never run.
+  evidence: `git grep` shows `telemetry` defined in both crates' `Cargo.toml` (line 10) but in no `default` and in no build or CI file, so the `#[cfg(feature = "telemetry")]` code and the `telemetry` module are dead. Only the unused library target was removed; the feature and its gated code remain.
+- source_plan: `_bmad-output/plan-t6-tidy-repository.md`
+  summary: `core_pipeline::benchmark::run_benchmark` and `report_stats` have no caller since the unused library target was removed.
+  evidence: Both are defined in `crates/core_pipeline/src/benchmark.rs` (lines 380 and 366) and nothing calls them. The similar `run_benchmarks` in `cli_commands.rs` is a different function, and the only `core_pipeline::benchmark` caller is `run_real_benchmark`.
+- source_plan: `_bmad-output/plan-t6-tidy-repository.md`
+  summary: scripts/draw-diagrams.py and assets/diagram-crates.svg say "13 crates"; there are 14.
+  evidence: `git grep "13 crates"` finds the phrase in `scripts/draw-diagrams.py` (line 244) and `assets/diagram-crates.svg` (lines 2 and 13); `crates/` holds 14 crates.
