@@ -85,7 +85,7 @@ E, wording (2.6, 1.4).
 ## Tasks & Acceptance
 
 **Execution:** each task is one Qwen run of `bmad-build-auto` with its own commit.
-- [ ] A1: remove the `windowing` monitor module and the `cli_interface` library target, with dependencies only it used.
+- [x] A1: remove the `windowing` monitor module and the `cli_interface` library target, with dependencies only it used.
 - [ ] A2: remove the four `core_pipeline` items.
 - [ ] A3: remove the three `device_manager` items.
 - [ ] B: delete the leftovers and their references.
@@ -93,6 +93,7 @@ E, wording (2.6, 1.4).
 - [ ] D: move the sample config to `assets/`.
 - [ ] E1: README and `docs/configuration.md` wording; split the README row into SPICE (not tested) and Incus (no) on Windows.
 - [ ] E2: settings page as in the matrix; `render_kvm_block` and `render_kvm_overview` take `serial_supported`, callers pass `cfg!(target_os = "linux")`; tests for R26-1, R26-2, R26-4.
+- [ ] F: (added by the planning thread, 2026-12-28) `scripts/run-tests-macos.sh` also prints the failed tests' panic message and captured output, length capped, and still fails; record in `deferred-work.md` that `vnc_input_a_b_a_keeps_each_source_clean` failed once on the Mac and passed on the second run. If it fails in this row's Mac build, read the text and tell the planning thread before running again.
 - [ ] Tick 1.4 (Incus row), 2.1 to 2.6 and 2.8 in the initiative plan.
 
 **Acceptance Criteria:**
@@ -107,6 +108,8 @@ E, wording (2.6, 1.4).
 - Baseline at `c59cb9b`: 1843 passed, 0 failed, 57 ignored.
 - Decided by the thread, easy to undo: split the README row; remove `registry_mut` with `registry`; `run-tests-macos.sh` belongs to the move.
 - For the owner: the rest of the never-enabled `telemetry` feature (in `cli_interface` and `core_pipeline`, with tests that never run) is left, because 2.8 names only the library target.
+
+- A1: `serde` dropped and `serde_json` moved to dev-dependencies of `cli_interface`. `core_pipeline::benchmark::run_benchmark` and `report_stats` now have no caller; left, for the owner.
 
 ## Plan Change Log
 
