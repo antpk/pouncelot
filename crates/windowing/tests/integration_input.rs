@@ -150,7 +150,7 @@ fn custom_cycling_keys_work() {
 #[test]
 fn parse_key_name_table() {
     // Rows of (name, expected parsed key); None means the parser refuses it.
-    // F-keys and hotkey names are covered by the unit tests in windowing/src/input.rs;
+    // F-keys and hotkey names are covered by the unit tests in crates/windowing/src/input.rs;
     // this table keeps the Tab/Right/Left/Escape/modifier/unknown cases.
     let rows: &[(&str, Option<ParsedKey>)] = &[
         ("Tab", Some(ParsedKey { code: winit::keyboard::KeyCode::Tab, required_modifier: None })),

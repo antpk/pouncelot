@@ -4746,7 +4746,7 @@ impl WindowManager {
         };
         #[cfg(not(target_os = "linux"))]
         let attrs = winit::window::WindowAttributes::default();
-        // The icon that cli_interface/build.rs puts into the program.
+        // The icon that crates/cli_interface/build.rs puts into the program.
         #[cfg(windows)]
         let attrs = {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};

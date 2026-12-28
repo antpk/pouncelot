@@ -4,7 +4,7 @@
 //! → `VideoCapture` → `capture_and_split_planes`, the same calls the
 //! capture thread makes.
 //!
-//! The QEMU is the one `spice_client/tests/login.rs` uses
+//! The QEMU is the one `crates/spice_client/tests/login.rs` uses
 //! (`support/server.rs`, pulled in with a `#[path]` mod); the config is
 //! written as YAML and parsed through device_manager's loader with
 //! `spice_start_tests`'s `spice_config`, and the feed starts with its `start` —

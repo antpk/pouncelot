@@ -38,7 +38,7 @@ fn e2e_state_survives_no_graceful_shutdown() {
 /// (The tilde row cannot actually detect expansion — a nonexistent path
 /// yields None either way — but the graceful-None behaviour is worth pinning.)
 /// The caller-side default of feed 0 lives in `initial_feed_index`, tested by
-/// `initial_feed_index_clamps_to_device_list` in windowing/src/state_saver.rs.
+/// `initial_feed_index_clamps_to_device_list` in crates/windowing/src/state_saver.rs.
 #[test]
 fn e2e_load_state_returns_none_for_missing_malformed_and_tilde_paths() {
     let temp = TempDir::new().unwrap();

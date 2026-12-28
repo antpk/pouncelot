@@ -2,7 +2,7 @@
 //! 4b: P6, P11, C1, D1, E3).
 //!
 //! Each test boots a throwaway VM from `tests/guest/out` (build it with
-//! `spice_client/tests/guest/build-guest.sh`), talks SPICE to it through
+//! `crates/spice_client/tests/guest/build-guest.sh`), talks SPICE to it through
 //! [`SpiceProvider`], and compares the pictures with QMP `screendump`s. The
 //! guest (tests/guest/init.c) paints a known ramp picture, takes commands on
 //! its second serial port, and shows a magenta 16x16 hardware cursor that
@@ -123,7 +123,7 @@ impl Guest {
         for file in [&kernel, &initrd] {
             assert!(
                 file.exists(),
-                "{} is missing — build the guest with spice_client/tests/guest/build-guest.sh first",
+                "{} is missing — build the guest with crates/spice_client/tests/guest/build-guest.sh first",
                 file.display()
             );
         }

@@ -1581,7 +1581,7 @@ mod tests {
     // mid-range texels, top-left to bottom-right, alpha 255) through the
     // same pipeline builder production uses, into a 4x2 offscreen target,
     // and reads the pixels back. Skips (passes) when no wgpu adapter is
-    // available, as windowing/tests/overlay_gpu_render.rs does.
+    // available, as crates/windowing/tests/overlay_gpu_render.rs does.
     #[test]
     fn test_single_texture_shader_renders_rgba_bytes_unchanged() {
         // Same GPU acquisition as overlay_gpu_render.rs's gpu().

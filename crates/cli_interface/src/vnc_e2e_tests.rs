@@ -6,7 +6,7 @@
 //! — the same calls the capture thread makes.
 //!
 //! The fake server is a minimal no-auth subset of
-//! `vnc_client/tests/fake_server.rs` (which stays the full matrix). Wire
+//! `crates/vnc_client/tests/fake_server.rs` (which stays the full matrix). Wire
 //! facts, checked there against the vnc-rs 0.6.1 sources:
 //! - version exchange: 12 bytes each way; `RFB 003.008\n` negotiates 3.8;
 //! - security list: `u8 count` + type bytes; type 1 (None) still carries

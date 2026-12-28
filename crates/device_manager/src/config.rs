@@ -1166,7 +1166,7 @@ mod tests {
         );
     }
 
-    // === Moved from cli_interface/src/main.rs: these test load_config ===
+    // === Moved from crates/cli_interface/src/main.rs: these test load_config ===
 
     #[test]
     fn test_load_config_file_not_found() {
