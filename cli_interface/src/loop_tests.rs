@@ -1140,6 +1140,65 @@ mod cards {
         running.stop();
     }
 
+    /// V1: a card that gives pictures has a sound the loop stops when the
+    /// card is lost. The capture is a do-nothing test capture (feature
+    /// `test-support` of core_pipeline) registered under the card's name:
+    /// after the loss its stream must be gone. No sound device is touched.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_lost_card_stops_the_cards_sound() {
+        let path = CardPath::new();
+        let running = start(vec![path.device()], |script| script.video = Video::Pictures);
+        wait("pictures", &running, || script().pictures > 0);
+        let audio = || running.audio.lock().expect("the audio pipeline is not poisoned");
+        audio().add_test_capture("card", true);
+        assert!(audio().has_capture_stream("card"), "the test capture is there");
+        path.unplug();
+        {
+            let mut script = script();
+            script.video = Video::Broken(11);
+        }
+        wait_lost(&running, NOT_CONNECTED);
+        wait(
+            "the card's sound to stop",
+            &running,
+            || !audio().has_capture_stream("card"),
+        );
+        running.stop();
+    }
+
+    /// V1: a card chosen again restarts its sound. A dead test stream is
+    /// registered where the lost card's sound was: the restart closes it
+    /// before it looks for a device, and stops there because the capture has
+    /// no input device name — silence, never the default input. No sound
+    /// device is touched.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_lost_card_chosen_again_restarts_its_sound() {
+        let path = CardPath::new();
+        let running = start(vec![path.device()], |script| script.video = Video::Pictures);
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        {
+            let mut script = script();
+            script.video = Video::Broken(11);
+        }
+        // wait_lost: the loop has finished with the lost card, so the dead
+        // stream registered now is only touched by the next choice.
+        wait_lost(&running, NOT_CONNECTED);
+        let audio = || running.audio.lock().expect("the audio pipeline is not poisoned");
+        audio().add_test_capture("card", false);
+        assert!(audio().has_capture_stream("card"), "the dead stream is there");
+        path.plug();
+        switch(&running, 0);
+        wait(
+            "the restart to close the dead stream",
+            &running,
+            || !audio().has_capture_stream("card"),
+        );
+        running.stop();
+    }
+
     /// Row F: a lost card chosen again while it is still away fails to open:
     /// the message comes again and the thread stays idle; once it is back
     /// and the open works, the next choice gives pictures.
@@ -1157,6 +1216,10 @@ mod cards {
         wait_problem(&running, NOT_CONNECTED);
         switch(&running, 0);
         wait("the message again", &running, || problem_count(&running, NOT_CONNECTED) >= 2);
+        assert!(
+            device_manager::claims::try_claim(&path.path).is_ok(),
+            "the lock is freed after the failed open"
+        );
         assert!(!running.thread.is_finished(), "the thread lives on");
         {
             let mut script = script();

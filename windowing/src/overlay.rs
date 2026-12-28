@@ -1332,8 +1332,14 @@ impl Overlay {
             return;
         }
 
-        // Dim the whole screen.
-        p.rect_filled(viewport, 0.0, Color32::from_black_alpha(128));
+        // Dim the whole screen — unless the picture is already stopped:
+        // the stopped picture is dimmed to the same single rectangle at
+        // full strength (see `render_not_live_dim`), and a second dim over
+        // it would make the picture darker than one dim until the message
+        // expires. The border and the text are unaffected.
+        if !self.picture_stopped {
+            p.rect_filled(viewport, 0.0, Color32::from_black_alpha(128));
+        }
         // Red border around the window edge.
         p.rect_stroke(
             viewport,
@@ -3474,6 +3480,72 @@ mod tests {
             1,
             "the stopped dim and the network dim must be one rectangle, never darker than one dim"
         );
+    }
+
+    /// Renders `overlay` at 1920x1080 and returns how many full-screen dim
+    /// rectangles of any strength it paints, and whether the red error border
+    /// is drawn. A dim is a filled rectangle covering the whole viewport; the
+    /// red border is the only stroke painted with [`COLOR_ERROR`].
+    fn error_dims_and_border(overlay: &Overlay) -> (usize, bool) {
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(viewport),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            overlay.render(ui.ctx());
+        });
+        fn covers(rect: Rect, viewport: Rect) -> bool {
+            let d_min = rect.min - viewport.min;
+            let d_max = rect.max - viewport.max;
+            d_min.x.abs() < 0.5
+                && d_min.y.abs() < 0.5
+                && d_max.x.abs() < 0.5
+                && d_max.y.abs() < 0.5
+        }
+        fn scan(shape: &Shape, viewport: Rect) -> (usize, bool) {
+            match shape {
+                Shape::Vec(list) => {
+                    list.iter().fold((0, false), |acc, s| {
+                        let (dims, border) = scan(s, viewport);
+                        (acc.0 + dims, acc.1 || border)
+                    })
+                }
+                Shape::Rect(r) => (
+                    usize::from(r.fill.a() > 0 && covers(r.rect, viewport)),
+                    r.stroke.color == COLOR_ERROR,
+                ),
+                _ => (0, false),
+            }
+        }
+        out.shapes
+            .iter()
+            .map(|c| scan(&c.shape, viewport))
+            .fold((0, false), |acc, s| (acc.0 + s.0, acc.1 || s.1))
+    }
+
+    /// A11: the error's own dim is not painted over a stopped picture — the
+    /// stopped picture is already dimmed. The red border stays. Without the
+    /// stopped picture the error paints its own dim.
+    #[test]
+    fn the_error_dim_is_not_painted_over_a_stopped_picture() {
+        let mut overlay = Overlay::default();
+        overlay.set_error_state(ErrorState::Disconnected);
+        overlay.set_picture_stopped(true);
+        let (dims, border) = error_dims_and_border(&overlay);
+        assert_eq!(
+            dims, 1,
+            "a stopped picture is already dimmed: exactly one full-screen dim of any strength"
+        );
+        assert!(border, "the red border is still there");
+
+        let mut overlay = Overlay::default();
+        overlay.set_error_state(ErrorState::Disconnected);
+        let (dims, border) = error_dims_and_border(&overlay);
+        assert_eq!(dims, 1, "without a stopped picture the error's own dim is painted");
+        assert!(border);
     }
 
     #[test]

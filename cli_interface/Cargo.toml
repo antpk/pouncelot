@@ -63,6 +63,10 @@ windows-sys = { version = "0.61.2", features = [
 libc = "0.2"
 
 [dev-dependencies]
+# The test-support seam of core_pipeline: the loop tests see the capture
+# loop stop and restart a card's sound. Tests only — never a normal
+# dependency of this crate or of anything else.
+core_pipeline = { path = "../core_pipeline", features = ["test-support"] }
 tempfile = "3"
 # The fake Incus server of incus_client, which incus_start_tests.rs includes;
 # same versions and features as there.

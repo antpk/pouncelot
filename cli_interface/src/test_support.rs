@@ -128,6 +128,11 @@ pub(crate) struct TestLoop {
     pub(crate) frames: Receiver<windowing::IncomingFrame>,
     pub(crate) input: Arc<InputRegistry>,
     window: WindowProxy,
+    /// The pipeline the capture thread runs, so tests can register do-nothing
+    /// captures and watch the loop stop and restart a card's sound
+    /// (feature `test-support` of core_pipeline).
+    #[cfg(feature = "audio")]
+    pub(crate) audio: Arc<Mutex<core_pipeline::audio::AudioPipeline>>,
     pub(crate) stop: StopOnDrop,
 }
 
@@ -154,6 +159,10 @@ impl TestLoop {
         let (app_picks, app_pick_rx) = bounded(1);
         let input = Arc::new(InputRegistry::new());
         let window = no_window();
+        #[cfg(feature = "audio")]
+        let audio_pipeline = Arc::new(Mutex::new(core_pipeline::audio::AudioPipeline::new(
+            core_pipeline::audio::AudioConfig::default(),
+        )));
         let thread = spawn_capture_thread(
             LatestFrameSender::new(frame_tx, frames.clone()),
             config,
@@ -167,13 +176,21 @@ impl TestLoop {
             driver_for,
             open_card,
             #[cfg(feature = "audio")]
-            Arc::new(Mutex::new(core_pipeline::audio::AudioPipeline::new(
-                core_pipeline::audio::AudioConfig::default(),
-            ))),
+            Arc::clone(&audio_pipeline),
             #[cfg(feature = "telemetry")]
             Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
         );
-        Self { thread, commands, app_picks, frames, input, window, stop: StopOnDrop(shutdown) }
+        Self {
+            thread,
+            commands,
+            app_picks,
+            frames,
+            input,
+            window,
+            #[cfg(feature = "audio")]
+            audio: audio_pipeline,
+            stop: StopOnDrop(shutdown),
+        }
     }
 
     /// Every status the window was sent, in order; `None` is "no network

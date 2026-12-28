@@ -888,6 +888,18 @@ impl RunningStream for cpal::Stream {
     }
 }
 
+/// A capture stream that does nothing, for [`AudioPipeline::add_test_capture`]:
+/// tests of other crates register it to see the capture loop stop and restart
+/// a card's sound without a sound device. Pausing does nothing; dropping the
+/// box closes it, like every stream.
+#[cfg(feature = "test-support")]
+struct TestCaptureStream;
+
+#[cfg(feature = "test-support")]
+impl RunningStream for TestCaptureStream {
+    fn pause(&self) {}
+}
+
 /// Throttling error handler for one capture stream's cpal error callback.
 ///
 /// After a device is unplugged the ALSA backend calls the error callback in
@@ -1578,6 +1590,58 @@ impl AudioPipeline {
         capture.stopped_pending_restart = false;
         info!("[audio-pipeline] restarted capture '{}'", name);
         Ok(())
+    }
+
+    /// Registers (or replaces) the capture `name` with a stream that does
+    /// nothing and with no input device name, and sets its active flag as
+    /// given. For tests of other crates only (feature `test-support`): the
+    /// capture loop's tests register it under a card's name, then lose the
+    /// card and choose it again, and watch [`Self::has_capture_stream`] go
+    /// from `true` to `false` — the loop's [`Self::stop_capture`] and
+    /// [`Self::restart_capture`] at work. `active = false` marks a dead
+    /// stream, like a card whose error callback has already fired. Neither
+    /// function touches a sound device.
+    #[cfg(feature = "test-support")]
+    pub fn add_test_capture(&mut self, name: &str, active: bool) {
+        let mut capture = AudioCaptureStream::new(
+            name.to_string(),
+            None,
+            self.config.sample_rate,
+            self.config.channels,
+            self.config.capture_latency_ms,
+        );
+        {
+            let mut stream = capture
+                .stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *stream = Some(Box::new(TestCaptureStream));
+        }
+        {
+            let mut active_flag = capture
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *active_flag = active;
+        }
+        self.captures.insert(name.to_string(), capture);
+    }
+
+    /// Whether the capture `name` holds a stream. For tests of other crates
+    /// only (feature `test-support`): false once [`Self::stop_capture`] or a
+    /// [`Self::restart_capture`] has closed it. Touches no sound device.
+    #[cfg(feature = "test-support")]
+    pub fn has_capture_stream(&self, name: &str) -> bool {
+        self.captures
+            .get(name)
+            .map(|capture| {
+                capture
+                    .stream
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some()
+            })
+            .unwrap_or(false)
     }
 
     pub fn stop(&mut self) {
