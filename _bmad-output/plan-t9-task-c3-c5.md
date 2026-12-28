@@ -4,7 +4,7 @@ type: task-plan
 parent: _bmad-output/plan-t9-sound-player.md
 ticket: ''
 created: '2026-12-28'
-status: in-progress
+status: built
 baseline_revision: '644bca57f13ff7af20ea33252d4478e9cc157cdd'
 route: oneshot
 review: none
@@ -115,6 +115,56 @@ F8 (the 48 kHz stereo i16 case matches today's `find_config`).
   warnings are the known backlog, none in `sound_convert.rs`);
   `cargo check --locked -p cli_interface --no-default-features` passes.
 
+### C5 (commit 2)
+
+- Built as planned. `Offer`, `Chosen` and `choose_format` in the same
+  file; tests first: the 17 new tests were seen failing (26 "cannot
+  find" compile errors for `choose_format` and `Offer`) before the code
+  existed; all pass after.
+- `choose_format` scores each offer against the wanted rate and keeps
+  the best: an offer that holds the wanted rate wins; else the nearest
+  allowed rate, a tie preferring the higher rate; then channels (2,
+  then more with fewer first, then 1); then sample type (i16, f32,
+  other PCM more bits first — I24/U24 count as 24 bits although stored
+  in four bytes); then the first position in the list.
+- DSD (`SampleFormat::is_dsd()`), zero channels, impossible ranges and
+  ranges with no rate inside 8000..=192000 never count; the nearest
+  rate is searched inside those limits only.
+- One fix during the work: `cpal::SampleFormat` is `#[non_exhaustive]`,
+  so the bits table ends in a wildcard arm instead of listing every
+  variant; and one `clone` on a `Copy` offer in a test was removed
+  after clippy flagged it.
+- Verification: filtered `sound_convert` tests green (33 passed);
+  full script all six groups pass (194+15+24+28+124+2+3, 0 failed);
+  clippy exit 0 with no warning on these lines; `cargo check --locked
+  -p cli_interface --no-default-features` passes.
+
 ## Auto Run Result
 
-(to fill in)
+- Status: built
+- Summary: `crates/core_pipeline/src/sound_convert.rs` holds `SampleKind`,
+  `SoundFormat` (1..=64 channels, 8000..=192000 Hz, the error names the
+  bad value), `ToPlayer` (any accepted format to 48 kHz 16-bit stereo,
+  any lengths, unfinished samples and frames kept, blocks of at most 512
+  frames from a buffer made in `new`, neither push allocates, every i16
+  value survives bit for bit), and `choose_format` over device `Offer`s
+  (rate first, then 2 channels then more then 1, then i16 then f32 then
+  other PCM more bits first, then first in the list; DSD, zero channels,
+  impossible ranges and rates outside the limits never count).
+- Files changed: `crates/core_pipeline/src/sound_convert.rs` (new, code
+  and its inline tests); `crates/core_pipeline/src/lib.rs` (the module
+  declaration behind `#[cfg(feature = "audio")]`);
+  `_bmad-output/plan-t9-task-c3-c5.md` (this task plan).
+- Review: none, no lenses launched (pinned by the invocation).
+- Verification: filtered `sound_convert` tests green (33 passed, all
+  seen failing for the right reason first); the full script passes all
+  six groups (194+15+24+28+124+2+3, 0 failed); clippy on
+  `core_pipeline` all-targets/all-features has no error and no warning
+  on these lines (the lib and lib-test backlog warnings are pre-existing,
+  none in `sound_convert.rs`); `cargo check --locked -p cli_interface
+  --no-default-features` passes. Rows F1, F4, F5, F7 and F8 are covered
+  by the new tests, including all 65536 i16 values bit for bit and the
+  48 kHz stereo i16 offer winning every list order that holds it.
+- Residual risks: none known. Nothing calls the module yet (C4 adds the
+  rate change, C6/C7 wire it in); the rate stored in `SoundFormat` and
+  `ToPlayer` is unused until then.

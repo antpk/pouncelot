@@ -236,6 +236,180 @@ fn take_sample(bytes: &[u8], kind: SampleKind) -> f32 {
     }
 }
 
+/// One supported config range of a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offer {
+    pub channels: u16,
+    pub min_rate: u32,
+    pub max_rate: u32,
+    pub sample: cpal::SampleFormat,
+}
+
+/// The chosen offer and the rate to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chosen {
+    /// The position of the offer in the list it came from.
+    pub index: usize,
+    /// The rate inside the offer's range to use.
+    pub rate: u32,
+}
+
+/// Picks the offer to use for `wanted_rate`.
+///
+/// The order (row F7): an offer that holds the wanted rate wins, else
+/// the one whose nearest rate is closest (a tie prefers the higher
+/// rate); then two channels, then more channels (fewer first), then
+/// one; then i16, then f32, then the other PCM types (more bits
+/// first); then the first in the list. DSD types, offers with zero
+/// channels and offers with an impossible range (min above max) never
+/// count, and only the rates inside what `SoundFormat` accepts
+/// (8000..=192000 Hz) count: an offer without any such rate does not
+/// count either. Returns `None` when nothing is usable.
+pub fn choose_format(offers: &[Offer], wanted_rate: u32) -> Option<Chosen> {
+    let mut best: Option<Scored> = None;
+    for (index, offer) in offers.iter().enumerate() {
+        let scored = match score(offer, wanted_rate) {
+            Some(scored) => scored,
+            None => continue,
+        };
+        let scored = Scored {
+            index,
+            ..scored
+        };
+        let replace = match &best {
+            Some(current) => beats(&scored, current),
+            None => true,
+        };
+        if replace {
+            best = Some(scored);
+        }
+    }
+    let best = best?;
+    Some(Chosen {
+        index: best.index,
+        rate: best.rate,
+    })
+}
+
+/// How well one offer matches, precomputed for comparison.
+struct Scored {
+    /// The position of the offer in the list; the last tie-break.
+    index: usize,
+    /// The rate to use if this offer is chosen.
+    rate: u32,
+    /// True when the offer holds the wanted rate.
+    exact: bool,
+    /// Distance from the wanted rate to the nearest allowed rate.
+    distance: u32,
+    channels: u16,
+    sample: cpal::SampleFormat,
+}
+
+/// Scores one offer against `wanted_rate`, or `None` when the offer
+/// never counts: DSD, zero channels, an impossible range, or no rate
+/// inside what `SoundFormat` accepts.
+fn score(offer: &Offer, wanted_rate: u32) -> Option<Scored> {
+    if offer.sample.is_dsd() || offer.channels == 0 || offer.min_rate > offer.max_rate {
+        return None;
+    }
+    // Only the rates inside the SoundFormat limits count; the nearest
+    // rate is searched inside those limits.
+    let low = offer.min_rate.max(MIN_RATE);
+    let high = offer.max_rate.min(MAX_RATE);
+    if low > high {
+        return None;
+    }
+    let (exact, distance, rate) = if wanted_rate < low {
+        (false, low - wanted_rate, low)
+    } else if wanted_rate > high {
+        (false, wanted_rate - high, high)
+    } else {
+        (true, 0, wanted_rate)
+    };
+    Some(Scored {
+        index: 0,
+        rate,
+        exact,
+        distance,
+        channels: offer.channels,
+        sample: offer.sample,
+    })
+}
+
+/// True when `a` is a better choice than `b`; the first position in
+/// the list breaks a full tie.
+fn beats(a: &Scored, b: &Scored) -> bool {
+    // Rate: an offer that holds the wanted rate wins; else the nearer
+    // one; a tie prefers the higher rate.
+    if a.exact != b.exact {
+        return a.exact;
+    }
+    if !a.exact {
+        if a.distance != b.distance {
+            return a.distance < b.distance;
+        }
+        if a.rate != b.rate {
+            return a.rate > b.rate;
+        }
+    }
+    // Channels: two first, then more (fewer first), then one.
+    let (ca, cb) = (channel_rank(a.channels), channel_rank(b.channels));
+    if ca != cb {
+        return ca < cb;
+    }
+    if ca == 1 && a.channels != b.channels {
+        return a.channels < b.channels;
+    }
+    // Sample type: i16, then f32, then the other PCM types, more bits
+    // first.
+    let (sa, sb) = (sample_rank(a.sample), sample_rank(b.sample));
+    if sa != sb {
+        return sa < sb;
+    }
+    if sa == 2 {
+        let (ba, bb) = (sample_bits(a.sample), sample_bits(b.sample));
+        if ba != bb {
+            return ba > bb;
+        }
+    }
+    // Everything equal: the first in the list.
+    a.index < b.index
+}
+
+/// The channel order: two first, then more (fewer first), then one.
+fn channel_rank(channels: u16) -> u8 {
+    match channels {
+        2 => 0,
+        1 => 2,
+        // 3 and above, fewer first within this rank.
+        _ => 1,
+    }
+}
+
+/// The sample type order: i16, then f32, then the other PCM types.
+fn sample_rank(sample: cpal::SampleFormat) -> u8 {
+    match sample {
+        cpal::SampleFormat::I16 => 0,
+        cpal::SampleFormat::F32 => 1,
+        // DSD never reaches here; it never counts.
+        _ => 2,
+    }
+}
+
+/// The significant bits of a PCM sample type; 0 for DSD.
+fn sample_bits(sample: cpal::SampleFormat) -> u32 {
+    match sample {
+        cpal::SampleFormat::I8 | cpal::SampleFormat::U8 => 8,
+        cpal::SampleFormat::I16 | cpal::SampleFormat::U16 => 16,
+        // I24 and U24 are stored in four bytes but carry 24 bits.
+        cpal::SampleFormat::I24 | cpal::SampleFormat::U24 => 24,
+        cpal::SampleFormat::I32 | cpal::SampleFormat::U32 | cpal::SampleFormat::F32 => 32,
+        cpal::SampleFormat::I64 | cpal::SampleFormat::U64 | cpal::SampleFormat::F64 => 64,
+        // DSD and anything cpal adds later: no PCM bits, never ranked.
+        _ => 0,
+    }
+}
+
 /// Turns one -1..1 sample into the player's i16: times 32768, rounded,
 /// limited to the i16 range; NaN becomes 0.
 fn to_player_i16(value: f32) -> i16 {
@@ -553,5 +727,269 @@ mod tests {
             &[0.5f64, -1.0, 2.0, f64::NAN, 0.25, -0.25],
         );
         assert_eq!(out, [16384, -32768, 32767, 0, 8192, -8192]);
+    }
+
+    // --- F7 and F8: choose_format ---
+
+    /// One supported config range of a device.
+    fn offer(channels: u16, min_rate: u32, max_rate: u32, sample: cpal::SampleFormat) -> Offer {
+        Offer {
+            channels,
+            min_rate,
+            max_rate,
+            sample,
+        }
+    }
+
+    /// All orderings of `items`; small lists only.
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut result = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let head = rest.remove(i);
+            for tail in permutations(&rest) {
+                let mut order = vec![head.clone()];
+                order.extend(tail);
+                result.push(order);
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn an_offer_that_holds_the_wanted_rate_wins() {
+        let offers = [
+            offer(2, 8000, 32000, cpal::SampleFormat::I16),
+            offer(2, 44100, 48000, cpal::SampleFormat::I16),
+            offer(2, 48001, 96000, cpal::SampleFormat::I16),
+        ];
+        let chosen = choose_format(&offers, 44100).unwrap();
+        assert_eq!(chosen.index, 1);
+        assert_eq!(chosen.rate, 44100);
+    }
+
+    #[test]
+    fn without_the_wanted_rate_the_nearest_one_wins() {
+        let offers = [
+            offer(2, 8000, 32000, cpal::SampleFormat::I16),
+            offer(2, 48000, 96000, cpal::SampleFormat::I16),
+        ];
+        // 44100 is 3900 away from 48000 but 12100 away from 32000.
+        let chosen = choose_format(&offers, 44100).unwrap();
+        assert_eq!(chosen.index, 1);
+        assert_eq!(chosen.rate, 48000);
+    }
+
+    #[test]
+    fn an_equal_distance_prefers_the_higher_rate() {
+        let offers = [
+            offer(2, 8000, 44099, cpal::SampleFormat::I16),
+            offer(2, 44101, 96000, cpal::SampleFormat::I16),
+        ];
+        // Both are one away from 44100; the higher rate wins.
+        let chosen = choose_format(&offers, 44100).unwrap();
+        assert_eq!(chosen.index, 1);
+        assert_eq!(chosen.rate, 44101);
+    }
+
+    #[test]
+    fn two_channels_come_before_more_and_fewer() {
+        let offers = [
+            offer(1, 48000, 48000, cpal::SampleFormat::I16),
+            offer(4, 48000, 48000, cpal::SampleFormat::I16),
+            offer(2, 48000, 48000, cpal::SampleFormat::I16),
+        ];
+        let chosen = choose_format(&offers, 48000).unwrap();
+        assert_eq!(chosen.index, 2);
+    }
+
+    #[test]
+    fn more_channels_come_fewer_first() {
+        let offers = [
+            offer(8, 48000, 48000, cpal::SampleFormat::I16),
+            offer(64, 48000, 48000, cpal::SampleFormat::I16),
+            offer(3, 48000, 48000, cpal::SampleFormat::I16),
+        ];
+        let chosen = choose_format(&offers, 48000).unwrap();
+        assert_eq!(chosen.index, 2);
+    }
+
+    #[test]
+    fn sixteen_bit_comes_before_float_before_the_rest() {
+        let offers = [
+            offer(2, 48000, 48000, cpal::SampleFormat::F64),
+            offer(2, 48000, 48000, cpal::SampleFormat::F32),
+            offer(2, 48000, 48000, cpal::SampleFormat::I16),
+        ];
+        let chosen = choose_format(&offers, 48000).unwrap();
+        assert_eq!(chosen.index, 2);
+    }
+
+    #[test]
+    fn other_pcm_types_come_more_bits_first() {
+        let offers = [
+            offer(2, 48000, 48000, cpal::SampleFormat::U8),
+            offer(2, 48000, 48000, cpal::SampleFormat::I24),
+            offer(2, 48000, 48000, cpal::SampleFormat::U32),
+            offer(2, 48000, 48000, cpal::SampleFormat::U64),
+        ];
+        let chosen = choose_format(&offers, 48000).unwrap();
+        assert_eq!(chosen.index, 3);
+
+        // I24 has 24 significant bits even though it is stored in four
+        // bytes, so it comes before 8-bit U8.
+        let offers = [
+            offer(2, 48000, 48000, cpal::SampleFormat::U8),
+            offer(2, 48000, 48000, cpal::SampleFormat::I24),
+        ];
+        let chosen = choose_format(&offers, 48000).unwrap();
+        assert_eq!(chosen.index, 1);
+
+        // Equal bits: the first in the list wins.
+        let offers = [
+            offer(2, 48000, 48000, cpal::SampleFormat::U24),
+            offer(2, 48000, 48000, cpal::SampleFormat::I24),
+        ];
+        let chosen = choose_format(&offers, 48000).unwrap();
+        assert_eq!(chosen.index, 0);
+    }
+
+    #[test]
+    fn equal_rank_falls_back_to_the_first_in_the_list() {
+        // Two i16 offers that both hold 48000 and differ only in the
+        // rate range: the first in the list wins.
+        let offers = [
+            offer(2, 8000, 192000, cpal::SampleFormat::I16),
+            offer(2, 48000, 48000, cpal::SampleFormat::I16),
+        ];
+        let chosen = choose_format(&offers, 48000).unwrap();
+        assert_eq!(chosen.index, 0);
+    }
+
+    #[test]
+    fn dsd_never_counts() {
+        let offers = [
+            offer(2, 48000, 48000, cpal::SampleFormat::DsdU8),
+            offer(2, 44100, 44100, cpal::SampleFormat::I16),
+        ];
+        let chosen = choose_format(&offers, 44100).unwrap();
+        assert_eq!(chosen.index, 1);
+
+        let offers = [offer(2, 48000, 48000, cpal::SampleFormat::DsdU16)];
+        assert!(choose_format(&offers, 48000).is_none());
+    }
+
+    #[test]
+    fn zero_channels_never_count() {
+        let offers = [offer(0, 48000, 48000, cpal::SampleFormat::I16)];
+        assert!(choose_format(&offers, 48000).is_none());
+    }
+
+    #[test]
+    fn an_impossible_range_never_counts() {
+        let offers = [offer(2, 96000, 48000, cpal::SampleFormat::I16)];
+        assert!(choose_format(&offers, 48000).is_none());
+    }
+
+    #[test]
+    fn rates_outside_the_sound_format_limits_never_count() {
+        // Entirely below 8000 Hz and entirely above 192000 Hz.
+        let offers = [offer(2, 1000, 4000, cpal::SampleFormat::I16)];
+        assert!(choose_format(&offers, 44100).is_none());
+        let offers = [offer(2, 200000, 300000, cpal::SampleFormat::I16)];
+        assert!(choose_format(&offers, 44100).is_none());
+    }
+
+    #[test]
+    fn rates_are_taken_inside_the_sound_format_limits() {
+        // The wanted rate is inside the limits, so an offer that holds
+        // it wins even when its range reaches far above them.
+        let offers = [offer(2, 44100, 384000, cpal::SampleFormat::I16)];
+        let chosen = choose_format(&offers, 44100).unwrap();
+        assert_eq!(chosen.index, 0);
+        assert_eq!(chosen.rate, 44100);
+
+        // The nearest rate is searched inside the limits: the first
+        // offer allows 150000..=384000, so inside the limits its rates
+        // are 150000..=192000 and its nearest is 150000 (105900 away
+        // from 44100), not anything above 192000. The second offer is
+        // closer with 100000 (55900 away).
+        let offers = [
+            offer(2, 150000, 384000, cpal::SampleFormat::I16),
+            offer(2, 100000, 120000, cpal::SampleFormat::I16),
+        ];
+        let chosen = choose_format(&offers, 44100).unwrap();
+        assert_eq!(chosen.index, 1);
+        assert_eq!(chosen.rate, 100000);
+    }
+
+    #[test]
+    fn nothing_usable_gives_none() {
+        let offers = [
+            offer(0, 48000, 48000, cpal::SampleFormat::I16),
+            offer(2, 96000, 48000, cpal::SampleFormat::I16),
+            offer(2, 48000, 48000, cpal::SampleFormat::DsdU32),
+        ];
+        assert!(choose_format(&offers, 48000).is_none());
+        assert!(choose_format(&[], 48000).is_none());
+    }
+
+    #[test]
+    fn the_list_order_only_matters_for_full_ties() {
+        // The 2-channel i16 offer that holds 44100 must win in every
+        // order of the list; the index is its position in that order.
+        let winner = offer(2, 8000, 192000, cpal::SampleFormat::I16);
+        let items = [
+            offer(1, 48000, 48000, cpal::SampleFormat::I16),
+            offer(2, 44100, 48000, cpal::SampleFormat::F32),
+            winner,
+            offer(6, 48000, 48000, cpal::SampleFormat::U8),
+        ];
+        for order in permutations(&items) {
+            let chosen = choose_format(&order, 44100).unwrap();
+            assert_eq!(order[chosen.index], winner, "order {order:?}");
+            assert_eq!(chosen.rate, 44100);
+        }
+    }
+
+    #[test]
+    fn full_ties_are_first_in_the_list_in_every_order() {
+        // Two identical offers: a full tie, so the first position wins.
+        let items = [
+            offer(2, 48000, 48000, cpal::SampleFormat::I16),
+            offer(2, 48000, 48000, cpal::SampleFormat::I16),
+        ];
+        for order in permutations(&items) {
+            let chosen = choose_format(&order, 48000).unwrap();
+            assert_eq!(chosen.index, 0, "order {order:?}");
+        }
+    }
+
+    #[test]
+    fn a_48_khz_stereo_i16_offer_is_chosen() {
+        // Offers a real device might give, with the 48 kHz stereo i16
+        // one buried among them; row F8 says that one is the choice.
+        let offers = [
+            offer(1, 8000, 48000, cpal::SampleFormat::F32),
+            offer(2, 44100, 44100, cpal::SampleFormat::I16),
+            offer(2, 48000, 48000, cpal::SampleFormat::I16),
+            offer(6, 48000, 48000, cpal::SampleFormat::I16),
+            offer(2, 48000, 96000, cpal::SampleFormat::F32),
+        ];
+        let chosen = choose_format(&offers, 48000).unwrap();
+        assert_eq!(chosen.index, 2);
+        assert_eq!(chosen.rate, 48000);
+
+        // Also when several offers hold 48000: the i16 stereo one still
+        // wins on the sample type rule.
+        let offers = [
+            offer(2, 48000, 48000, cpal::SampleFormat::F32),
+            offer(2, 48000, 48000, cpal::SampleFormat::I16),
+        ];
+        let chosen = choose_format(&offers, 48000).unwrap();
+        assert_eq!(chosen.index, 1);
     }
 }
