@@ -686,7 +686,7 @@ struct StartDeviceInfo {
 /// The plain data of one cpal input device, for [`find_start_device`].
 fn start_device_info(device: &cpal::Device) -> StartDeviceInfo {
     StartDeviceInfo {
-        id: device.id().map(|id| id.1).unwrap_or_default(),
+        id: device.id().map(|id| id.id().to_string()).unwrap_or_default(),
         description: device.description().map(|desc| desc.to_string()).ok(),
         description_name: device
             .description()
@@ -1020,7 +1020,7 @@ fn find_strict_input_device(host: &cpal::Host, name: &str) -> Result<cpal::Devic
     })? {
         // A device whose id or description cannot be read simply cannot be
         // confirmed to match; skip it rather than guess.
-        let id = device.id().map(|id| id.1).unwrap_or_default();
+        let id = device.id().map(|id| id.id().to_string()).unwrap_or_default();
         let description_name = device
             .description()
             .map(|desc| desc.name().to_string())
@@ -1102,9 +1102,9 @@ fn find_output_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Dev
 pub enum AudioError {
     NoCaptureDevice(String),
     NoPlaybackDevice,
-    BuildStreamError(cpal::BuildStreamError),
-    PlayStreamError(cpal::PlayStreamError),
-    StreamError(cpal::StreamError),
+    BuildStreamError(cpal::Error),
+    PlayStreamError(cpal::Error),
+    StreamError(cpal::Error),
     SampleFormatMismatch { capture: String, playback: String },
     DeviceDisconnected(String),
 }
@@ -1171,17 +1171,31 @@ impl RunningStream for TestCaptureStream {
     fn pause(&self) {}
 }
 
+/// Whether a cpal error kind is only news: the stream is not dead and goes
+/// on playing. An underrun (Xrun), a changed audio route (DeviceChanged)
+/// and a refused real-time priority (RealtimeDenied) are all news; every
+/// other kind is a real error. Shared by the capture error handler and the
+/// playback stream's error callback, so both treat them the same way.
+fn error_kind_is_news(kind: cpal::ErrorKind) -> bool {
+    matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
+}
+
 /// Throttling error handler for one capture stream's cpal error callback.
 ///
 /// After a device is unplugged the ALSA backend calls the error callback in
 /// a tight loop. The first real error is logged once and marks the stream
 /// inactive; every further error is not logged and sleeps 100 ms holding no
-/// lock, so the loop neither floods the log nor burns CPU. Buffer underruns
-/// are harmless: they are logged at debug level and otherwise ignored.
+/// lock, so the loop neither floods the log nor burns CPU. News — an
+/// underrun (Xrun), a changed route (DeviceChanged), a refused priority
+/// (RealtimeDenied) — is not a dead stream: one debug line, the stream
+/// stays active and the news never consumes the throttle slot.
 struct StreamErrorHandler {
     card_name: String,
     active: Arc<Mutex<bool>>,
-    /// True once the first real (non-underrun) error has been handled.
+    /// True once the first real (non-news) error has been handled.
     errored: AtomicBool,
 }
 
@@ -1194,9 +1208,16 @@ impl StreamErrorHandler {
         }
     }
 
-    fn on_error(&self, err: cpal::StreamError) {
-        if err == cpal::StreamError::BufferUnderrun {
-            debug!("[audio-capture {}] buffer underrun (harmless)", self.card_name);
+    fn on_error(&self, err: cpal::Error) {
+        let kind = err.kind();
+        if error_kind_is_news(kind) {
+            // News, not a dead stream: one debug line, the stream goes on.
+            // An underrun keeps its own wording; the other news kinds get one.
+            if kind == cpal::ErrorKind::Xrun {
+                debug!("[audio-capture {}] buffer underrun (harmless)", self.card_name);
+            } else {
+                debug!("[audio-capture {}] stream news: {} (harmless)", self.card_name, kind);
+            }
             return;
         }
 
@@ -1308,7 +1329,7 @@ impl AudioCaptureStream {
 
         let stream = device
             .build_input_stream(
-                &config.into(),
+                config.into(),
                 move |data: &[i16], _: &_| {
                     let _written = ring_buffer.write(data);
                     debug!(
@@ -1542,7 +1563,7 @@ impl AudioPlaybackStream {
 
         let stream = device
             .build_output_stream(
-                &config.into(),
+                config.into(),
                 move |output: &mut [i16], _: &_| {
                     // catch_unwind + single RwLock read (no double-locking vs set_ring_buffer)
                     // On panic, zero-fill output to prevent stale audio artifacts
@@ -1560,6 +1581,12 @@ impl AudioPlaybackStream {
                 move |err| {
                     // catch_unwind + active=false mirrors input callback protection
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // News (underrun, route change, refused priority) is not
+                        // a dead stream: the player goes on, so it stays active.
+                        if error_kind_is_news(err.kind()) {
+                            debug!("[audio-playback] stream news: {} (harmless)", err.kind());
+                            return;
+                        }
                         error!("[audio-playback] stream error: {}", err);
                         // Mark inactive so the pipeline knows playback has stopped
                         if let Ok(mut a) = active_err.lock() {
@@ -2373,7 +2400,7 @@ mod tests {
 
         // Simulate the callback having already fired: active is false, the
         // stream is still installed.
-        handler.on_error(cpal::StreamError::DeviceNotAvailable);
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
         assert!(!capture.is_active());
 
         capture.stop().expect("stop must succeed");
@@ -2404,7 +2431,7 @@ mod tests {
             // lock across the drop, this join would hang forever.
             let inner = Arc::clone(&drop_handler);
             std::thread::spawn(move || {
-                inner.on_error(cpal::StreamError::DeviceNotAvailable);
+                inner.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
             })
             .join()
             .expect("error-callback thread must not deadlock");
@@ -2431,12 +2458,12 @@ mod tests {
         let handler = StreamErrorHandler::new("fake-card".to_string(), Arc::clone(&active));
 
         // First real error: logged once, sets active to false.
-        handler.on_error(cpal::StreamError::DeviceNotAvailable);
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
         assert!(!*active.lock().expect("active lock"));
 
         // Second real error: no lock taken while it waits at least 100 ms.
         let start = std::time::Instant::now();
-        handler.on_error(cpal::StreamError::DeviceNotAvailable);
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
         assert!(
             start.elapsed() >= Duration::from_millis(100),
             "further errors must sleep ~100 ms, took {:?}",
@@ -2450,16 +2477,104 @@ mod tests {
         let handler = StreamErrorHandler::new("fake-card".to_string(), Arc::clone(&active));
 
         let start = std::time::Instant::now();
-        handler.on_error(cpal::StreamError::BufferUnderrun);
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::Xrun));
         assert!(start.elapsed() < Duration::from_millis(100));
         assert!(*active.lock().expect("active lock"), "underrun must not deactivate");
 
         // An underrun after a real error must not consume the throttle slot.
-        handler.on_error(cpal::StreamError::DeviceNotAvailable);
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
         assert!(!*active.lock().expect("active lock"));
         let start = std::time::Instant::now();
-        handler.on_error(cpal::StreamError::BufferUnderrun);
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::Xrun));
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn device_changed_and_realtime_denied_keep_the_stream_active_and_do_not_wait() {
+        // P3: a changed audio route (DeviceChanged) and a refused real-time
+        // priority (RealtimeDenied) are news, not a dead stream. The player
+        // goes on, so the stream stays active and the handler returns at once.
+        let active = Arc::new(Mutex::new(true));
+        let handler = StreamErrorHandler::new("fake-card".to_string(), Arc::clone(&active));
+
+        for kind in [cpal::ErrorKind::DeviceChanged, cpal::ErrorKind::RealtimeDenied] {
+            let start = std::time::Instant::now();
+            handler.on_error(cpal::Error::new(kind));
+            assert!(
+                start.elapsed() < Duration::from_millis(100),
+                "{:?} is news and must not wait",
+                kind
+            );
+            assert!(
+                *active.lock().expect("active lock"),
+                "{:?} must not deactivate the stream",
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn news_kinds_are_not_the_first_error() {
+        // P3: news does not consume the throttle slot. A real error after
+        // news is still the first real error: it deactivates the stream and
+        // is reported at once (no 100 ms wait).
+        let active = Arc::new(Mutex::new(true));
+        let handler = StreamErrorHandler::new("fake-card".to_string(), Arc::clone(&active));
+
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceChanged));
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::RealtimeDenied));
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::Xrun));
+        assert!(
+            *active.lock().expect("active lock"),
+            "news must not deactivate the stream"
+        );
+
+        let start = std::time::Instant::now();
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(
+            !*active.lock().expect("active lock"),
+            "a real error after news must deactivate the stream"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "the first real error must be reported at once, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn every_other_kind_deactivates() {
+        // P3: every kind that is not news is a real error. The first one
+        // deactivates the stream and is reported at once (not throttled).
+        let real_kinds = [
+            cpal::ErrorKind::DeviceBusy,
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::HostUnavailable,
+            cpal::ErrorKind::InvalidInput,
+            cpal::ErrorKind::PermissionDenied,
+            cpal::ErrorKind::ResourceExhausted,
+            cpal::ErrorKind::StreamInvalidated,
+            cpal::ErrorKind::UnsupportedConfig,
+            cpal::ErrorKind::UnsupportedOperation,
+            cpal::ErrorKind::BackendError,
+            cpal::ErrorKind::Other,
+        ];
+        for kind in real_kinds {
+            let active = Arc::new(Mutex::new(true));
+            let handler = StreamErrorHandler::new("fake-card".to_string(), Arc::clone(&active));
+            let start = std::time::Instant::now();
+            handler.on_error(cpal::Error::new(kind));
+            assert!(
+                start.elapsed() < Duration::from_millis(100),
+                "{:?} is a real error and its first report must not wait",
+                kind
+            );
+            assert!(
+                !*active.lock().expect("active lock"),
+                "{:?} must deactivate the stream",
+                kind
+            );
+        }
     }
 
     #[test]
