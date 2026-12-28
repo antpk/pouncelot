@@ -143,16 +143,6 @@ impl DeviceMonitor {
         self.on_presence = Some(Arc::new(callback));
     }
 
-    /// Get a reference to the underlying registry.
-    pub fn registry(&self) -> &DeviceRegistry {
-        &self.registry
-    }
-
-    /// Get a mutable reference to the underlying registry.
-    pub fn registry_mut(&mut self) -> &mut DeviceRegistry {
-        &mut self.registry
-    }
-
     /// Get the current configuration.
     pub fn config(&self) -> &MonitorConfig {
         &self.config

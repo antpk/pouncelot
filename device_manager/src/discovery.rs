@@ -129,26 +129,3 @@ pub fn parse_by_id_name(symlink_name: &str) -> String {
 
     truncated.to_string()
 }
-
-/// Generate a human-readable name for an unregistered device.
-pub fn generate_device_name(by_id_name: &str) -> String {
-    let without_prefix = by_id_name
-        .strip_prefix("usb-")
-        .unwrap_or(by_id_name);
-
-    // Find the last "-video-" to split model/serial from the interface suffix
-    let base = if let Some(pos) = without_prefix.rfind("-video-") {
-        &without_prefix[..pos]
-    } else {
-        without_prefix
-    };
-
-    // Truncate serial to first 8 chars if longer
-    let truncated = if base.len() > 24 {
-        &base[..24]
-    } else {
-        base
-    };
-
-    truncated.to_string()
-}

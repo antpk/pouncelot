@@ -185,26 +185,6 @@ impl DeviceRegistry {
         output
     }
 
-    /// Discover devices from /dev/v4l/by-id/ and auto-register them.
-    /// Returns a list of (generated_name, by_id_path) tuples for unregistered devices.
-    pub fn auto_register_all(&mut self) -> Result<Vec<DeviceMapping>, Box<dyn std::error::Error>> {
-        let discovered = enumerate_devices()?;
-        let mut new_mappings = Vec::new();
-
-        for device in discovered {
-            if !self.mappings.contains_key(&device.name) {
-                self.register_internal(
-                    device.name.clone(),
-                    device.by_id_path.clone(),
-                    device.video_node.clone(),
-                )?;
-                new_mappings.push(device);
-            }
-        }
-
-        Ok(new_mappings)
-    }
-
     /// Suggest names for newly discovered devices that aren't yet registered.
     pub fn suggest_new_devices(&self) -> Result<Vec<(String, String, Option<String>)>, Box<dyn std::error::Error>> {
         let discovered = enumerate_devices()?;

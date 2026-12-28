@@ -39,7 +39,7 @@ pub use config::{
     default_state_path, DEFAULT_STATE_PATH, State, save_state, load_state,
 };
 pub use device::{DeviceMapping, DeviceState};
-pub use discovery::{enumerate_devices, enumerate_devices_in, generate_device_name, parse_by_id_name};
+pub use discovery::{enumerate_devices, enumerate_devices_in, parse_by_id_name};
 pub use pickers::{CaptureCandidate, capture_candidates, default_source_name, serial_port_candidates};
 pub use modes::{CardMode, mode_formats, mode_resolutions, mode_fps};
 pub use monitor::{DeviceMonitor, DeviceStateChangeEvent, MonitorHandle};
