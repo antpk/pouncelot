@@ -870,7 +870,6 @@ dependencies = [
  "rdp_client",
  "remote_input",
  "rustls",
- "serde",
  "serde_json",
  "signal-hook",
  "spice_client",

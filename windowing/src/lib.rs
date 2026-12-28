@@ -3,7 +3,6 @@
 /// Provides a decorationless window system backed by winit with wgpu GPU rendering.
 
 pub mod config;
-pub mod monitor;
 pub mod window;
 pub mod clipboard;
 pub mod input;
