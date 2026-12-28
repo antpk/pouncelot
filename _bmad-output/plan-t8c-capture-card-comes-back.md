@@ -3,7 +3,7 @@ title: 'T8c: a lost capture card comes back by itself'
 type: feature
 ticket: ''
 created: '2026-12-28'
-status: in-review
+status: built
 baseline_revision: '6bd1ef99e3c510ad259a260d4e83a1485afe0fcb'
 route: full
 route_source: auto
@@ -140,3 +140,5 @@ Readers: Gemini Helium (adversarial A, edge cases H, verification gaps G) and Qw
 ## Verification
 
 - The commands of `make ci-local`, `check-windows`, `check-macos`, `scripts/check-source-kinds.sh`; the new tests many times in a row.
+
+Results 2026-12-28, after the review fixes: the source-kind check, clippy and all tests of `make ci-local` in the image `pouncelot-build-t8` (1,892 passed, 0 failed, 57 ignored; 1,859 passed on `main`), `make check-windows` and `make check-macos` passed. The `Makefile` has no setting for the image, so its printed commands ran with the image name replaced. The new tests ran 30 times in a row without a failure. Still open: the Mac job of "Build downloads" after the push, and a real card (1.5).
