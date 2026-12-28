@@ -96,61 +96,38 @@ context:
 
 ## Plan Change Log
 
-## Paused in step 4 (2026-12-28): what the next session needs
-
-Remove this section when the review is triaged. Nothing is pushed.
-
-**Where it stands.** Tasks 1 to 6 are built and committed; the code under review ends at `b7cfdad`, the documents at `70b161b`. Step 4 (review) is running: the lenses are launched, nothing is triaged, no code was changed since.
-
-**Reviews.** By Helium, all three finished (findings below). By Qwen (thinking `medium`), both still open and to be run from the start, one after the other: edge cases (was cancelled for the pause), then verification gaps. `intent-alignment` is left out: the brief asks for three lenses. Then triage every finding as step 4 says, one row each in the log below, fix, and run the checks again.
-
-**To make the review files again** (they were in `/tmp`):
-- Diff: `git diff d818f9a b7cfdad -- . ':(exclude)_bmad-output' > /tmp/t5e-review.diff`. Without the plan files, because only the edge-case lens may see the change's own account.
-- Intent for the verification-gap lens: the frozen block of this plan plus its Acceptance Criteria, as `/tmp/t5e-intent.md`.
-- Prompts: `step-04-review.md` and `review-prompts/` of the rendered `bmad-build` workflow; `claims_file` is this plan.
-
-**Checks on `b7cfdad`, run natively** (podman did not work in this session, so `make ci-local` has not run):
-- `scripts/check-source-kinds.sh`: passes.
-- All tests of the workspace, default features, single-threaded: 34 test programs and the doc tests, 1840 passed, 0 failed, 57 ignored.
-- `cargo clippy --locked --all-targets --all-features`: no errors; 355 warning lines, not compared with `main`.
-- `make check-macos` (four crates, as the target is written): passes. `make check-windows`: builds and links everything.
-- `cargo check -p cli_interface --features telemetry`: passed after task 3, not repeated since; clippy covers all features.
-- Decision of the planning thread: if podman still does not work, run the same commands natively and say plainly in the report that `make ci-local` was not run locally; GitHub's CI does the container run after the push.
-
-**Running the tests in about 75 seconds:** build with `cargo test --locked --all --no-run --message-format=json` (`CARGO_TARGET_DIR=target/host`), then run the listed test programs four at a time, each with `--test-threads=1`, from its crate's folder with `CARGO_MANIFEST_DIR` set, `WAYLAND_DISPLAY` unset, and under `xvfb-run -n <own number>`; then `cargo test --locked --all --doc`. Not `xvfb-run -a` (the starts race) and not `--exclude` (it changes the features and `winit` does not build).
-
-**How Qwen did with `bmad-build-auto`** (for the report): both runs followed the skill: render command, plan `built`, checks run, local commits, nothing private. The first took about 6.5 minutes and needed no correction; the second was good too, one slip came from my brief (the device number was fixed to 0). Earlier tasks with plain briefs needed more corrections (a lost `mut`, tests that could pass by accident), but these two were also well-defined tasks.
-
-**Helium's findings, not triaged.** Notes in brackets are only what was seen in passing.
-
-Edge cases:
-- E1 `capture_loop.rs`, error arm: a source with a driver but `live == false` that fails 11 times is treated as a lost card.
-- E2 same file, `EndOfStream`: a source with a driver goes to the lost-card path without `end_session`. [An arm for `live` sources stands before it.]
-- E3 lost path: with a poisoned sound lock `stop_capture` is skipped and the dead stream stays open.
-- E4 `switch_audio`: after a failed `restart_capture`, `set_active_device` still activates the stopped capture and its perhaps stale buffer.
-- E5 `audio.rs`, `alsa_device_matches`: the form `3,0` without a colon builds an id that never matches.
-- E6 `audio.rs`, `start_on_device`: an error reported during `play()` is overwritten by `active = true`.
-- E7 `overlay.rs`, `render_capture_problem`: the wrap width can be zero or negative in a very narrow window.
-
-Verification gap:
-- V1 no test proves that the capture loop calls `stop_capture` and `restart_capture`: deleting either call leaves all tests green. Suggested: let `TestLoop` give access to the pipeline with a registered capture, and a small way to ask whether a restart is pending.
-
-Adversarial:
-- A1 as E2. A2 as E1.
-- A3 `create_capture_for_feed`, `lost_card_text`: `Path::exists()` is also false for a permission error, which then reads as "is not connected".
-- A4 `open_card` falls back to `new_auto` even when the path is gone, and the first error does not reach the message. [The code was only moved; the first error is logged.]
-- A5 `restart_capture` and `stop_capture` close, search and start while the pipeline lock is held.
-- A6 `alsa_device_matches`: `3,0`, `plughw:DEV=0,CARD=3` and `plughw:3,0,1` are not handled.
-- A7 as E4: `stop` does not empty the ring buffer.
-- A8 the 100 ms wait in the error callback delays closing.
-- A9 the successful restart (flag cleared) and the forms of A6 are not tested.
-- A10 as E7.
-- A11 `render_error_overlay` paints a second full dim over a stopped picture when the monitor reports the disconnect. [The plan mentions its dim and red border and holds back only its text.]
-- A12 `handle_frame` ends the dim for any frame, also an empty one; the window test calls `picture_stopped()` and not the `WindowCommand`.
-- A13 the GPU test checks one pixel and not the network dim together with the stopped dim.
-- A14 `loop_tests.rs`: row F does not check that the lock is free after the failed open; row I sleeps 3.5 s; the text helpers are tested on Linux only.
-
 ## Review Triage Log
+
+Reviewed: `d818f9a..b7cfdad` without the plan files. Lenses: adversarial (`blind-hunter`) by Helium; edge cases and verification gaps by Helium and by Qwen (medium), each without the other's findings. `intent-alignment` left out, as the brief asked for three lenses.
+
+| # | Finding | Verdict | Route | Evidence |
+|---|---------|---------|-------|----------|
+| E1, A2 | A source with a driver that is not `live` and fails 11 times counts as a lost card | false | reject | Without a live session a network source runs `IdleProvider`, which only answers "no picture yet": never an error, never an end. |
+| E2, A1 | `EndOfStream` of a network source skips `end_session` | false | reject | The arm `EndOfStream if current.source.live` stands before it and calls `end_session`. |
+| Q2 | "check its cable" for a source without a path | false | reject | As E2; and a card without a path never opens. Only the developer's mock source ends this way. |
+| E3, Q3 | A poisoned sound lock skips `stop_capture` | low | reject | Needs a panic, which ends the app in release builds. |
+| E4, A7 | After a failed restart the stopped capture is active, with an old buffer | false | reject | The buffer holds 40 ms and the player empties it long before the eleventh error; what is active then is silent. |
+| E5, A6 | `3,0`, `plughw:DEV=0,CARD=3`, `plughw:3,0,1` never match | low | reject | Rare or not valid ALSA names; the result is silence and a log line, never another device. |
+| E6 | An error during `play()` is overwritten by `active = true` | low | reject | A very small window, there before; the stream is still closed when the card is lost. |
+| E7, A10, Q6 | Wrap width zero or negative | low | reject | Only below about 46 points of window width. |
+| V1, QV1 | No test sees the loop's `stop_capture` and `restart_capture` calls | medium | patch | Both can be deleted with all tests green. |
+| A3 | `exists()` is false for a permission error | false | reject | It needs rights on the folders only, and those of `/dev` are open to all; a card without read rights keeps "Can't open". |
+| A4 | `open_card` tries `new_auto` although the path is gone | low | reject | Moved unchanged; the first error is in the log. |
+| A5 | Closing and opening under the pipeline lock | false | reject | Only the capture thread and the shutdown, after joining it, take this lock. |
+| A8 | The 100 ms wait delays closing | false | reject | At most one wait, on the capture thread, with no picture to hold up. |
+| A9 | The successful restart is not tested | low | reject | A `cpal::Device` cannot be made without a sound device; it is on the real-card list (1.5). The name forms: see E5. |
+| A11 | Second dim over the stopped picture while the monitor reports the disconnect | low | patch | Real at every unplug: about 2 s later the picture gets darker for 5 s, then lighter. The owner asked for the dim of a dropped network source. |
+| A12 | An empty frame ends the dim; the command is not tested | false | reject | Frames come only from a picture that was read. The `match` over the command is exhaustive. |
+| A13 | GPU test checks one pixel | low | reject | "One dim only" is tested on the shapes. |
+| A14a | Row F does not check that the lock is free after the failed open | low | patch | One line. |
+| A14b | Row I sleeps 3.5 s; text helpers tested on Linux only | low | reject | The brief line lives 3 s by design; capture cards are Linux only. |
+| Q1 | The path can change between the failed open and the check | low | reject | Only the wording; the next choice says it right. |
+| Q4 | Warning at every choice of a card with sound off | false | reject | `restart_capture` returns `Ok` for a name it does not know; the older "Failed to switch audio" line was there before. |
+| Q5 | A capture that fails at start-up is never tried again | medium | defer | There before this change; a card plugged in after the start has no sound until a restart. |
+| Q7 | Loop tests open real devices on other systems | false | reject | `start_with` used the real calls before too, and no test there has a card. |
+| Q8 | "lock held" recorded because the path is gone | false | reject | `try_claim` locks a file of its own folder, named after the path; the row A test takes the claim with the path gone. |
+| QV2 | `find_strict_input_device` is not tested | low | reject | Needs a sound host; it is a loop over the tested match without a fallback. On the real-card list. |
+| QV3 | The command's arm in the window is not tested | false | reject | See A12. |
 
 ## Design Notes
 
