@@ -8,6 +8,9 @@ status: built
 baseline_revision: '966094d'
 route: oneshot
 review: none
+review_source: pinned
+lenses_ran: []
+followup_review_recommended: false
 matrix_rows: [N6, N7, N14]
 ---
 
@@ -60,3 +63,29 @@ Matrix rows N6 (not on USB), N7 (no sound card yet), N14 (unit tests on a fake s
 - `cargo check --locked -p cli_interface --no-default-features` passes; the module is entirely behind the `audio` feature, so nothing changes without it.
 - Nothing calls `usb_sound_card` yet — the lookup is wired into the restart path in task A2.
 - Full test run before committing: all five groups exit 0 (core 118 passed, including the 11 new ones).
+
+## Auto Run Result
+
+Status: built
+
+`usb_sound_card(sys_class, video_path)` in the new `crates/core_pipeline/src/sound_lookup.rs` finds the sound card on the video node's own USB device by comparing canonical sysfs device folders, and answers `NotOnUsb`, `NoSoundCardYet` or `Name("plughw:CARD=<id>,DEV=0")`. Nothing calls it yet; task A2 wires it into the restart path.
+
+Files changed:
+- `crates/core_pipeline/src/sound_lookup.rs` (new, 417 lines) — the lookup, its helpers, and 11 unit tests on a fake sysfs with real symlinks.
+- `crates/core_pipeline/src/lib.rs` — declares the module behind `#[cfg(feature = "audio")]`.
+- `crates/core_pipeline/Cargo.toml` — `tempfile = "3"` dev-dependency (tests only).
+- `Cargo.lock` — the one dev-dependency edge.
+- `_bmad-output/plan-t9-task-a1.md` — this task plan.
+
+Review: none, no lenses launched.
+
+Verification:
+- Tests first: stub failed 6 of 11 (the `NotOnUsb`/`Name` expectations); after implementation all 11 pass, single-threaded, no timing or real devices.
+- Filtered run: `cargo test --locked -p core_pipeline --lib sound_lookup -- --test-threads=1` — 11 passed.
+- Full run (container helper's test script, five groups): all exit 0; core group 118 passed, 0 failed — the matrix rows N6, N7, N14 are each covered by tests that ran and passed.
+- `cargo clippy --locked -p core_pipeline --all-targets --all-features`: no error, nothing on the new lines (two needless-borrow warnings found and fixed).
+- `cargo check --locked -p cli_interface --no-default-features`: passes.
+
+Residual risks:
+- The lookup is untested against a real sysfs tree; its shapes (interface folder names, `idVendor`, relative `device` links) come from the task text and are covered by the fake-sysfs tests only. First real-device check belongs to the retry path (tasks A2/A4).
+- A sound card whose `id` file is unreadable for permission reasons is skipped like an empty one; no test covers that (simulating it portably is not reliable).
