@@ -135,3 +135,18 @@
 - source_plan: `_bmad-output/plan-t6b-source-folders.md`
   summary: `scripts/check-source-kinds.sh` searches `src/` only, not the crates' `tests/` folders.
   evidence: Found by the T6b review; true before the move. Say in the script whether that is meant.
+- source_plan: `_bmad-output/plan-t7-update-libraries.md`
+  summary: `pouncelot-config` declares `dirs` but does not use it.
+  evidence: Rust 1.101 warns: `unused dependency dirs` in `crates/pouncelot-config/Cargo.toml`.
+- source_plan: `_bmad-output/plan-t7-update-libraries.md`
+  summary: No test checks that SIGINT or SIGTERM shuts Pouncelot down (`cli_interface/src/startup/stop_signals.rs`).
+  evidence: Found by the T7 review; no test names `stop_signals` or the signals.
+- source_plan: `_bmad-output/plan-t7-update-libraries.md`
+  summary: The real keyring round trip is an ignored test, so CI never saves and loads a password through the Secret Service.
+  evidence: `real_keyring_round_trip` in `crates/device_manager/src/secret_store.rs`. A throwaway gnome-keyring in a D-Bus session in a container works for it.
+- source_plan: `_bmad-output/plan-t7-update-libraries.md`
+  summary: moonlight-common-c can now check the server's identity when pairing; we leave it off.
+  evidence: `PAIRING_CONFIG.expectedServerId` in `crates/gamestream_client/src/pairing.rs`. Turning it on needs a stored server ID and a mapping for `LI_PS_SERVER_ID_MISMATCH`.
+- source_plan: `_bmad-output/plan-t7-update-libraries.md`
+  summary: `make ci-local` and GitHub do not run the tests behind the `telemetry` feature.
+  evidence: They run `cargo test --all` without features; `cargo test -p core_pipeline --all-features` runs them.

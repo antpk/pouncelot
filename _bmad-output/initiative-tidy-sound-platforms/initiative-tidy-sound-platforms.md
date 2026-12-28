@@ -142,13 +142,13 @@ Verify: `make ci-local`, `check-windows`, `check-macos`, `scripts/check-source-k
 
 ## Step 3: Updates
 
-- 3.1 Routine updates inside the present limits (about 100 packages). Removes the old `quick-xml`. Check that `bindgen` still builds with the new `syn`; it broke once before.
-- 3.2 Rust 1.95 to 1.101, in the image and natively. New clippy errors are fixed here.
-- 3.3 moonlight-common-c (12 commits), including the new server identity check when pairing. Needs a pairing test with a real Sunshine computer.
-- 3.4 Remove `chrono`: unused in `input_forwarder`, one use in `core_pipeline/src/telemetry.rs:180`. 40 lines.
-- 3.5 Packages with larger version jumps, two or three per task: `dirs`, `signal-hook`, `png`; `notify`; `rcgen`, `tokio-tungstenite`, `rand`, `quick-xml`; `secret-service` with its keyring store (test that saved passwords can still be read).
-- 3.6 dav1d 1.6.0 in the image; newer GitHub actions.
-- 3.7 `heapless` (nine advisories) comes in through the smart card part of IronRDP's login library. Find out whether our login can reach it, and whether that part can be left out. Read only.
+- 3.1 Routine updates inside the present limits (about 100 packages). Removes the old `quick-xml`. Check that `bindgen` still builds with the new `syn`; it broke once before. **Done 2026-12-28.**
+- 3.2 Rust 1.95 to 1.101, in the image and natively. New clippy errors are fixed here. **Done 2026-12-28** (the image and GitHub jobs; a computer's own Rust stays the owner's choice).
+- 3.3 moonlight-common-c (12 commits), including the new server identity check when pairing. Needs a pairing test with a real Sunshine computer. **Done 2026-12-28**; the pairing test with a real computer is open.
+- 3.4 Remove `chrono`: unused in `input_forwarder`, one use in `core_pipeline/src/telemetry.rs:180`. 40 lines. **Done 2026-12-28.**
+- 3.5 Packages with larger version jumps, two or three per task: `dirs`, `signal-hook`, `png`; `notify`; `rcgen`, `tokio-tungstenite`, `rand`, `quick-xml`; `secret-service` with its keyring store (test that saved passwords can still be read). **Done 2026-12-28.**
+- 3.6 dav1d 1.6.0 in the image; newer GitHub actions. **Done 2026-12-28.**
+- 3.7 `heapless` (nine advisories) comes in through the smart card part of IronRDP's login library. Find out whether our login can reach it, and whether that part can be left out. Read only. **Done 2026-12-28**: our login cannot reach it, and it cannot be switched off from our side; see `plan-t7-update-libraries.md`.
 - 3.8 wgpu 29 to 30 with egui 0.34 to 0.38. A change of its own, after step 1's tests. wgpu 31 is not possible until egui supports it. Compare pictures of every settings page and the overlay, on all three systems. Not a Qwen task as a whole; split after the first compile.
 
 Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older systems) and the patched `vnc-rs` (its fix is still not accepted).

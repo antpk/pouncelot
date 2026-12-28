@@ -3,14 +3,14 @@ title: 'Update libraries (T7: items 3.1 to 3.7)'
 type: chore
 ticket: 'T7'
 created: '2026-12-28'
-status: in-progress
+status: in-review
 baseline_revision: '0d25529'
 route: 'full'
 route_source: 'pinned'
 risk: 'high'
 review: 'thorough'
 review_source: 'pinned'
-lenses_ran: []
+lenses_ran: ['blind-hunter', 'verification-gap', 'intent-alignment', 'edge-case-hunter']
 review_loop_iteration: 0
 context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md']
 ---
@@ -100,7 +100,27 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 
 ## Review Triage Log
 
-(empty)
+Lenses: adversarial, verification gaps and intent alignment by Gemini Helium; edge cases by Qwen (medium). Qwen's edge-case result was empty (`[]`) after comparing the library sources, the test dates and the action inputs.
+
+| # | Lens | Finding | Verdict | Route | Evidence |
+|---|------|---------|---------|-------|----------|
+| 1 | adversarial | `licenses/ffmpeg/NOTICE` still names dav1d 1.5.5 | medium | patch | The AppImage ships this file (`build-appimage.sh:120`). Version, address and checksum updated. |
+| 2 | adversarial | Windows stays on dav1d 1.5.5 | false | rejected | 1.5.5 is the newest MSYS2 package; said in the commit. |
+| 3 | adversarial | Actions pinned by floating tag, Windows job image unpinned | false | rejected | The intent says to keep the way actions are pinned; the image is older than this change. |
+| 4 | adversarial | `as_secs() as i64` can wrap in the timestamp function | false | rejected | No `SystemTime` on these systems holds more than `i64::MAX` seconds. |
+| 5 | adversarial | Keyring error comment still describes secret-service 5.2 | low | patch | 6.0.0 returns `NoResult` for a missing default collection as 5.2 did (`lib.rs:222-227`); version number dropped from the comment. |
+| 6 | adversarial | New status `LI_PS_SERVER_ID_MISMATCH` is not mapped | false | rejected | It cannot happen while `expectedServerId` is null. |
+| 7 | adversarial | The new CMake link of libssl may be missing | false | rejected | `build.rs` probes `openssl` (libssl and libcrypto); the AppImage already bundles `libssl.so.3`; all builds link. |
+| 8 | adversarial | tungstenite 0.30 may log the console secret above Debug | false | rejected | Its only `warn!` calls are about redirects without `Location` and certificate loading. |
+| 9 | adversarial | No `rust-version` in the manifests; docs say 1.101 | false | rejected | There was none before; the image and jobs pin the version. |
+| 10 | gaps | No test sends SIGINT/SIGTERM | low | defer | Older than this change. Tried by hand, see Implementation Notes. |
+| 11 | gaps | No test checks the full `dirs` paths | low | rejected | The 6.0.0 to 7.0.0 source differs only in Windows `preference_dir`, which we do not use. |
+| 12 | gaps | The real keyring round trip is an ignored test | medium | defer | Older than this change; old-to-new and new-to-old were tried in a container. |
+| 13 | gaps, intent | `cargo update` moved egui to 0.34.3 and wgpu to 29.0.4 | medium | patch | The intent leaves those versions to T8. Put back with `--precise`. |
+| 14 | gaps | Pre-epoch times under 1 ms round toward the epoch | low | rejected | Needs a clock set before 1970. |
+| 15 | intent | dav1d and the actions share one commit | false | rejected | They are one item (3.6). |
+| 16 | intent | png's new `None` branch has no test | low | rejected | The embedded icon is fixed and `embedded_icon_decodes_to_128x128` covers decoding. |
+| 17 | intent | Pairing, real keyring, Windows and Mac runs were not tried | low | rejected | Listed as open for the owner under Verification. |
 
 ## Design Notes
 

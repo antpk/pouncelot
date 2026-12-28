@@ -1,5 +1,5 @@
 Pouncelot includes the FFmpeg 9.1 libraries, which decode video, and dav1d
-1.5.5, which FFmpeg uses for AV1 video.
+1.6.0, which FFmpeg uses for AV1 video.
 
 FFmpeg
 Copyright: the FFmpeg developers.
@@ -16,8 +16,8 @@ The source is not changed. It is built with these options:
 dav1d
 Copyright: VideoLAN and the dav1d authors.
 Licence:   BSD 2-clause. The full text is in COPYING.dav1d, next to this file.
-Source:    https://downloads.videolan.org/pub/videolan/dav1d/1.5.5/dav1d-1.5.5.tar.xz
-           (sha256 ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e)
+Source:    https://downloads.videolan.org/pub/videolan/dav1d/1.6.0/dav1d-1.6.0.tar.xz
+           (sha256 bf6e056c1260cd0de03bacc41a49c738809750c7c3544ec2629070dc512562b7)
 
 The build script is scripts/build-ffmpeg.sh in the Pouncelot source.
 

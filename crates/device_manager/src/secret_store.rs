@@ -465,7 +465,7 @@ fn classify_source(err: &keyring_core::Error) -> SecretError {
         Some(secret_service::Error::Locked) => SecretError::KeyringLocked,
         Some(secret_service::Error::Prompt)
         | Some(secret_service::Error::PromptDisconnected) => SecretError::KeyringRefused,
-        // NoResult is what secret-service 5.2 returns when there is no
+        // NoResult is what secret-service returns when there is no
         // default collection: there is nothing to store in, so the keyring
         // is missing/unusable, not locked (review C). Unavailable: no
         // provider answered on the bus. A transport-level zbus error (the
