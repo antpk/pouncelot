@@ -57,8 +57,30 @@ pub(crate) struct Shared<'a> {
     pub(crate) window: &'a WindowProxy,
     pub(crate) input: &'a InputRegistry,
     pub(crate) driver_for: DriverFactory,
+    pub(crate) open_card: CardOpener,
     #[cfg(feature = "telemetry")]
     pub(crate) telemetry: &'a Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
+}
+
+/// Opens the capture card at a path. The tests put a scripted card here.
+pub(crate) type CardOpener = fn(&str, V4l2TargetSpec, V4l2Controls) -> Result<VideoCapture, String>;
+
+pub(crate) fn open_card(
+    path: &str,
+    target: V4l2TargetSpec,
+    controls: V4l2Controls,
+) -> Result<VideoCapture, String> {
+    // Try V4L2 first with full config, fall back to auto-detection
+    match VideoCapture::new_v4l2_with_config(path, target, controls) {
+        Ok(capture) => {
+            info!("V4L2 capture initialized successfully");
+            Ok(capture)
+        }
+        Err(e) => {
+            warn!("V4L2 init failed, falling back: {}", e);
+            VideoCapture::new_auto(path).map_err(|e| e.to_string())
+        }
+    }
 }
 
 impl Shared<'_> {
@@ -176,15 +198,11 @@ pub(crate) fn create_capture_for_feed(
     // Fall back to video_node only when by_id is unset/empty; when neither
     // is set there is no path to open, so fail with an actionable message
     // instead of handing an empty string down to the V4L2 open.
-    let device_path = if device.by_id.is_empty() {
-        device.video_node.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
-            format!(
-                "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
-                device.name
-            )
-        })?
-    } else {
-        &device.by_id
+    let Some(device_path) = card_path(device) else {
+        return Err(format!(
+            "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
+            device.name
+        ));
     };
     info!(
         "Creating capture from feed {} — device: {} ({})",
@@ -241,22 +259,20 @@ pub(crate) fn create_capture_for_feed(
         Default::default()
     };
 
-    // Try V4L2 first with full config, fall back to auto-detection
+    // Ticket 10: "Can't open <name>: <error>" is the overlay line
+    // for any other open failure. A card whose path is gone is not an
+    // open failure but a lost card: the overlay says what to do, and
+    // the original error only goes to the log. The claim (if taken)
+    // drops with this Err — a failed open must not hold the card.
     #[allow(unused_mut)]
-    let mut capture = match VideoCapture::new_v4l2_with_config(device_path, target, controls) {
-        Ok(capture) => {
-            info!("V4L2 capture initialized successfully");
-            capture
+    let mut capture = (shared.open_card)(device_path, target, controls).map_err(|e| {
+        if !std::path::Path::new(device_path).exists() {
+            warn!("Open of {} ({}) failed: {}", device.name, device_path, e);
+            not_connected(&device.name)
+        } else {
+            format!("Can't open {}: {}", device.name, e)
         }
-        Err(e) => {
-            warn!("V4L2 init failed, falling back: {}", e);
-            // Ticket 10: "Can't open <name>: <error>" is the overlay line
-            // for any other open failure. The claim (if taken) drops with
-            // this Err — a failed open must not hold the card.
-            VideoCapture::new_auto(device_path)
-                .map_err(|e| format!("Can't open {}: {}", device.name, e))?
-        }
-    };
+    })?;
 
     // Share telemetry logger for cross-thread frame correlation (FR14)
     #[cfg(feature = "telemetry")]
@@ -310,6 +326,8 @@ pub(crate) enum Sent {
     Problem(Option<String>),
     /// The source that goes on after a failed switch.
     Rejected(usize),
+    /// The picture on screen is no longer live (a lost capture card).
+    Stopped,
 }
 
 /// Everything sent to a window: the window's address first.
@@ -318,12 +336,15 @@ static SENT: Mutex<Vec<(usize, Sent)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn record(window: &WindowProxy, command: &windowing::WindowCommand) {
-    use windowing::WindowCommand::{SetAppList, SetCaptureProblem, SetNetworkStatus, SwitchRejected};
+    use windowing::WindowCommand::{
+        PictureStopped, SetAppList, SetCaptureProblem, SetNetworkStatus, SwitchRejected,
+    };
     let sent = match command {
         SetNetworkStatus(status) => Sent::Status(status.clone()),
         SetAppList { active, .. } => Sent::Apps(*active),
         SetCaptureProblem(problem) => Sent::Problem(problem.clone()),
         SwitchRejected { active, .. } => Sent::Rejected(*active),
+        PictureStopped => Sent::Stopped,
         _ => return,
     };
     let address = Arc::as_ptr(window) as usize;
@@ -507,7 +528,7 @@ pub(crate) struct Current {
     pub(crate) backoff: ReconnectBackoff,
     /// When the next frame is due, see [`pace`].
     pub(crate) next_due: Option<Instant>,
-    /// Errors in a row; too many end the thread.
+    /// Errors in a row; too many mean that the source is gone.
     pub(crate) errors: u64,
 }
 
@@ -599,7 +620,14 @@ fn switch_audio(
     };
     if !device.caps().local_device {
         network_feed::activate_network_audio_placeholder(&mut audio, name);
-    } else if let Err(e) = audio.set_active_device(name) {
+        return;
+    }
+    // Only a card that was lost has something to restart. When its own sound
+    // device is not there, its stream stays closed: silence.
+    if let Err(e) = audio.restart_capture(name) {
+        warn!("No sound from '{}': {}", name, e);
+    }
+    if let Err(e) = audio.set_active_device(name) {
         warn!("Failed to switch audio to '{}': {}", name, e);
         // A card added while running has no sound until a restart: silence
         // rather than the sound of the source before it.
@@ -609,12 +637,14 @@ fn switch_audio(
     }
 }
 
-/// No source at all: no status, no app menu, no sound.
+/// No source at all: no status, no app menu, no sound, and the picture
+/// on screen is not live.
 fn publish_no_source(
     window: &WindowProxy,
     #[cfg(feature = "audio")] network_audio: &mut Option<network_feed::NetworkAudio>,
     #[cfg(feature = "audio")] pipeline: &std::sync::Mutex<core_pipeline::audio::AudioPipeline>,
 ) {
+    send_to_window(window, windowing::WindowCommand::PictureStopped);
     publish_network_status(window, None);
     publish_app_list(window, false, Vec::new(), None);
     #[cfg(feature = "audio")]
@@ -624,6 +654,72 @@ fn publish_no_source(
             network_feed::activate_network_audio_placeholder(&mut audio, "(no source)");
         }
     }
+}
+
+/// The path to open a card at: the by-id symlink, else the video node when
+/// it is set and not empty. `None` when the card has no path at all.
+fn card_path(device: &ConfigDevice) -> Option<&str> {
+    if !device.by_id.is_empty() {
+        Some(&device.by_id)
+    } else {
+        device.video_node.as_deref().filter(|s| !s.is_empty())
+    }
+}
+
+/// The overlay line for a card that is not there at all.
+fn not_connected(name: &str) -> String {
+    format!("{name} is not connected — plug it in, then choose it again")
+}
+
+/// The overlay line for a card that was running and is lost: its path gone
+/// means unplugged, anything else means the card itself stopped.
+fn lost_card_text(device: Option<&ConfigDevice>) -> String {
+    let Some(device) = device else {
+        return "The source stopped working — check its cable, then choose it again".to_string();
+    };
+    let gone = match card_path(device) {
+        Some(path) => !std::path::Path::new(path).exists(),
+        None => false,
+    };
+    if gone {
+        not_connected(&device.name)
+    } else {
+        format!("{} stopped working — check its cable, then choose it again", device.name)
+    }
+}
+
+/// Ends the session of the source that is running: the driver says whether
+/// to park, an idle picture stands in, and the window hears the reason.
+/// The error count starts over with the next session.
+fn end_session(
+    current: &mut Current,
+    app_config: &device_manager::AppConfig,
+    input_registry: &InputRegistry,
+    window: &WindowProxy,
+    shared: &Shared<'_>,
+) {
+    let Some(driver) = current.source.driver.as_mut() else {
+        return;
+    };
+    let end = driver.ended(std::time::Instant::now());
+    warn!(
+        "Feed {}: session ended ({}) — {}",
+        current.feed,
+        end.reason,
+        if end.parks { "not retrying" } else { "reconnecting" }
+    );
+    let fps = driver.fps(&OpenContext {
+        config: app_config,
+        index: current.feed,
+        input: input_registry,
+        app: None,
+    });
+    current.session_gone(shared.idle_capture(fps));
+    if end.status.is_some() {
+        publish_network_status(window, end.status);
+    }
+    current.parked = end.parks;
+    current.errors = 0;
 }
 
 /// Tells the window that a switch failed and which feed still runs, so that it
@@ -798,6 +894,7 @@ pub(crate) fn spawn_capture_thread(
     // slot here and takes the window's input from it.
     input_registry: Arc<InputRegistry>,
     driver_for: DriverFactory,
+    open_card: CardOpener,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
     #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
@@ -812,6 +909,7 @@ pub(crate) fn spawn_capture_thread(
             window: &redraw_proxy_holder,
             input: &input_registry,
             driver_for,
+            open_card,
             #[cfg(feature = "telemetry")]
             telemetry: &telemetry_logger,
         };
@@ -822,9 +920,9 @@ pub(crate) fn spawn_capture_thread(
         // tell a rejection that predates a newer apply apart (review fix).
         let mut current_epoch: u64 = 0;
         // True while the thread has no capture and must not try to start
-        // one immediately: set when startup fails or a live apply goes
-        // idle; the idle loop below then waits for a command that brings
-        // sources back.
+        // one immediately: set when startup fails, a card is lost, or a
+        // live apply goes idle; the idle loop below then waits for a
+        // command that brings sources back.
         let mut need_start = false;
         // Story 5.2: user app-menu picks, keyed by device name. Sticky per
         // feed until the user picks another; in memory only — never written
@@ -840,11 +938,9 @@ pub(crate) fn spawn_capture_thread(
             // Nothing to capture: wait for a command that brings a non-empty
             // source list back instead of opening a missing device; the
             // window shows the "No sources" hint and the settings panel.
-            // `need_start = false` below is defensively redundant (both paths
-            // that set it `continue 'run` into this idle state, and every
-            // `continue 'run` out of the frame loop sets it first), but the
-            // assignment documents the invariant that startup always runs with
-            // need_start cleared.
+            // Only the failed start, the lost card and the idle apply set
+            // `need_start`, and every `continue 'run` that leaves this state
+            // clears it below, so startup always runs with it cleared.
             #[allow(unused_assignments)]
             if app_config.devices.is_empty() || need_start {
                 if app_config.devices.is_empty() {
@@ -936,7 +1032,9 @@ pub(crate) fn spawn_capture_thread(
                 frame_rate_limit(app_config.pipeline.fps, app_config.devices.get(next_feed))
             );
 
-            loop {
+            // The inner loop ends at shutdown (the thread is done) or when
+            // the card is lost (the thread goes on, see below).
+            let lost = loop {
                 // Ticket 10: expire the brief capture-problem line.
                 if let Some(until) = problem_clear_at {
                     if std::time::Instant::now() >= until {
@@ -1181,7 +1279,7 @@ pub(crate) fn spawn_capture_thread(
                 // Check shutdown flag each iteration — exit within ~1/fps of signal
                 if shutdown.load(Ordering::Relaxed) {
                     info!("Capture thread: shutdown requested, exiting");
-                    break;
+                    break false;
                 }
 
                 let frame_start = std::time::Instant::now();
@@ -1278,6 +1376,8 @@ pub(crate) fn spawn_capture_thread(
                         // count it toward `errors`. The loop top re-checks the
                         // shutdown flag and feed-switch requests each iteration, so
                         // switching away from a dead feed and quitting still work.
+                        // The source answered: errors only count in a row.
+                        current.errors = 0;
                         debug!(
                             "Capture thread: no frame available (no signal?), retrying ({} captures, {} sent)",
                             capture_count, send_count
@@ -1305,44 +1405,39 @@ pub(crate) fn spawn_capture_thread(
                         // The session ended (host restarted, network gone, login
                         // refused). The thread goes on: the driver says whether
                         // to park, and otherwise the next pass opens it again.
-                        if let Some(driver) = &mut current.source.driver {
-                            let end = driver.ended(std::time::Instant::now());
-                            warn!(
-                                "Feed {}: session ended ({}) — {}",
-                                current.feed,
-                                end.reason,
-                                if end.parks { "not retrying" } else { "reconnecting" }
-                            );
-                            let fps = driver.fps(&OpenContext {
-                                config: &app_config,
-                                index: current.feed,
-                                input: &input_registry,
-                                app: None,
-                            });
-                            current.session_gone(shared.idle_capture(fps));
-                            if end.status.is_some() {
-                                publish_network_status(&redraw_proxy_holder, end.status);
-                            }
-                            current.parked = end.parks;
-                        }
+                        end_session(
+                            &mut current,
+                            &app_config,
+                            &input_registry,
+                            &redraw_proxy_holder,
+                            &shared,
+                        );
                         continue;
                     }
                     Ok(CaptureOutcome::EndOfStream) => {
-                        // The source is permanently exhausted (file/mock EOF) —
-                        // retrying will never produce a frame again. Exit cleanly
-                        // instead of spinning forever.
-                        info!(
-                            "Capture thread: end of stream after {} captures ({} sent), exiting",
-                            capture_count, send_count
-                        );
-                        break;
+                        // No session to end: the stream is over like a lost
+                        // card's, and the lost path below says so.
+                        break true;
                     }
                     Err(e) => {
                         current.errors += 1;
                         error!("CaptureThread ERROR (#{}): {}", current.errors, e);
                         if current.errors > 10 {
-                            warn!("Too many consecutive errors, stopping capture thread");
-                            break;
+                            if current.source.live && current.source.driver.is_some() {
+                                // A network source that will not stream: end
+                                // its session and let the usual retries run.
+                                warn!("Too many consecutive errors, ending the session");
+                                end_session(
+                                    &mut current,
+                                    &app_config,
+                                    &input_registry,
+                                    &redraw_proxy_holder,
+                                    &shared,
+                                );
+                                continue;
+                            }
+                            // The card is gone.
+                            break true;
                         }
                         // Brief pause before retry to avoid busy-looping on persistent errors.
                         // The frame-rate limit starts anew: this pause is nothing to make up for.
@@ -1363,16 +1458,40 @@ pub(crate) fn spawn_capture_thread(
                 if !wait.is_zero() {
                     std::thread::sleep(wait);
                 }
-            }
+            };
 
-            info!(
-                "Capture thread exiting: {} captures, {} sent, {} errors",
-                capture_count, send_count, current.errors
+            if !lost {
+                info!(
+                    "Capture thread exiting: {} captures, {} sent, {} errors",
+                    capture_count, send_count, current.errors
+                );
+                // Only shutdown ends the thread here; a lost card and a live
+                // apply going idle use `continue 'run` instead.
+                return;
+            }
+            // The card is lost: exactly what a failed start does — the
+            // message stays until the next attempt, the picture is marked
+            // stopped, and the thread waits for a command that can start a
+            // source. `continue 'run` drops `current`: the capture closes
+            // before its claim is freed.
+            let text = lost_card_text(app_config.devices.get(current.feed));
+            warn!("Feed {}: {}", current.feed, text);
+            publish_capture_problem(&redraw_proxy_holder, Some(text));
+            #[cfg(feature = "audio")]
+            if let Some(device) = app_config.devices.get(current.feed) {
+                if let Ok(mut audio) = audio_pipeline.lock() {
+                    audio.stop_capture(&device.name);
+                }
+            }
+            publish_no_source(
+                &redraw_proxy_holder,
+                #[cfg(feature = "audio")]
+                &mut network_audio,
+                #[cfg(feature = "audio")]
+                &audio_pipeline,
             );
-            // The main loop only breaks on terminal conditions (shutdown, end of
-            // stream, exhausted error budget) — the thread is done. A live apply
-            // going idle uses `continue 'run` instead.
-            return;
+            need_start = true;
+            continue 'run;
         } // 'run
     })
 }

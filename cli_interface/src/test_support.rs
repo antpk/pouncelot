@@ -15,8 +15,8 @@ use windowing::live_apply::CaptureCommand;
 use windowing::NetworkFeedStatus;
 
 use crate::capture_loop::{
-    create_capture_for_feed, forget_sent, open_network_source, sent_to, spawn_capture_thread,
-    LatestFrameSender, Opened, Sent, Shared, WindowProxy,
+    create_capture_for_feed, forget_sent, open_card, open_network_source, sent_to,
+    spawn_capture_thread, CardOpener, LatestFrameSender, Opened, Sent, Shared, WindowProxy,
 };
 use crate::driver_feed::{DriverFeedAction, TEST_SETTINGS_FOLDER};
 use crate::source_driver::{DriverFactory, News, OpenContext, SourceDriver};
@@ -39,6 +39,7 @@ pub(crate) fn with_shared<R>(
         window,
         input,
         driver_for: crate::drivers::driver_for,
+        open_card,
         #[cfg(feature = "telemetry")]
         telemetry: &telemetry,
     })
@@ -127,6 +128,11 @@ pub(crate) struct TestLoop {
     pub(crate) frames: Receiver<windowing::IncomingFrame>,
     pub(crate) input: Arc<InputRegistry>,
     window: WindowProxy,
+    /// The pipeline the capture thread runs, so tests can register do-nothing
+    /// captures and watch the loop stop and restart a card's sound
+    /// (feature `test-support` of core_pipeline).
+    #[cfg(feature = "audio")]
+    pub(crate) audio: Arc<Mutex<core_pipeline::audio::AudioPipeline>>,
     pub(crate) stop: StopOnDrop,
 }
 
@@ -136,6 +142,15 @@ impl TestLoop {
     }
 
     pub(crate) fn start_with(config: AppConfig, feed: usize, driver_for: DriverFactory) -> Self {
+        Self::start_with_card(config, feed, driver_for, open_card)
+    }
+
+    pub(crate) fn start_with_card(
+        config: AppConfig,
+        feed: usize,
+        driver_for: DriverFactory,
+        open_card: CardOpener,
+    ) -> Self {
         // RUST_LOG shows the thread's log while debugging a test.
         let _ = env_logger::Builder::from_default_env().try_init();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -144,6 +159,10 @@ impl TestLoop {
         let (app_picks, app_pick_rx) = bounded(1);
         let input = Arc::new(InputRegistry::new());
         let window = no_window();
+        #[cfg(feature = "audio")]
+        let audio_pipeline = Arc::new(Mutex::new(core_pipeline::audio::AudioPipeline::new(
+            core_pipeline::audio::AudioConfig::default(),
+        )));
         let thread = spawn_capture_thread(
             LatestFrameSender::new(frame_tx, frames.clone()),
             config,
@@ -155,14 +174,23 @@ impl TestLoop {
             app_pick_rx,
             input.clone(),
             driver_for,
+            open_card,
             #[cfg(feature = "audio")]
-            Arc::new(Mutex::new(core_pipeline::audio::AudioPipeline::new(
-                core_pipeline::audio::AudioConfig::default(),
-            ))),
+            Arc::clone(&audio_pipeline),
             #[cfg(feature = "telemetry")]
             Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
         );
-        Self { thread, commands, app_picks, frames, input, window, stop: StopOnDrop(shutdown) }
+        Self {
+            thread,
+            commands,
+            app_picks,
+            frames,
+            input,
+            window,
+            #[cfg(feature = "audio")]
+            audio: audio_pipeline,
+            stop: StopOnDrop(shutdown),
+        }
     }
 
     /// Every status the window was sent, in order; `None` is "no network

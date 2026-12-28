@@ -586,6 +586,12 @@ pub struct Overlay {
     /// …: …"). Set by the capture thread via `WindowCommand::SetCaptureProblem`;
     /// `None` clears it. The capture thread owns the 3 s transient expiry.
     capture_problem: Option<String>,
+    /// True while the picture on screen is no longer live (a lost capture
+    /// card, or no source): the picture is dimmed until the next picture
+    /// arrives. Set by the capture thread via `WindowCommand::PictureStopped`
+    /// and cleared by [`WindowManager::handle_frame`] when the next picture
+    /// lands. No fade and no timer — the dim is a hard step.
+    picture_stopped: bool,
     /// Transient centred notice (ticket 11): text, when it was shown and for
     /// how many milliseconds, e.g. "Opening <name>
     /// in a new window" after picking a feeds-list row's new-window button.
@@ -647,6 +653,7 @@ impl Default for Overlay {
             no_sources: false,
             modal_open: false,
             capture_problem: None,
+            picture_stopped: false,
             notice: None,
             hold_progress: None,
             bar_pinned: false,
@@ -983,6 +990,23 @@ impl Overlay {
         self.capture_problem.as_deref()
     }
 
+    /// Mark the picture on screen as no longer live (a lost capture card, or
+    /// no source): it is dimmed until the next picture. Pushed by the capture
+    /// thread. No fade and no timer — the dim is a hard step, so this never
+    /// drives repaints on its own; the caller repaints once when it sets it.
+    pub fn set_picture_stopped(&mut self, stopped: bool) {
+        if self.picture_stopped != stopped {
+            self.picture_stopped = stopped;
+            self.state_generation += 1;
+        }
+    }
+
+    /// Whether the picture on screen is dimmed as no longer live.
+    #[cfg(test)]
+    pub(crate) fn picture_is_stopped(&self) -> bool {
+        self.picture_stopped
+    }
+
     /// Show a short centred notice (ticket 11) that disappears after
     /// [`NOTICE_TIMEOUT_MS`]. A newer notice replaces the current one.
     pub fn show_notice(&mut self, text: &str) {
@@ -1238,7 +1262,12 @@ impl Overlay {
         let now = Instant::now();
         let countdown = self.hold_progress.and_then(|hold| Some((hold.countdown(now)?, hold.color())));
         let centre_taken = countdown.is_some() || self.notice_visible_at(now);
-        self.render_error_overlay(&p, viewport, !centre_taken);
+        // T5e row J: while the capture-problem line owns the middle, the device
+        // monitor's text is held back — its dim and red border stay. The capture
+        // problem is not drawn while "No sources" wins the middle, so the
+        // monitor's text is only held back when the problem is actually shown.
+        let capture_problem_shown = self.capture_problem.is_some() && !self.no_sources;
+        self.render_error_overlay(&p, viewport, !centre_taken && !capture_problem_shown);
         if self.no_sources && !centre_taken {
             self.render_no_sources(&p, viewport);
         } else if !centre_taken {
@@ -1283,7 +1312,14 @@ impl Overlay {
     fn render_not_live_dim(&self, p: &egui::Painter, viewport: Rect) {
         // Alpha-driven rather than visibility-driven: the fade-out keeps
         // painting over the picture while the (now live) stream is revealed.
-        let alpha = not_live_dim_alpha(self.dim_fade, Instant::now());
+        // A stopped picture (lost capture card, or no source) is dimmed to the
+        // same single rectangle at full strength, so the network dim and the
+        // stopped dim together are never darker than one dim.
+        let alpha = if self.picture_stopped {
+            1.0
+        } else {
+            not_live_dim_alpha(self.dim_fade, Instant::now())
+        };
         if alpha > 0.0 {
             p.rect_filled(viewport, 0.0, with_alpha(NOT_LIVE_DIM, alpha));
         }
@@ -1296,8 +1332,14 @@ impl Overlay {
             return;
         }
 
-        // Dim the whole screen.
-        p.rect_filled(viewport, 0.0, Color32::from_black_alpha(128));
+        // Dim the whole screen — unless the picture is already stopped:
+        // the stopped picture is dimmed to the same single rectangle at
+        // full strength (see `render_not_live_dim`), and a second dim over
+        // it would make the picture darker than one dim until the message
+        // expires. The border and the text are unaffected.
+        if !self.picture_stopped {
+            p.rect_filled(viewport, 0.0, Color32::from_black_alpha(128));
+        }
         // Red border around the window edge.
         p.rect_stroke(
             viewport,
@@ -1344,12 +1386,24 @@ impl Overlay {
             return;
         };
         let s = ui_scale(viewport);
-        let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), COLOR_ERROR);
         let pad = 26.0 * s;
+        // T5e task 4: a long message (a capture card's own name, typed by the
+        // user) wraps instead of running off the screen. Wrap at 85% of the
+        // viewport width minus twice the padding, so the whole panel stays
+        // within 85% of the window; lines are centred.
+        let wrap_width = viewport.width() * 0.85 - 2.0 * pad;
+        let font = FontId::proportional(35.0 * s);
+        let mut job = egui::text::LayoutJob::simple(text.to_string(), font, COLOR_ERROR, wrap_width);
+        job.halign = egui::Align::Center;
+        let galley = p.ctx().fonts_mut(|f| f.layout_job(job));
         let center = viewport.center();
         let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
-        p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
+        // A centred galley's rect is centred around x = 0, so its draw position
+        // is not `center - size / 2`: the galley is already centred
+        // horizontally. Draw it at the horizontal centre, vertically centred.
+        let galley_pos = egui::pos2(center.x, center.y - galley.size().y / 2.0);
+        p.galley(galley_pos, galley, COLOR_ERROR);
     }
 
     /// The hint text for the centred password request (plan E1/E2), built
@@ -2104,9 +2158,18 @@ mod tests {
     }
 
     /// Walks the shape tree collecting text galleys.
+    ///
+    /// The position recorded is the galley's real top-left on screen, not the
+    /// draw origin: a centred galley (`LayoutJob::halign = Align::Center`, as
+    /// the wrapped capture-problem line uses) has its rect centred around
+    /// x = 0, so `pos` is the horizontal centre, not the left edge. Adding the
+    /// galley rect's min makes `pos + size / 2` the true centre for both left
+    /// and centred galleys.
     fn collect_shape(shape: &Shape, out: &mut Vec<(String, Pos2, Vec2)>) {
         match shape {
-            Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos, t.galley.size())),
+            Shape::Text(t) => {
+                out.push((t.galley.text().to_string(), t.pos + t.galley.rect.min.to_vec2(), t.galley.size()))
+            }
             Shape::Vec(shapes) => {
                 for s in shapes {
                     collect_shape(s, out);
@@ -2302,6 +2365,81 @@ mod tests {
         assert_eq!(overlay.capture_problem(), None);
         let (_, texts) = rendered_bar(&overlay);
         assert!(!joined(&texts).contains("in use in another"));
+    }
+
+    // T5e row J: while the capture-problem line owns the middle, the device
+    // monitor's "DEVICE DISCONNECTED" text is held back — its dim and red
+    // border stay. The capture problem is not drawn while "No sources" wins
+    // the middle, so there the monitor's text is still shown.
+    #[test]
+    fn capture_problem_holds_back_the_device_monitor_text() {
+        let mut overlay = Overlay::default();
+        overlay.set_error_state(ErrorState::Disconnected);
+        overlay.set_capture_problem(Some("Cam Link 4K is not connected — plug it in, then choose it again".to_string()));
+        let texts = joined(&rendered_texts(&overlay));
+        assert!(texts.contains("is not connected"), "the capture problem is drawn: {texts}");
+        assert!(!texts.contains("DEVICE DISCONNECTED"), "the monitor text is held back: {texts}");
+
+        // Problem cleared: the monitor's text is drawn again.
+        overlay.set_capture_problem(None);
+        let texts = joined(&rendered_texts(&overlay));
+        assert!(texts.contains("DEVICE DISCONNECTED"), "the monitor text returns: {texts}");
+    }
+
+    #[test]
+    fn device_monitor_text_stays_when_no_sources_wins_the_middle() {
+        let mut overlay = Overlay::default();
+        overlay.set_no_sources(true);
+        overlay.set_error_state(ErrorState::Disconnected);
+        // A capture problem is set but "No sources" is drawn instead, so the
+        // monitor's text must not be held back.
+        overlay.set_capture_problem(Some("Cam Link 4K is not connected — plug it in, then choose it again".to_string()));
+        let texts = joined(&rendered_texts(&overlay));
+        assert!(texts.contains("No sources"), "the no-sources hint is drawn: {texts}");
+        assert!(texts.contains("DEVICE DISCONNECTED"), "the monitor text is not held back: {texts}");
+    }
+
+    // T5e task 4: a long capture-problem message wraps so the whole panel
+    // stays within 85% of the window, and the text stays readable.
+    #[test]
+    fn capture_problem_message_wraps_inside_the_viewport() {
+        let message =
+            "A capture card with a really long name that somebody typed in is not connected — plug it in, then choose it again";
+        for (w, h) in [(1280.0, 720.0), (640.0, 360.0)] {
+            let mut overlay = Overlay::default();
+            overlay.set_capture_problem(Some(message.to_string()));
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                time: Some(0.0),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                overlay.render(ui.ctx());
+            });
+            let mut panels: Vec<Rect> = Vec::new();
+            let mut galley: Option<std::sync::Arc<egui::Galley>> = None;
+            fn collect(shape: &Shape, panels: &mut Vec<Rect>, galley: &mut Option<std::sync::Arc<egui::Galley>>) {
+                match shape {
+                    Shape::Vec(list) => list.iter().for_each(|s| collect(s, panels, galley)),
+                    Shape::Rect(r) if r.fill == OVERLAY_PANEL_FILL => panels.push(r.rect),
+                    Shape::Text(t) if t.galley.text().contains("is not connected") => {
+                        *galley = Some(t.galley.clone());
+                    }
+                    _ => {}
+                }
+            }
+            for clipped in &out.shapes {
+                collect(&clipped.shape, &mut panels, &mut galley);
+            }
+            let panel = panels.first().copied().expect("the problem panel is drawn");
+            assert!(panel.width() <= 0.85 * w + 1.0, "panel {panel:?} is wider than 85% of {w}");
+            assert!(panel.min.x >= 0.0 && panel.max.x <= w, "panel {panel:?} leaves the viewport");
+            let galley = galley.expect("the message is drawn");
+            let s = ui_scale(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h)));
+            let font_size = galley.job.sections[0].format.font_id.size;
+            assert!(font_size >= 15.0 * s, "font {font_size} is smaller than 15 * {s}");
+        }
     }
 
     // Ticket 11: the transient notice is drawn centred, shows until its
@@ -3297,6 +3435,139 @@ mod tests {
         overlay.backdate_network_animations(Duration::from_millis(DIM_FADE_OUT_MS + 100));
         assert!(!overlay.needs_repaint(), "a settled live state must not burn frames");
         assert_eq!(not_live_dim_alpha(overlay.dim_fade, Instant::now()), 0.0);
+    }
+
+    // --- T5e: a lost picture is dimmed until the next picture ---
+
+    /// Renders `overlay` at 1920x1080 and counts the full-screen not-live dim
+    /// rectangles. The dim is the only shape painted with [`NOT_LIVE_DIM`].
+    fn dim_rect_count(overlay: &Overlay) -> usize {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            overlay.render(ui.ctx());
+        });
+        fn count(shape: &Shape) -> usize {
+            match shape {
+                Shape::Vec(list) => list.iter().map(count).sum(),
+                s => usize::from(matches!(s, Shape::Rect(r) if r.fill == NOT_LIVE_DIM)),
+            }
+        }
+        out.shapes.iter().map(|c| count(&c.shape)).sum()
+    }
+
+    #[test]
+    fn picture_stopped_dims_exactly_once() {
+        let mut overlay = Overlay::default();
+        assert_eq!(dim_rect_count(&overlay), 0, "no dim before the picture stops");
+        overlay.set_picture_stopped(true);
+        assert_eq!(dim_rect_count(&overlay), 1, "a stopped picture is dimmed exactly once");
+    }
+
+    #[test]
+    fn picture_stopped_dim_is_not_doubled_by_the_network_dim() {
+        let mut overlay = Overlay::default();
+        overlay.set_network_status(Some(NetworkFeedStatus::Connecting));
+        // Settle the network dim so both dims would be at full strength.
+        overlay.backdate_network_animations(Duration::from_secs(1));
+        overlay.set_picture_stopped(true);
+        assert_eq!(
+            dim_rect_count(&overlay),
+            1,
+            "the stopped dim and the network dim must be one rectangle, never darker than one dim"
+        );
+    }
+
+    /// Renders `overlay` at 1920x1080 and returns how many full-screen dim
+    /// rectangles of any strength it paints, and whether the red error border
+    /// is drawn. A dim is a filled rectangle covering the whole viewport; the
+    /// red border is the only stroke painted with [`COLOR_ERROR`].
+    fn error_dims_and_border(overlay: &Overlay) -> (usize, bool) {
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(viewport),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            overlay.render(ui.ctx());
+        });
+        fn covers(rect: Rect, viewport: Rect) -> bool {
+            let d_min = rect.min - viewport.min;
+            let d_max = rect.max - viewport.max;
+            d_min.x.abs() < 0.5
+                && d_min.y.abs() < 0.5
+                && d_max.x.abs() < 0.5
+                && d_max.y.abs() < 0.5
+        }
+        fn scan(shape: &Shape, viewport: Rect) -> (usize, bool) {
+            match shape {
+                Shape::Vec(list) => {
+                    list.iter().fold((0, false), |acc, s| {
+                        let (dims, border) = scan(s, viewport);
+                        (acc.0 + dims, acc.1 || border)
+                    })
+                }
+                Shape::Rect(r) => (
+                    usize::from(r.fill.a() > 0 && covers(r.rect, viewport)),
+                    r.stroke.color == COLOR_ERROR,
+                ),
+                _ => (0, false),
+            }
+        }
+        out.shapes
+            .iter()
+            .map(|c| scan(&c.shape, viewport))
+            .fold((0, false), |acc, s| (acc.0 + s.0, acc.1 || s.1))
+    }
+
+    /// A11: the error's own dim is not painted over a stopped picture — the
+    /// stopped picture is already dimmed. The red border stays. Without the
+    /// stopped picture the error paints its own dim.
+    #[test]
+    fn the_error_dim_is_not_painted_over_a_stopped_picture() {
+        let mut overlay = Overlay::default();
+        overlay.set_error_state(ErrorState::Disconnected);
+        overlay.set_picture_stopped(true);
+        let (dims, border) = error_dims_and_border(&overlay);
+        assert_eq!(
+            dims, 1,
+            "a stopped picture is already dimmed: exactly one full-screen dim of any strength"
+        );
+        assert!(border, "the red border is still there");
+
+        let mut overlay = Overlay::default();
+        overlay.set_error_state(ErrorState::Disconnected);
+        let (dims, border) = error_dims_and_border(&overlay);
+        assert_eq!(dims, 1, "without a stopped picture the error's own dim is painted");
+        assert!(border);
+    }
+
+    #[test]
+    fn picture_stopped_clears_the_dim() {
+        let mut overlay = Overlay::default();
+        overlay.set_picture_stopped(true);
+        assert_eq!(dim_rect_count(&overlay), 1);
+        overlay.set_picture_stopped(false);
+        assert_eq!(dim_rect_count(&overlay), 0, "the next picture removes the dim");
+    }
+
+    #[test]
+    fn picture_stopped_does_not_force_repaints_or_redundant_generations() {
+        let mut overlay = Overlay::default();
+        assert!(!overlay.needs_repaint());
+        let generation = overlay.state_generation;
+        overlay.set_picture_stopped(true);
+        assert!(!overlay.needs_repaint(), "the dim has no fade: it must not drive repaints");
+        assert!(overlay.state_generation > generation, "a change must bump the generation");
+        let generation = overlay.state_generation;
+        overlay.set_picture_stopped(true);
+        assert_eq!(overlay.state_generation, generation, "the same value must not bump it");
     }
 
     #[test]

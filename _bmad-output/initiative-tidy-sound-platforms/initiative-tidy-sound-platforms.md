@@ -62,6 +62,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T5c | `fix/control-and-fps` | 4.8 to 4.12 | Holding Right Ctrl is one press; the pointer comes back after a source switch and after the settings close; `--benchmark` errors have their text; the frame rate can be switched on |
 | T5b | `refactor/fewer-tests` | 4.6 | The owner has seen the list, the agreed tests are gone, and no behaviour lost its only test |
 | T5d | `fix/review-of-t3-t4-t5c` | 4.13 to 4.15 | The riskiest merged parts had BMad's thorough review; real findings are fixed or in `deferred-work.md`; Shift+Tab goes to the previous source; one slow frame does not switch off the frame-rate limit |
+| T5e | `fix/lost-capture-card` | 4.16 | A lost capture card shows a message, every source can still be chosen, and the card can be chosen again without a restart |
 | T6 | `chore/tidy-repository` | 1.4 (Incus row only), 2.1 to 2.6, 2.8 | Crates are in `crates/`, leftovers are gone, all three systems build |
 | T6b | `refactor/source-folders` | 2.7 | The sources of `windowing` and `cli_interface` are in folders, one level deep; same tests, same behaviour |
 | T7 | `chore/update-libraries` | 3.1 to 3.7 | Everything but the drawing library is current |
@@ -81,6 +82,8 @@ No thread yet: 6.4 (last, needs a card on a real PC).
 2. Stay inside your row. Anything else you find goes to `deferred-work.md`.
 3. Build with BMad: `bmad-build` writes the plan for the thread's items and drives the work. From T3 on (owner, 2026-12-26), Qwen at **medium** thinking explores the code and drafts that plan; the thread's own agent checks the draft against the code at the risky places instead of reading everything itself. This saves the owner's Opus usage.
 4. Give Qwen (Pi) as much of the building as possible, at **low** thinking: one behaviour per item, at most 2-3 files and about 200 lines, at most 3 items per task; pure moves may be larger. Name exact places in the brief. Check the diff and the tests after every task. Only one Qwen task may run at a time across all threads, so check that it is free first.
+   - **Qwen runs BMad itself** (owner, 2026-12-27). Every building task tells Qwen to load the skill `bmad-build-auto` (`.agents/skills/bmad-build-auto/SKILL.md`) and follow it, with route `oneshot` and review `none`: plan, build, check, commit locally. The brief is the intent: goal, places, limits, and the thread's plan file as context. `oneshot`, because Qwen must not start a second agent; `none`, because the thread reviews the whole branch at the end (rule 5).
+   - The skill wants a clean working tree, so commit first. Afterwards check that Qwen really followed it (a plan file with status `built`, a commit, the check's output), then the diff and the tests as before. Pure reading or drafting tasks need no build skill.
 5. When the work is finished, review the whole branch with BMad's own reviewers, not with a brief in your own words (owner, 2026-12-27; T1 to T5c did the latter). Run step 4 of `bmad-build` as a **thorough** review: the adversarial, edge-case and verification-gap lenses, each with its instruction file from `bmad-review/references/` or `bmad-build/review-prompts/`. Gemini Helium and Qwen (medium thinking) do the reading: every lens runs at least once and both models take part. Points to watch in this change are added to the lens, they do not replace it. Then follow BMad's triage: check each finding in the code, fix the real ones, and record the lenses, the verdicts and the reasons in the plan file.
    - Work without code changes (a list, a study) also uses BMad: `bmad-deep-recon` for research and `bmad-review` on the result before the owner sees it.
    - The "review done" report names the BMad skills used, the lenses and which model ran each. The planning thread does not agree to a push without that.
@@ -106,6 +109,12 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
 - 1.2 Owner on a Windows PC: zip on a computer without developer tools; VNC with a saved password; GameStream with sound; SPICE; RDP; restart from the settings.
 - 1.3 Friend on an Apple-processor Mac: first start; VNC to another computer (macOS asks for network access); GameStream with sound; RDP; saved passwords after a restart.
 - 1.4 README table: Incus on Windows is "no", not "not tested". 5 lines. After the tests, the rest of the table.
+- 1.5 A real capture card on Linux, for 4.16 (T5e tested it only with a scripted card):
+  - Unplug it while its picture shows: the message names the card, the last picture is dimmed, the sound stops.
+  - While it is lost: the log stays quiet and the processor use low; another source can be chosen; a second copy of Pouncelot can open the card once it is plugged in again.
+  - Plug it in and choose it again: picture and sound come back, and the sound is the card's own, never a microphone. Also with `audio_input_device` set by hand.
+  - Choose it again while it is still away: the message comes again.
+  - Pull only the card's HDMI cable: that is not a lost card.
 
 ## Step 2: Tidy the repository
 
@@ -168,6 +177,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 4.15 Bug found by T5b, by reading: after one frame that takes longer than the frame interval, `frame_accumulator` (`cli_interface/src/capture_loop.rs`) is never spent, so the limit stays off until the source changes or an error resets it. Move the calculation into a function of its own, with tests on the real code, the first of which fails; then the fix. (Owner, 2026-12-27.) **Done 2026-12-27.**
   - Decided by the owner on 2026-12-27, because a limit that works again would hold back a faster source: a source's own rate wins when it is higher than `pipeline.fps`. GameStream: its `fps`. Capture cards: `target_fps`, only if it is set. VNC, SPICE and RDP follow `pipeline.fps`. The limit is that of the source on screen.
   - Decided by the owner on 2026-12-27: a new source is saved without a `target_fps` ("Auto" in the settings) instead of 60, a rate nobody chose. Cards are still opened at 60. Sources already saved keep what they have.
+- 4.16 Found by T5d (O1 in `review-t3-t4-t5c.md`), by reading; owner's yes on 2026-12-27. Eleven read errors in a row, for example after a capture card is unplugged, end the capture thread for good: the last picture stays, there is no message, and no source can be chosen until a restart. New: the reason is shown, the thread goes on, every source can be chosen, and choosing the card again opens it. Built in T5e, before T6. **Done 2026-12-28.**
 
 ## Step 5: Sound
 

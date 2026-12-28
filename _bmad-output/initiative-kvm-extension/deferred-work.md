@@ -96,3 +96,12 @@
 - source_plan: `_bmad-output/plan-t5d-review-and-two-bugs.md`
   summary: Moving the mouse over a visible system pointer keeps the window redrawing for a second, though no pointer dot is drawn.
   evidence: Found by reading. `CursorDot::is_animating` (`windowing/src/cursor_dot.rs`) calls `should_show` with a hidden system pointer, so the event loop goes on redrawing until the fade would be over. Only extra work; it shows when no pictures arrive.
+- source_plan: `_bmad-output/plan-t5e-lost-capture-card.md`
+  summary: Closing the sound player after its device failed can hang, or leave the dead stream open.
+  evidence: Found by reading. `AudioPlaybackStream::stop` (`core_pipeline/src/audio.rs`) has the two faults that T5e removed from `AudioCaptureStream::stop`: it returns early when the error callback cleared `active`, and it holds that lock while the stream is dropped, which joins the thread that may wait for it. Left for step 5.
+- source_plan: `_bmad-output/plan-t5e-lost-capture-card.md`
+  summary: At start-up a capture card whose sound device is not found is given the default input, which can be a microphone.
+  evidence: Found by reading. `select_input_device` (`core_pipeline/src/audio.rs`) falls back on purpose; the search before it also accepts a device whose text only contains the card's number. A card that is plugged in after the start then plays that input when it is chosen. Only the restart after a lost card is strict.
+- source_plan: `_bmad-output/plan-t5e-lost-capture-card.md`
+  summary: A capture card whose sound could not start with Pouncelot has no sound until a restart, also when it is plugged in and chosen later.
+  evidence: Found by reading. `restart_capture` (`core_pipeline/src/audio.rs`) leaves a capture alone that never had a stream, and nothing else starts one after `AudioPipeline::start`. The strict restart could be used for it.

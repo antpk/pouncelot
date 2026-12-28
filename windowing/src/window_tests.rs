@@ -4635,6 +4635,25 @@ fn source_notice_follows_first_picture_and_switches() {
     assert!(!repaint(&mut wm));
 }
 
+// --- T5e: a lost picture is dimmed until the next picture ---
+
+#[test]
+fn picture_stopped_is_cleared_by_the_next_picture() {
+    let mut wm = wm_with_devices(1);
+    wm.overlay = Some(crate::overlay::Overlay::default());
+    wm.picture_stopped();
+    assert!(
+        wm.overlay.as_ref().expect("overlay").picture_is_stopped(),
+        "the command marks the picture as stopped"
+    );
+    let frame = crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new() };
+    wm.handle_frame(frame);
+    assert!(
+        !wm.overlay.as_ref().expect("overlay").picture_is_stopped(),
+        "the next picture clears the dim"
+    );
+}
+
 // --- dragging the window by the bar ---
 
 const EMPTY: egui::Pos2 = egui::pos2(300.0, 30.0);

@@ -418,6 +418,45 @@ fn not_live_network_feed_dims_the_picture() {
     );
 }
 
+/// T5e: when a capture card is lost the last picture stays on screen but is
+/// dimmed until the next picture arrives. Writes `lost-card.png` when
+/// `OVERLAY_SNAPSHOT_DIR` is set.
+#[test]
+fn lost_capture_card_dims_the_picture() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping lost-card dim GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+    // A pixel near the top-left corner: clear of the centred capture-problem
+    // panel, so it shows the dim over the bare picture.
+    let edge = |data: &[u8]| {
+        let i = ((100 * W2 + 100) * 4) as usize;
+        [data[i], data[i + 1], data[i + 2]]
+    };
+
+    let live = Overlay::default();
+    let live_px = edge(&render_scene(&device, &queue, &live, None, W2, H2));
+
+    let mut stopped = Overlay::default();
+    stopped.set_picture_stopped(true);
+    stopped.set_capture_problem(Some("Cam Link 4K is not connected — plug it in, then choose it again".to_string()));
+    let data = render_scene(&device, &queue, &stopped, None, W2, H2);
+    let dim_px = edge(&data);
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("lost-card.png"), &data, W2, H2);
+    }
+
+    assert_eq!(live_px, [BG[0], BG[1], BG[2]], "a live picture must not be dimmed");
+    assert!(
+        dim_px.iter().zip(live_px.iter()).all(|(d, l)| d < l),
+        "a lost card must dim the picture: live {live_px:?}, stopped {dim_px:?}"
+    );
+}
+
 /// Epic 8, story 1: the open settings panel (Display section, with a text
 /// field and a checkbox) is drawn centered over the video, and the video
 /// stays visible around it. Writes `settings-panel.png` when

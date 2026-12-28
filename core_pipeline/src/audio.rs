@@ -1,4 +1,6 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use log::{debug, error, info, warn};
@@ -718,6 +720,93 @@ fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, Au
     Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
 }
 
+/// Decide whether the device with ALSA id `device_id` and description name
+/// `description_name` is the capture card the user named as `wanted`.
+///
+/// Strict by design — a restart must never open the wrong device (e.g. the
+/// microphone that happens to be the default input) — so there are no
+/// substring matches at all:
+/// - the device's ALSA id equals `wanted` exactly;
+/// - `wanted` carries a card number (`plughw:3,0`, `hw:3,0`,
+///   `plughw:CARD=3,DEV=0`) and the id equals that card's named form, the
+///   same plugin prefix and device number with `CARD=<card 3's name>`,
+///   resolved through `card_name_for_index`;
+/// - `wanted` is not an ALSA name at all and equals the description's name
+///   (`DeviceDescription::name()`) exactly.
+///
+/// An empty `wanted` never matches. `card_name_for_index` maps a card index
+/// to its ALSA card name (in production [`get_card_name_for_index`]; tests
+/// pass a fake).
+fn alsa_device_matches(
+    device_id: &str,
+    description_name: &str,
+    wanted: &str,
+    card_name_for_index: impl Fn(i32) -> Option<String>,
+) -> bool {
+    if wanted.is_empty() {
+        return false;
+    }
+
+    // Exact id match: covers any exact pcm name, e.g. "plughw:CARD=UVC,DEV=0".
+    if device_id == wanted {
+        return true;
+    }
+
+    match parse_alsa_device_name(wanted) {
+        // Numeric card reference: "plughw:N,D"/"hw:N,D" parse to (N, "");
+        // "plughw:CARD=N,DEV=0" parses to (-1, "N") — a numeric card name.
+        Some((card_idx, card_name)) => {
+            let number = if card_idx >= 0 {
+                Some(card_idx)
+            } else {
+                card_name.parse::<i32>().ok()
+            };
+            match number.and_then(|idx| card_name_for_index(idx)) {
+                Some(name) => {
+                    // The sub-device stays the one that was asked for.
+                    let prefix = wanted.split(':').next().unwrap_or("");
+                    let dev = wanted.split(',').nth(1).unwrap_or("0").trim();
+                    let dev = dev.strip_prefix("DEV=").unwrap_or(dev);
+                    device_id == format!("{}:CARD={},DEV={}", prefix, name, dev)
+                }
+                // The card number is unknown (the card is not in
+                // /proc/asound/cards): nothing can be confirmed, so nothing
+                // matches — a restart is not a discovery.
+                None => false,
+            }
+        }
+        // Not an ALSA name: only an exact match on the description's name.
+        None => description_name == wanted,
+    }
+}
+
+/// Find the input device whose ALSA id or description name equals `name`
+/// exactly — no substring matches, no default-input fallback. Used only by
+/// [`AudioPipeline::restart_capture`]: a lost capture card must reopen its
+/// own sound device, never the default input (which may be the user's
+/// microphone).
+fn find_strict_input_device(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
+    for device in host.input_devices().map_err(|e| {
+        AudioError::NoCaptureDevice(format!("Failed to enumerate input devices: {}", e))
+    })? {
+        // A device whose id or description cannot be read simply cannot be
+        // confirmed to match; skip it rather than guess.
+        let id = device.id().map(|id| id.1).unwrap_or_default();
+        let description_name = device
+            .description()
+            .map(|desc| desc.name().to_string())
+            .unwrap_or_default();
+        if alsa_device_matches(&id, &description_name, name, get_card_name_for_index) {
+            return Ok(device);
+        }
+    }
+
+    Err(AudioError::NoCaptureDevice(format!(
+        "Device '{}' not found",
+        name
+    )))
+}
+
 fn find_output_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
     // First try exact substring match
     for device in host.output_devices().map_err(|_| AudioError::NoPlaybackDevice)? {
@@ -784,15 +873,88 @@ impl std::fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
+/// Minimal view of a running audio stream, so [`AudioCaptureStream::stop`]
+/// can be tested with a fake stream instead of a real sound device.
+/// Dropping the boxed stream closes it (for `cpal::Stream` this joins its
+/// worker thread, so it must never happen while a lock is held).
+trait RunningStream: Send {
+    fn pause(&self);
+}
+
+impl RunningStream for cpal::Stream {
+    fn pause(&self) {
+        // A paused-or-dead device can make pause() fail; nothing to do about it.
+        let _ = StreamTrait::pause(self);
+    }
+}
+
+/// A capture stream that does nothing, for [`AudioPipeline::add_test_capture`]:
+/// tests of other crates register it to see the capture loop stop and restart
+/// a card's sound without a sound device. Pausing does nothing; dropping the
+/// box closes it, like every stream.
+#[cfg(feature = "test-support")]
+struct TestCaptureStream;
+
+#[cfg(feature = "test-support")]
+impl RunningStream for TestCaptureStream {
+    fn pause(&self) {}
+}
+
+/// Throttling error handler for one capture stream's cpal error callback.
+///
+/// After a device is unplugged the ALSA backend calls the error callback in
+/// a tight loop. The first real error is logged once and marks the stream
+/// inactive; every further error is not logged and sleeps 100 ms holding no
+/// lock, so the loop neither floods the log nor burns CPU. Buffer underruns
+/// are harmless: they are logged at debug level and otherwise ignored.
+struct StreamErrorHandler {
+    card_name: String,
+    active: Arc<Mutex<bool>>,
+    /// True once the first real (non-underrun) error has been handled.
+    errored: AtomicBool,
+}
+
+impl StreamErrorHandler {
+    fn new(card_name: String, active: Arc<Mutex<bool>>) -> Self {
+        Self {
+            card_name,
+            active,
+            errored: AtomicBool::new(false),
+        }
+    }
+
+    fn on_error(&self, err: cpal::StreamError) {
+        if err == cpal::StreamError::BufferUnderrun {
+            debug!("[audio-capture {}] buffer underrun (harmless)", self.card_name);
+            return;
+        }
+
+        if self.errored.swap(true, Ordering::SeqCst) {
+            // Already reported: stay quiet and throttle the callback loop.
+            std::thread::sleep(Duration::from_millis(100));
+            return;
+        }
+
+        error!("[audio-capture {}] stream error: {}", self.card_name, err);
+        let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *a = false;
+    }
+}
+
 /// Audio Capture Stream (Story 10.2)
 pub struct AudioCaptureStream {
     card_name: String,
     input_device_name: Option<String>,
-    stream: Mutex<Option<cpal::Stream>>,
+    stream: Mutex<Option<Box<dyn RunningStream>>>,
     ring_buffer: Arc<RingBuffer>,
     active: Arc<Mutex<bool>>,
     /// Configured sample rate for this capture stream.
     config_sample_rate: u32,
+    /// True when [`AudioPipeline::stop_capture`] closed this capture's
+    /// stream because the card was lost. Cleared only when a restart
+    /// succeeds; on any restart error it stays set, so the next choice
+    /// retries instead of leaving the card silent forever.
+    stopped_pending_restart: bool,
 }
 
 impl AudioCaptureStream {
@@ -813,6 +975,7 @@ impl AudioCaptureStream {
             ring_buffer: Arc::new(RingBuffer::new(capacity)),
             active: Arc::new(Mutex::new(false)),
             config_sample_rate: sample_rate,
+            stopped_pending_restart: false,
         }
     }
 
@@ -845,6 +1008,15 @@ impl AudioCaptureStream {
 
         let host = cpal::default_host();
         let device = self.select_input_device(&host)?;
+        self.start_on_device(device)
+    }
+
+    /// Builds, plays and installs the capture stream on an already-chosen
+    /// device. Split out of [`Self::start`] so
+    /// [`AudioPipeline::restart_capture`] can start on the device its strict
+    /// search found, instead of [`Self::select_input_device`], which falls
+    /// back to the default input when the named device is missing.
+    fn start_on_device(&mut self, device: cpal::Device) -> Result<(), AudioError> {
         let sample_rate = self.config_sample_rate;
         let channels = self.detect_channels(&device)?;
 
@@ -852,9 +1024,11 @@ impl AudioCaptureStream {
 
         let ring_buffer = self.ring_buffer.clone();
         let card_name_1 = self.card_name.clone();
-        let card_name_2 = self.card_name.clone();
         // Share the active flag with the error callback for disconnect detection.
-        let active_err = Arc::clone(&self.active);
+        let error_handler = Arc::new(StreamErrorHandler::new(
+            self.card_name.clone(),
+            Arc::clone(&self.active),
+        ));
 
         let stream = device
             .build_input_stream(
@@ -869,9 +1043,7 @@ impl AudioCaptureStream {
                 move |err| {
                     // catch_unwind prevents callback panics from poisoning mutexes further
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        error!("[audio-capture {}] stream error: {}", card_name_2, err);
-                        let mut a = active_err.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        *a = false;
+                        error_handler.on_error(err);
                     }));
                 },
                 None,
@@ -881,7 +1053,7 @@ impl AudioCaptureStream {
         stream.play().map_err(AudioError::PlayStreamError)?;
 
         let mut s = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *s = Some(stream);
+        *s = Some(Box::new(stream));
         {
             let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *a = true;
@@ -896,19 +1068,40 @@ impl AudioCaptureStream {
     }
 
     pub fn stop(&mut self) -> Result<(), AudioError> {
-        let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !*a {
-            return Ok(());
-        }
+        // Take the stream out and release the guard at the end of this
+        // statement. The pause and the drop below then hold no lock: dropping
+        // a cpal stream joins its worker thread, and that thread may be
+        // inside the error callback waiting for the `active` lock — holding
+        // it here would deadlock. Closes the stream whether or not it is
+        // still marked active (an unplugged device makes the error callback
+        // clear `active` first).
+        let stream = self
+            .stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let had_stream = stream.is_some();
+        let was_active = match self.active.lock() {
+            Ok(g) => *g,
+            Err(_) => {
+                warn!("[audio-capture {}] active mutex poisoned — treating as inactive", self.card_name);
+                false
+            }
+        };
 
-        let stream = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         if let Some(s) = stream {
-            s.pause().ok();
+            s.pause();
             drop(s);
         }
 
-        *a = false;
-        info!("[audio-capture {}] stopped", self.card_name);
+        {
+            let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *a = false;
+        }
+
+        if had_stream || was_active {
+            info!("[audio-capture {}] stopped", self.card_name);
+        }
         Ok(())
     }
 
@@ -1108,7 +1301,7 @@ impl AudioPlaybackStream {
 
         let stream = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         if let Some(s) = stream {
-            s.pause().ok();
+            StreamTrait::pause(&s).ok();
             drop(s);
         }
 
@@ -1304,6 +1497,153 @@ impl AudioPipeline {
         Ok(())
     }
 
+    /// Close one registered capture's stream — the capture card's sound was
+    /// lost with the card. The capture remembers it was stopped this way, so
+    /// [`Self::restart_capture`] reopens it only when the card is chosen
+    /// again; if it was the active device, the pipeline forgets it, so a
+    /// later [`Self::set_active_device`] with the same name really switches.
+    /// An unknown name does nothing.
+    pub fn stop_capture(&mut self, name: &str) {
+        let Some(capture) = self.captures.get_mut(name) else {
+            return;
+        };
+        let had_stream = capture
+            .stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        let _ = capture.stop();
+        if had_stream {
+            capture.stopped_pending_restart = true;
+        }
+        if self.active_device.as_deref() == Some(name) {
+            self.active_device = None;
+        }
+    }
+
+    /// Restart one registered capture's sound after its card was lost and
+    /// chosen again.
+    ///
+    /// Does something only when [`Self::stop_capture`] closed its stream, or
+    /// its stream is still there but no longer active (it died by an error);
+    /// a running capture, and one that never had a stream, are left
+    /// untouched. The capture's own named input device must be findable —
+    /// the search is exact (see [`alsa_device_matches`]) and never falls
+    /// back to the default input, which may be the user's microphone. On any
+    /// error the capture stays marked stopped, so the next choice retries,
+    /// and no stream is left open. An unknown name does nothing.
+    pub fn restart_capture(&mut self, name: &str) -> Result<(), AudioError> {
+        self.restart_capture_inner(name, find_strict_input_device)
+    }
+
+    /// The body of [`Self::restart_capture`], with the device search taken
+    /// as a parameter so tests can pass a fake search and never touch a
+    /// sound device.
+    fn restart_capture_inner(
+        &mut self,
+        name: &str,
+        find_device: impl Fn(&cpal::Host, &str) -> Result<cpal::Device, AudioError>,
+    ) -> Result<(), AudioError> {
+        let Some(capture) = self.captures.get_mut(name) else {
+            return Ok(());
+        };
+
+        // Only a capture stopped by stop_capture, or one whose stream is
+        // still there but no longer active (it died by an error), is
+        // restarted. A running capture, and one that never had a stream,
+        // stay untouched.
+        let stream_present = capture
+            .stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if !capture.stopped_pending_restart && !(stream_present && !capture.is_active()) {
+            return Ok(());
+        }
+
+        // From here on every error path keeps the flag set, so the next
+        // choice retries instead of leaving the card silent forever.
+        capture.stopped_pending_restart = true;
+
+        // Close what is left before searching: a stream that died by an
+        // error is still installed, and no stream may be left open on any
+        // exit path.
+        let _ = capture.stop();
+
+        // A restart must use the card's own sound device. Without a named
+        // input device there is nothing to search for — fail before any
+        // device search rather than fall back to the default input.
+        let device_name = match capture.input_device_name.as_ref() {
+            Some(device_name) => device_name.clone(),
+            None => {
+                return Err(AudioError::NoCaptureDevice(format!(
+                    "Capture '{}' has no input device name configured",
+                    name
+                )));
+            }
+        };
+
+        let host = cpal::default_host();
+        let device = find_device(&host, &device_name)?;
+        capture.start_on_device(device)?;
+
+        capture.stopped_pending_restart = false;
+        info!("[audio-pipeline] restarted capture '{}'", name);
+        Ok(())
+    }
+
+    /// Registers (or replaces) the capture `name` with a stream that does
+    /// nothing and with no input device name, and sets its active flag as
+    /// given. For tests of other crates only (feature `test-support`): the
+    /// capture loop's tests register it under a card's name, then lose the
+    /// card and choose it again, and watch [`Self::has_capture_stream`] go
+    /// from `true` to `false` — the loop's [`Self::stop_capture`] and
+    /// [`Self::restart_capture`] at work. `active = false` marks a dead
+    /// stream, like a card whose error callback has already fired. Neither
+    /// function touches a sound device.
+    #[cfg(feature = "test-support")]
+    pub fn add_test_capture(&mut self, name: &str, active: bool) {
+        let mut capture = AudioCaptureStream::new(
+            name.to_string(),
+            None,
+            self.config.sample_rate,
+            self.config.channels,
+            self.config.capture_latency_ms,
+        );
+        {
+            let mut stream = capture
+                .stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *stream = Some(Box::new(TestCaptureStream));
+        }
+        {
+            let mut active_flag = capture
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *active_flag = active;
+        }
+        self.captures.insert(name.to_string(), capture);
+    }
+
+    /// Whether the capture `name` holds a stream. For tests of other crates
+    /// only (feature `test-support`): false once [`Self::stop_capture`] or a
+    /// [`Self::restart_capture`] has closed it. Touches no sound device.
+    #[cfg(feature = "test-support")]
+    pub fn has_capture_stream(&self, name: &str) -> bool {
+        self.captures
+            .get(name)
+            .map(|capture| {
+                capture
+                    .stream
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some()
+            })
+            .unwrap_or(false)
+    }
+
     pub fn stop(&mut self) {
         for capture in self.captures.values_mut() {
             let _ = capture.stop();
@@ -1343,6 +1683,7 @@ impl AudioPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn ring_buffer_new_is_empty() {
@@ -1548,5 +1889,470 @@ mod tests {
 
         // The capture stream's ring wins over the colliding external source.
         assert!(Arc::ptr_eq(&playback_ring(&pipeline), &capture_ring));
+    }
+
+    // ============================================================
+    // AudioCaptureStream error handling and stop() (task 5, first half)
+    // No sound device: a fake RunningStream is installed directly.
+    // ============================================================
+
+    /// Fake stream that records whether it was dropped and how often it was
+    /// paused. `on_drop` runs inside `Drop`, mirroring a cpal stream whose
+    /// worker thread calls the error callback while the stream is being
+    /// dropped.
+    struct FakeStream {
+        dropped: Arc<AtomicBool>,
+        pauses: Arc<AtomicUsize>,
+        on_drop: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl FakeStream {
+        fn new() -> (Self, Arc<AtomicBool>, Arc<AtomicUsize>) {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let pauses = Arc::new(AtomicUsize::new(0));
+            let stream = FakeStream {
+                dropped: Arc::clone(&dropped),
+                pauses: Arc::clone(&pauses),
+                on_drop: None,
+            };
+            (stream, dropped, pauses)
+        }
+    }
+
+    impl RunningStream for FakeStream {
+        fn pause(&self) {
+            self.pauses.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for FakeStream {
+        fn drop(&mut self) {
+            if let Some(f) = &self.on_drop {
+                f();
+            }
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Build a capture stream with a fake stream installed and `active` set
+    /// to `initial_active`, without touching any cpal host. Returns the
+    /// capture and the shared `active` flag so tests can wire a real
+    /// `StreamErrorHandler` to the same mutex the capture uses.
+    fn capture_with_fake_stream(
+        stream: Box<dyn RunningStream>,
+        initial_active: bool,
+    ) -> (AudioCaptureStream, Arc<Mutex<bool>>) {
+        let capture = AudioCaptureStream::new("fake-card".to_string(), None, 48_000, 2, 20);
+        *capture.stream.lock().expect("stream lock") = Some(stream);
+        let active = Arc::clone(&capture.active);
+        *active.lock().expect("active lock") = initial_active;
+        (capture, active)
+    }
+
+    #[test]
+    fn stop_closes_the_stream_after_an_error_cleared_active() {
+        // An unplugged device makes the error callback set `active` to false
+        // before anyone calls stop(). stop() must still close the stream.
+        let (fake, dropped, pauses) = FakeStream::new();
+        let (mut capture, active) = capture_with_fake_stream(Box::new(fake), true);
+        let handler = StreamErrorHandler::new("fake-card".to_string(), Arc::clone(&active));
+
+        // Simulate the callback having already fired: active is false, the
+        // stream is still installed.
+        handler.on_error(cpal::StreamError::DeviceNotAvailable);
+        assert!(!capture.is_active());
+
+        capture.stop().expect("stop must succeed");
+        assert!(dropped.load(Ordering::SeqCst), "stop() must drop the dead stream");
+        assert_eq!(pauses.load(Ordering::SeqCst), 1, "stop() must pause before dropping");
+    }
+
+    #[test]
+    fn stop_does_not_deadlock_when_drop_runs_the_error_callback() {
+        // Dropping a cpal stream joins its worker thread, which may sit in
+        // the error callback waiting for the `active` lock. stop() must hold
+        // no lock while dropping. Run stop() on its own thread and give up
+        // after 5 s so a deadlock fails the test instead of hanging it.
+        let (mut fake, _dropped, _pauses) = FakeStream::new();
+
+        // Build the capture first so the handler shares its `active` mutex.
+        let (mut capture, active) =
+            capture_with_fake_stream(Box::new(FakeStream::new().0), true);
+        let handler = Arc::new(StreamErrorHandler::new(
+            "fake-card".to_string(),
+            Arc::clone(&active),
+        ));
+
+        let drop_handler = Arc::clone(&handler);
+        fake.on_drop = Some(Arc::new(move || {
+            // Mirrors cpal teardown: the worker thread runs the error
+            // callback, which takes the `active` lock. If stop() held that
+            // lock across the drop, this join would hang forever.
+            let inner = Arc::clone(&drop_handler);
+            std::thread::spawn(move || {
+                inner.on_error(cpal::StreamError::DeviceNotAvailable);
+            })
+            .join()
+            .expect("error-callback thread must not deadlock");
+        }));
+        *capture.stream.lock().expect("stream lock") = Some(Box::new(fake));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = capture.stop();
+            let _ = tx.send(result.is_ok());
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(true) => {}
+            Ok(false) => panic!("stop() returned an error"),
+            Err(_) => panic!("stop() deadlocked (timed out after 5 s)"),
+        }
+        // `active` is the same Arc the stopped capture used.
+        assert!(!*active.lock().expect("active lock"));
+    }
+
+    #[test]
+    fn first_error_deactivates_and_later_errors_throttle() {
+        let active = Arc::new(Mutex::new(true));
+        let handler = StreamErrorHandler::new("fake-card".to_string(), Arc::clone(&active));
+
+        // First real error: logged once, sets active to false.
+        handler.on_error(cpal::StreamError::DeviceNotAvailable);
+        assert!(!*active.lock().expect("active lock"));
+
+        // Second real error: no lock taken while it waits at least 100 ms.
+        let start = std::time::Instant::now();
+        handler.on_error(cpal::StreamError::DeviceNotAvailable);
+        assert!(
+            start.elapsed() >= Duration::from_millis(100),
+            "further errors must sleep ~100 ms, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn underrun_error_is_harmless_and_does_not_wait() {
+        let active = Arc::new(Mutex::new(true));
+        let handler = StreamErrorHandler::new("fake-card".to_string(), Arc::clone(&active));
+
+        let start = std::time::Instant::now();
+        handler.on_error(cpal::StreamError::BufferUnderrun);
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(*active.lock().expect("active lock"), "underrun must not deactivate");
+
+        // An underrun after a real error must not consume the throttle slot.
+        handler.on_error(cpal::StreamError::DeviceNotAvailable);
+        assert!(!*active.lock().expect("active lock"));
+        let start = std::time::Instant::now();
+        handler.on_error(cpal::StreamError::BufferUnderrun);
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn stop_twice_is_fine() {
+        let (fake, dropped, _) = FakeStream::new();
+        let (mut capture, _active) = capture_with_fake_stream(Box::new(fake), true);
+
+        capture.stop().expect("first stop");
+        assert!(dropped.load(Ordering::SeqCst));
+        capture.stop().expect("second stop must be a no-op");
+    }
+
+    // ============================================================
+    // AudioPipeline::stop_capture / restart_capture (task 5, second half)
+    // No sound device: the restart's device search is injected, and the
+    // captures carry fake streams.
+    // ============================================================
+
+    /// Build a pipeline (with playback installed) whose single capture `name`
+    /// has a fake stream installed and running. Returns the pipeline and the
+    /// fake stream's drop flag. No cpal host is touched.
+    fn pipeline_with_fake_capture(
+        name: &str,
+        input_device: Option<String>,
+    ) -> (AudioPipeline, Arc<AtomicBool>) {
+        let mut pipeline = pipeline_with_playback();
+        pipeline
+            .add_capture(name, input_device)
+            .expect("capture add");
+        let (fake, dropped, _pauses) = FakeStream::new();
+        let capture = pipeline.captures.get_mut(name).expect("capture installed");
+        *capture.stream.lock().expect("stream lock") = Some(Box::new(fake));
+        *capture.active.lock().expect("active lock") = true;
+        (pipeline, dropped)
+    }
+
+    /// A device search that counts its calls and always fails: a cpal
+    /// `Device` cannot be faked, so these tests exercise every restart path
+    /// up to (but not including) the successful start.
+    fn counting_failing_search(
+        counter: &Arc<AtomicUsize>,
+    ) -> impl Fn(&cpal::Host, &str) -> Result<cpal::Device, AudioError> {
+        let counter = Arc::clone(counter);
+        move |_host: &cpal::Host, name: &str| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
+        }
+    }
+
+    #[test]
+    fn stop_capture_closes_the_stream_and_clears_only_its_own_active_device() {
+        let (mut pipeline, dropped) =
+            pipeline_with_fake_capture("card-a", Some("plughw:3,0".to_string()));
+        // A second capture with its own fake stream, to check that stopping
+        // one name leaves everything else alone.
+        pipeline.add_capture("card-b", None).expect("capture add");
+        let (fake_b, dropped_b, _) = FakeStream::new();
+        let cap_b = pipeline.captures.get_mut("card-b").expect("card-b");
+        *cap_b.stream.lock().expect("stream lock") = Some(Box::new(fake_b));
+        *cap_b.active.lock().expect("active lock") = true;
+
+        pipeline.set_active_device("card-b").expect("activate card-b");
+        pipeline.stop_capture("card-a");
+
+        // card-a's stream is closed and remembered as stopped.
+        assert!(dropped.load(Ordering::SeqCst), "stop_capture must close the stream");
+        assert!(pipeline.captures["card-a"].stopped_pending_restart);
+        // The active device was card-b, not card-a: it stays, and card-b is
+        // untouched.
+        assert_eq!(pipeline.active_device_name(), Some("card-b"));
+        assert!(!dropped_b.load(Ordering::SeqCst));
+        assert!(!pipeline.captures["card-b"].stopped_pending_restart);
+
+        // Stopping the active capture clears the active device, so a later
+        // set_active_device with the same name really switches.
+        pipeline.stop_capture("card-b");
+        assert!(dropped_b.load(Ordering::SeqCst));
+        assert!(pipeline.captures["card-b"].stopped_pending_restart);
+        assert_eq!(pipeline.active_device_name(), None);
+        pipeline
+            .set_active_device("card-b")
+            .expect("re-activating the cleared name must work");
+
+        // An unknown name does nothing at all.
+        pipeline.stop_capture("missing");
+        assert_eq!(pipeline.active_device_name(), Some("card-b"));
+    }
+
+    #[test]
+    fn restart_after_stop_capture_searches_again_while_the_device_is_missing() {
+        let (mut pipeline, dropped) =
+            pipeline_with_fake_capture("card", Some("plughw:3,0".to_string()));
+        pipeline.stop_capture("card");
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let search = counting_failing_search(&searches);
+
+        let err = pipeline
+            .restart_capture_inner("card", &search)
+            .expect_err("a missing device must fail the restart");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(searches.load(Ordering::SeqCst), 1, "the search must run once");
+        // No stream left open, and the flag stays set so the next choice
+        // retries.
+        assert!(pipeline.captures["card"]
+            .stream
+            .lock()
+            .expect("stream lock")
+            .is_none());
+        assert!(pipeline.captures["card"].stopped_pending_restart);
+
+        // A second restart searches again — the failed restart is retried,
+        // not forgotten.
+        let err = pipeline
+            .restart_capture_inner("card", &search)
+            .expect_err("still missing");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+
+        // An unknown name is a no-op, never an error.
+        pipeline
+            .restart_capture_inner("missing", &search)
+            .expect("unknown name must be Ok");
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn restart_without_a_device_name_fails_before_any_search() {
+        let (mut pipeline, dropped) = pipeline_with_fake_capture("card", None);
+        pipeline.stop_capture("card");
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let search = counting_failing_search(&searches);
+
+        let err = pipeline
+            .restart_capture_inner("card", &search)
+            .expect_err("a capture without a named device must not start");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(
+            searches.load(Ordering::SeqCst),
+            0,
+            "the device search must never run"
+        );
+        assert!(dropped.load(Ordering::SeqCst), "the old stream was closed");
+    }
+
+    #[test]
+    fn restart_leaves_a_running_capture_and_a_streamless_capture_untouched() {
+        // The helper installs a running capture: stream present and active.
+        let (mut pipeline, dropped) =
+            pipeline_with_fake_capture("card", Some("plughw:3,0".to_string()));
+        // And one that was added but never started: no stream, no flag.
+        pipeline
+            .add_capture("never-started", Some("plughw:4,0".to_string()))
+            .expect("capture add");
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let search = counting_failing_search(&searches);
+
+        pipeline
+            .restart_capture_inner("card", &search)
+            .expect("a running capture must be left alone");
+        assert_eq!(searches.load(Ordering::SeqCst), 0);
+        assert!(!dropped.load(Ordering::SeqCst), "the running stream stays");
+
+        pipeline
+            .restart_capture_inner("never-started", &search)
+            .expect("a capture that never had a stream must be left alone");
+        assert_eq!(searches.load(Ordering::SeqCst), 0);
+        assert!(!pipeline.captures["never-started"].stopped_pending_restart);
+    }
+
+    #[test]
+    fn restart_replaces_a_stream_that_died_by_an_error() {
+        // A stream that died by an error is still installed but no longer
+        // active: the restart must drop the old stream and search.
+        let (mut pipeline, dropped) =
+            pipeline_with_fake_capture("card", Some("plughw:3,0".to_string()));
+        {
+            let capture = pipeline.captures.get_mut("card").expect("card");
+            *capture.active.lock().expect("active lock") = false;
+        }
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let search = counting_failing_search(&searches);
+
+        let err = pipeline
+            .restart_capture_inner("card", &search)
+            .expect_err("the search fails in this test");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(searches.load(Ordering::SeqCst), 1, "the search must run");
+        assert!(dropped.load(Ordering::SeqCst), "the dead stream must be dropped");
+        // The flag was set on the way in and kept on the error path.
+        assert!(pipeline.captures["card"].stopped_pending_restart);
+    }
+
+    #[test]
+    fn alsa_device_matches_is_exact_only() {
+        // Card lookup used by these cases: card 3 is "UVC", card 5 is
+        // "Camera"; every other index is unknown.
+        let lookup = |idx: i32| -> Option<String> {
+            match idx {
+                3 => Some("UVC".to_string()),
+                5 => Some("Camera".to_string()),
+                _ => None,
+            }
+        };
+
+        // 1. Equal id.
+        assert!(alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:CARD=UVC,DEV=0",
+            &lookup
+        ));
+        // The same id with a different wanted name does not match by id.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:CARD=OTHER,DEV=0",
+            &lookup
+        ));
+
+        // 2. Card number translated through the lookup, for all three forms.
+        assert!(alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:3,0",
+            &lookup
+        ));
+        assert!(alsa_device_matches(
+            "hw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "hw:3,0",
+            &lookup
+        ));
+        assert!(alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:CARD=3,DEV=0",
+            &lookup
+        ));
+        // The device number counts too.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:3,1",
+            &lookup
+        ));
+        assert!(alsa_device_matches(
+            "plughw:CARD=UVC,DEV=1",
+            "UVC Capture",
+            "plughw:CARD=3,DEV=1",
+            &lookup
+        ));
+        // A different card number does not match.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:5,0",
+            &lookup
+        ));
+
+        // 3. Card number unknown: nothing matches.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:9,0",
+            &lookup
+        ));
+
+        // 4. A description that merely contains the digit or part of the
+        //    name does NOT match.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC3,DEV=0",
+            "UVC3 Capture",
+            "plughw:3,0",
+            &lookup
+        ));
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture 1080p",
+            "UVC",
+            &lookup
+        ));
+        assert!(!alsa_device_matches(
+            "plughw:CARD=HD50,DEV=0",
+            "HD50 WebCam",
+            "plughw:5,0",
+            &lookup
+        ));
+
+        // 5. Plain (non-ALSA) wanted name: exact description-name match.
+        assert!(alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "UVC Capture",
+            &lookup
+        ));
+
+        // 6. An empty wanted name never matches.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "",
+            &lookup
+        ));
     }
 }
