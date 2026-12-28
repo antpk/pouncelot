@@ -889,6 +889,11 @@ mod cards {
     const STOPPED_WORKING: &str = "card stopped working — plug it in again, or choose it again";
     /// The message for a card that cannot be opened for another reason.
     const CANT_OPEN: &str = "Can't open card: scripted";
+    /// The message for a card that keeps disconnecting: too many automatic
+    /// returns within the window — a loose cable. Only a choice by hand
+    /// brings it back (plan T8c, row L).
+    const KEEPS_DISCONNECTING: &str =
+        "card keeps disconnecting — check its cable, then choose it again";
 
     /// A capture card whose device path really exists: a file in a temp
     /// folder. `unplug` renames it away — the old file, and its node, stays
@@ -1076,6 +1081,48 @@ mod cards {
         wait_calls(running, "card closed, lock held", 1);
         // The lock is freed right after the capture.
         settle();
+    }
+
+    /// One loss-and-return cycle of the loose-cable tests: the card is
+    /// unplugged until it stops giving pictures, the loss message shows and
+    /// the path is watched, then it is plugged in and comes back by itself.
+    fn lose_and_return(running: &TestLoop, path: &CardPath, watch: &device_manager::CardWatch) {
+        let lost = problem_count(running, NOT_CONNECTED);
+        let closed = calls("card closed, lock held");
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait("the loss message", running, || problem_count(running, NOT_CONNECTED) > lost);
+        wait("the card to close", running, || calls("card closed, lock held") > closed);
+        settle();
+        wait("the path to be watched", running, || watch.is_watching());
+        path.plug();
+        script().video = Video::Pictures;
+        let before = script().pictures;
+        wait(
+            "the card to come back by itself",
+            running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+    }
+
+    /// The loose cable brought the card back three times within the window
+    /// and the fourth loss is the limit (plan T8c, row L): the "keeps
+    /// disconnecting" message shows, the card closes, and nothing is watched
+    /// any more.
+    fn reach_the_limit(running: &TestLoop, path: &CardPath, watch: &device_manager::CardWatch) {
+        for _ in 0..3 {
+            lose_and_return(running, path, watch);
+        }
+        let closed = calls("card closed, lock held");
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_problem(running, KEEPS_DISCONNECTING);
+        wait("the card to close", running, || calls("card closed, lock held") > closed);
+        settle();
+        assert!(!watch.is_watching(), "a card past its limit is not watched");
     }
 
     /// Row A: a card that stops giving pictures is closed with its lock
@@ -1859,6 +1906,74 @@ mod cards {
             &running,
             || !audio().has_capture_stream("card"),
         );
+        running.stop();
+    }
+
+    /// Plan T8c, row L: a card with a loose cable — three automatic returns
+    /// worked within the window, and the fourth loss is the limit. The card
+    /// stays lost with its "keeps disconnecting" message, and nothing is
+    /// watched: only a choice by hand brings it back.
+    #[test]
+    fn a_card_that_keeps_disconnecting_is_left_lost() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        reach_the_limit(&running, &path, &watch);
+        assert_eq!(problem_count(&running, KEEPS_DISCONNECTING), 1, "{:?}", problems(&running));
+        assert_eq!(
+            problems(&running).last(),
+            Some(&Some(KEEPS_DISCONNECTING.to_string())),
+            "{:?}",
+            problems(&running)
+        );
+        // Plugged in, it still stays lost: nothing watches the path any more.
+        path.plug();
+        script().video = Video::Pictures;
+        let opens = calls("card open");
+        for _ in 0..5 {
+            watch.check();
+        }
+        settle();
+        assert_eq!(calls("card open"), opens, "the card is not opened again: {:?}", script().calls);
+        assert!(!watch.is_watching(), "the path stays unwatched");
+        assert!(!running.thread.is_finished(), "the thread lives on");
+        running.stop();
+    }
+
+    /// Plan T8c, row M: after the limit (row L), the user chooses the card
+    /// by hand with it plugged in: the counting starts again — when the card
+    /// is lost again it says "comes back by itself", and its path is watched.
+    #[test]
+    fn a_card_chosen_by_hand_after_the_limit_comes_back_again() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        reach_the_limit(&running, &path, &watch);
+        // The choice by hand: the card is plugged in, and the switch opens it.
+        path.plug();
+        script().video = Video::Pictures;
+        switch(&running, 0);
+        let before = script().pictures;
+        wait("the card to run again", &running, || script().pictures > before);
+        // Lost again: the usual message, and the path is watched again.
+        let lost = problem_count(&running, NOT_CONNECTED);
+        let closed = calls("card closed, lock held");
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait("the loss message", &running, || problem_count(&running, NOT_CONNECTED) > lost);
+        wait("the card to close", &running, || calls("card closed, lock held") > closed);
+        settle();
+        assert_eq!(
+            problems(&running).last(),
+            Some(&Some(NOT_CONNECTED.to_string())),
+            "the usual message: {:?}",
+            problems(&running)
+        );
+        wait("the path to be watched", &running, || watch.is_watching());
         running.stop();
     }
 }

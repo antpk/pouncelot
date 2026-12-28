@@ -80,6 +80,51 @@ pub(crate) struct CardReturn {
     pub(crate) delay: Duration,
 }
 
+/// Plan T8c, row L: a loose cable makes a card disconnect again and again.
+/// After this many automatic returns that worked within the window, the
+/// card is left lost — the watch is cleared and only a choice by hand
+/// brings it back. Only Linux watches cards, so only Linux counts returns.
+#[cfg(target_os = "linux")]
+pub(crate) const CARD_RETURN_LIMIT: usize = 3;
+
+/// The window the return limit counts over: returns older than this do not
+/// count toward the limit.
+#[cfg(target_os = "linux")]
+pub(crate) const CARD_RETURN_WINDOW: Duration = Duration::from_secs(60);
+
+/// The times of the automatic returns that worked, for the loose-cable
+/// limit (plan T8c, row L). `now` is passed in — the type never reads the
+/// clock — so the tests drive it with made-up instants. Only the capture
+/// thread owns it.
+#[derive(Default)]
+pub(crate) struct ReturnHistory {
+    times: Vec<Instant>,
+}
+
+impl ReturnHistory {
+    /// A return that opened the card at `now`: it counts toward the limit.
+    /// Failed tries never call this, so they do not count.
+    pub(crate) fn record(&mut self, now: Instant) {
+        self.times.push(now);
+    }
+
+    /// Whether `CARD_RETURN_LIMIT` returns lie within the last
+    /// `CARD_RETURN_WINDOW`; the ones older than the window are dropped.
+    /// Only the Linux loss path asks, so the method is Linux only.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reached(&mut self, now: Instant) -> bool {
+        self.times
+            .retain(|then| now.saturating_duration_since(*then) <= CARD_RETURN_WINDOW);
+        self.times.len() >= CARD_RETURN_LIMIT
+    }
+
+    /// Forget every recorded return: a choice by hand starts the counting
+    /// over (plan T8c, row M).
+    pub(crate) fn clear(&mut self) {
+        self.times.clear();
+    }
+}
+
 /// Why a feed could not be opened: the text the overlay shows, and whether
 /// another Pouncelot copy holds the device.
 #[derive(Debug)]
@@ -722,6 +767,14 @@ fn comes_back(name: &str) -> String {
     format!("{name} is not connected — plug it in and it comes back by itself")
 }
 
+/// The overlay line for a card that keeps disconnecting (plan T8c, row L):
+/// too many automatic returns within the window — a loose cable. Only a
+/// choice by hand brings it back, so the card is not watched any more.
+#[cfg(target_os = "linux")]
+fn keeps_disconnecting(name: &str) -> String {
+    format!("{name} keeps disconnecting — check its cable, then choose it again")
+}
+
 /// Whether this device is a capture card on this computer with a path the
 /// card-return watch can keep an eye on (plan T8c).
 #[cfg(target_os = "linux")]
@@ -1087,6 +1140,10 @@ pub(crate) fn spawn_capture_thread(
         // A card return in flight: the tries left and the instant the next
         // try is due; `None` when no return is in flight (plan T8c).
         let mut pending: Option<(u32, Instant)> = None;
+        // The times of the automatic returns that worked, for the loose-cable
+        // limit (plan T8c, row L): a card that keeps disconnecting is left
+        // lost until the user chooses it again.
+        let mut return_history = ReturnHistory::default();
         // Story 5.2: user app-menu picks, keyed by device name. Sticky per
         // feed until the user picks another; in memory only — never written
         // to config (R6-07).
@@ -1150,6 +1207,9 @@ pub(crate) fn spawn_capture_thread(
                             // runs, and a chosen source ends any return.
                             card_return.watch.clear();
                             pending = None;
+                            // A choice by hand starts the loose-cable counting
+                            // over (plan T8c, row M).
+                            return_history.clear();
                         }
                         if let Some(i) = chosen {
                             next_feed = i;
@@ -1177,6 +1237,9 @@ pub(crate) fn spawn_capture_thread(
                                 tries,
                             ) {
                                 CardReturnTry::Opened(source) => {
+                                    // The return worked: it counts toward the
+                                    // loose-cable limit (plan T8c, row L).
+                                    return_history.record(Instant::now());
                                     returned = Some(source);
                                     break;
                                 }
@@ -1291,6 +1354,9 @@ pub(crate) fn spawn_capture_thread(
                         switches.clear();
                     }
                     if let Some((epoch, devices, active)) = apply {
+                        // A choice by hand starts the loose-cable counting
+                        // over (plan T8c, row M).
+                        return_history.clear();
                         let step = windowing::live_apply::plan_capture_apply(
                             &app_config.devices,
                             Some(current.feed),
@@ -1363,6 +1429,9 @@ pub(crate) fn spawn_capture_thread(
                         let Some(device) = app_config.devices.get(new_feed) else {
                             continue;
                         };
+                        // A choice by hand starts the loose-cable counting
+                        // over (plan T8c, row M).
+                        return_history.clear();
                         // Choosing the current source again does nothing, except
                         // for a network source without a session: that starts
                         // over, also when it was parked.
@@ -1694,19 +1763,31 @@ pub(crate) fn spawn_capture_thread(
             // stopped, and the thread waits for a command that can start a
             // source. `continue 'run` drops `current`: the capture closes
             // before its claim is freed.
-            let text = lost_card_text(app_config.devices.get(current.feed));
-            warn!("Feed {}: {}", current.feed, text);
-            // A local card with a path is watched: when it comes back, the
-            // idle loop opens it again by itself (plan T8c). `next_feed`
-            // may be an older index than the lost feed until this sets it.
+            // A lost card: the overlay text and the watch action go together.
+            // A card past its return limit (a loose cable, plan T8c row L) is
+            // left lost — the watch is cleared and the line says the cable;
+            // only a choice by hand brings it back. Otherwise a local card
+            // with a path is watched: when it comes back, the idle loop opens
+            // it again by itself (plan T8c). `next_feed` may be an older index
+            // than the lost feed until this sets it.
             #[cfg(target_os = "linux")]
-            if let Some(device) = app_config.devices.get(current.feed) {
-                if watchable_card(device) {
-                    if let Some(path) = card_path(device) {
-                        card_return.watch.watch(path, current.node);
+            let text = {
+                let mut text = lost_card_text(app_config.devices.get(current.feed));
+                if let Some(device) = app_config.devices.get(current.feed) {
+                    if watchable_card(device) {
+                        if return_history.reached(Instant::now()) {
+                            card_return.watch.clear();
+                            text = keeps_disconnecting(&device.name);
+                        } else if let Some(path) = card_path(device) {
+                            card_return.watch.watch(path, current.node);
+                        }
                     }
                 }
-            }
+                text
+            };
+            #[cfg(not(target_os = "linux"))]
+            let text = lost_card_text(app_config.devices.get(current.feed));
+            warn!("Feed {}: {}", current.feed, text);
             next_feed = current.feed;
             publish_capture_problem(&redraw_proxy_holder, Some(text));
             #[cfg(feature = "audio")]
@@ -2165,5 +2246,63 @@ mod tests {
         assert_eq!(current.feed, 0);
         assert!(current.source.claimed.claim.is_none());
         assert!(matches!(current.source.claimed.capture.next_frame(), Ok(Some(_))));
+    }
+
+    // Plan T8c rows L and M: the loose-cable limit counts the automatic
+    // returns that worked. The instants are made up (`base + Duration`), so
+    // the type never reads the clock and the tests never wait for a second.
+
+    /// Two returns that worked are not the limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn return_limit_two_returns_are_not_enough() {
+        let base = Instant::now();
+        let mut history = ReturnHistory::default();
+        history.record(base);
+        history.record(base + Duration::from_secs(1));
+        assert!(!history.reached(base + Duration::from_secs(2)));
+    }
+
+    /// Three returns within the window are the limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn return_limit_three_returns_within_the_window_are_enough() {
+        let base = Instant::now();
+        let mut history = ReturnHistory::default();
+        history.record(base);
+        history.record(base + Duration::from_secs(1));
+        history.record(base + Duration::from_secs(2));
+        assert!(history.reached(base + Duration::from_secs(3)));
+    }
+
+    /// Once the returns are older than the window, the limit is not reached
+    /// any more — the counting starts over.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn return_limit_returns_older_than_the_window_do_not_count() {
+        let base = Instant::now();
+        let mut history = ReturnHistory::default();
+        history.record(base);
+        history.record(base + Duration::from_secs(1));
+        history.record(base + Duration::from_secs(2));
+        // Inside the window: the limit holds.
+        assert!(history.reached(base + Duration::from_secs(3)));
+        // Well past the window: all three are older than it, none counts.
+        let after = base + CARD_RETURN_WINDOW + Duration::from_secs(10);
+        assert!(!history.reached(after));
+    }
+
+    /// `clear()` resets the counting, so a choice by hand starts over.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn return_limit_clear_resets() {
+        let base = Instant::now();
+        let mut history = ReturnHistory::default();
+        history.record(base);
+        history.record(base + Duration::from_secs(1));
+        history.record(base + Duration::from_secs(2));
+        assert!(history.reached(base + Duration::from_secs(3)));
+        history.clear();
+        assert!(!history.reached(base + Duration::from_secs(3)));
     }
 }
