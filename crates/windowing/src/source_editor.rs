@@ -1129,13 +1129,17 @@ enum KvmBlockKind {
 
 /// Render the KVM forwarding block for one source. Returns true when the
 /// user changed anything. `warning` (shared serial port) shows in amber and
-/// never blocks saving.
+/// never blocks saving. `serial_supported` is true only where a CH9329
+/// adapter can be used (Linux): off Linux a capture card shows the alpha
+/// note and the press window only, and the serial fields, the baud hint and
+/// the shared-port warning stay hidden.
 pub fn render_kvm_block(
     ui: &mut egui::Ui,
     s: f32,
     dev: &mut ConfigDevice,
     cache: &PickerCache,
     warning: Option<&str>,
+    serial_supported: bool,
 ) -> bool {
     let mut changed = false;
     let kvm_kind = match dev.kind() {
@@ -1182,24 +1186,7 @@ pub fn render_kvm_block(
         // Network sources get the toggle window too — only the serial
         // port, baud and mouse mode are capture-only.
         if let Some(kvm) = dev.kvm.as_mut() {
-            egui::Grid::new("source-editor-kvm-gesture")
-                .num_columns(2)
-                .spacing([12.0 * s, 6.0 * s])
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new("Press window (3 x Right Ctrl)").size(18.0 * s));
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut kvm.toggle_window)
-                                .range(0.1..=10.0)
-                                .speed(0.1)
-                                .suffix(" s"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-                });
+            render_toggle_window_row(ui, s, kvm, &mut changed);
         }
         return warn_only(ui, s, warning, changed);
     }
@@ -1209,6 +1196,19 @@ pub fn render_kvm_block(
     let Some(kvm) = dev.kvm.as_mut() else {
         return warn_only(ui, s, warning, changed);
     };
+
+    if !serial_supported {
+        // CH9329 is alpha and Linux only: off Linux the serial fields, the
+        // baud hint and the shared-port warning stay hidden. The stored
+        // values are not touched — only what is shown changes.
+        ui.label(
+            egui::RichText::new("Control through a CH9329 adapter is alpha and works on Linux only.")
+                .size(16.0 * s)
+                .color(overlay_text_dim()),
+        );
+        render_toggle_window_row(ui, s, kvm, &mut changed);
+        return changed;
+    }
 
     // A KVM-enabled capture card with no serial port is see-only at
     // runtime: warn instead of implying forwarding works.
@@ -1340,24 +1340,63 @@ pub fn render_kvm_block(
             .color(overlay_text_dim()),
     );
 
+    ui.label(
+        egui::RichText::new("CH9329 support is alpha and Linux only.")
+            .size(16.0 * s)
+            .color(overlay_text_dim()),
+    );
+
     warn_only(ui, s, warning, changed)
+}
+
+/// The "Press window (3 x Right Ctrl)" row, shared by the network feeds and
+/// by capture cards on systems without serial support.
+fn render_toggle_window_row(
+    ui: &mut egui::Ui,
+    s: f32,
+    kvm: &mut KvmConfig,
+    changed: &mut bool,
+) {
+    egui::Grid::new("source-editor-kvm-gesture")
+        .num_columns(2)
+        .spacing([12.0 * s, 6.0 * s])
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new("Press window (3 x Right Ctrl)").size(18.0 * s));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut kvm.toggle_window)
+                        .range(0.1..=10.0)
+                        .speed(0.1)
+                        .suffix(" s"),
+                )
+                .changed()
+            {
+                *changed = true;
+            }
+            ui.end_row();
+        });
 }
 
 /// Read-only KVM overview for the KVM section: one row per enabled source
 /// with KVM forwarding on ("network" in the port column for the network
 /// feeds), the shared-port warnings in amber, and a dim note. The
 /// warnings come from the caller's cached `kvm_warnings` so they are not
-/// recomputed every frame. See-only — always returns false (the section
-/// never edits the config).
+/// recomputed every frame. `serial_supported` is true only where a CH9329
+/// adapter can be used (Linux): off Linux the serial columns and the
+/// shared-port warnings are hidden. See-only — always returns false (the
+/// section never edits the config).
 pub fn render_kvm_overview(
     ui: &mut egui::Ui,
     s: f32,
     devices: &[ConfigDevice],
     warnings: &[(usize, String)],
+    serial_supported: bool,
 ) -> bool {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show(ui, |ui| render_kvm_overview_inner(ui, s, devices, warnings))
+        .show(ui, |ui| {
+            render_kvm_overview_inner(ui, s, devices, warnings, serial_supported)
+        })
         .inner
 }
 
@@ -1400,6 +1439,7 @@ fn render_kvm_overview_inner(
     s: f32,
     devices: &[ConfigDevice],
     warnings: &[(usize, String)],
+    serial_supported: bool,
 ) -> bool {
     let rows = kvm_overview_rows(devices);
 
@@ -1412,27 +1452,38 @@ fn render_kvm_overview_inner(
         return false;
     }
 
+    // Off Linux the serial columns and the shared-port warnings are hidden:
+    // they describe a CH9329 adapter that cannot be used there.
+    let headers: &[&str] = if serial_supported {
+        &["Name", "Serial port", "Baud", "Mode"]
+    } else {
+        &["Name", "Mode"]
+    };
     egui::Grid::new("kvm-overview")
-        .num_columns(4)
+        .num_columns(headers.len())
         .spacing([32.0 * s, 8.0 * s])
         .show(ui, |ui| {
-            for header in ["Name", "Serial port", "Baud", "Mode"] {
+            for header in headers {
                 ui.label(
-                    egui::RichText::new(header).size(18.0 * s).color(egui::Color32::WHITE),
+                    egui::RichText::new(*header).size(18.0 * s).color(egui::Color32::WHITE),
                 );
             }
             ui.end_row();
             for (name, port, baud, mode) in &rows {
                 ui.label(egui::RichText::new(*name).size(17.0 * s));
-                ui.label(egui::RichText::new(port.as_str()).size(17.0 * s));
-                ui.label(egui::RichText::new(baud.as_str()).size(17.0 * s));
+                if serial_supported {
+                    ui.label(egui::RichText::new(port.as_str()).size(17.0 * s));
+                    ui.label(egui::RichText::new(baud.as_str()).size(17.0 * s));
+                }
                 ui.label(egui::RichText::new(mode.as_str()).size(17.0 * s));
                 ui.end_row();
             }
         });
 
-    for (_index, message) in warnings {
-        ui.colored_label(egui::Color32::from_rgb(255, 176, 0), message.as_str());
+    if serial_supported {
+        for (_index, message) in warnings {
+            ui.colored_label(egui::Color32::from_rgb(255, 176, 0), message.as_str());
+        }
     }
     ui.label(
         egui::RichText::new("Turn control on or off per source under Sources. Pouncelot never writes CH9329 settings.")
@@ -2089,5 +2140,127 @@ mod tests {
                 ui_state.custom_resolution || matches!(res_choice, ResolutionChoice::Custom(_, _));
             assert!(gate, "drag value hidden mid-drag at {}x{}", w, h);
         }
+    }
+
+    // ============================================================
+    // Task e2: the CH9329 is alpha and Linux only — the KVM block and
+    // the overview say so, and off Linux the serial fields are hidden.
+    // ============================================================
+
+    /// Run `f` twice in a headless egui UI with the form style the settings
+    /// panel applies, on a tall screen so nothing scrolls out of sight, and
+    /// return every painted text with its smallest font size.
+    fn painted_texts_with(mut f: impl FnMut(&mut egui::Ui)) -> Vec<(String, f32)> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1920.0, 4000.0));
+        let mut texts = Vec::new();
+        // Twice: some widgets only know their size in the second frame.
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                crate::settings_sections::apply_form_style(ui, 1.0);
+                f(ui);
+            });
+            texts = crate::settings_sections::painted_texts(&output);
+        }
+        texts
+    }
+
+    fn assert_no_painted_text_too_small(texts: &[(String, f32)]) {
+        let small: Vec<_> = texts
+            .iter()
+            .filter(|(_, size)| *size < crate::settings_sections::MIN_TEXT_SIZE)
+            .collect();
+        assert!(small.is_empty(), "too small: {small:?}");
+    }
+
+    /// On Linux the capture card block keeps every serial field and adds the
+    /// alpha line.
+    #[test]
+    fn kvm_block_on_linux_keeps_the_serial_fields_and_shows_the_alpha_line() {
+        let mut dev = kvm_device("Card", Some("/dev/ttyUSB0"));
+        let cache = PickerCache::default();
+        let texts = painted_texts_with(|ui| {
+            render_kvm_block(ui, 1.0, &mut dev, &cache, None, true);
+        });
+        let shown: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+        for must in [
+            "Serial port",
+            "Baud rate",
+            "Mouse mode",
+            "Press window (3 x Right Ctrl)",
+            "Must match the baud",
+            "CH9329 support is alpha and Linux only.",
+        ] {
+            assert!(shown.iter().any(|t| t.contains(must)), "missing {must:?} in {texts:?}");
+        }
+        assert_no_painted_text_too_small(&texts);
+    }
+
+    /// Off Linux the block shows the Linux-only note and the press window
+    /// only: no serial fields, no baud hint, no shared-port warning, and the
+    /// stored values are not touched.
+    #[test]
+    fn kvm_block_off_linux_hides_the_serial_fields() {
+        let mut dev = kvm_device("Card", Some("/dev/ttyUSB0"));
+        dev.kvm.as_mut().expect("kvm").baud_rate = 57600;
+        let before = dev.kvm.clone();
+        let cache = PickerCache::default();
+        let warning = "Two sources share one serial port.";
+        let texts = painted_texts_with(|ui| {
+            render_kvm_block(ui, 1.0, &mut dev, &cache, Some(warning), false);
+        });
+        let shown: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.contains("Control through a CH9329 adapter is alpha and works on Linux only.")),
+            "{texts:?}"
+        );
+        assert!(shown.iter().any(|t| t.contains("Press window (3 x Right Ctrl)")), "{texts:?}");
+        for hidden in [
+            "Serial port",
+            "Baud",
+            "Mouse mode",
+            "Must match the baud",
+            "No serial port",
+            warning,
+        ] {
+            assert!(!shown.iter().any(|t| t.contains(hidden)), "{hidden:?} must stay hidden: {texts:?}");
+        }
+        assert_eq!(dev.kvm, before, "rendering must not touch the stored values");
+        assert_no_painted_text_too_small(&texts);
+    }
+
+    /// Off Linux the overview keeps Name and Mode and hides the serial
+    /// columns and the shared-port warnings; on Linux they all come back.
+    #[test]
+    fn kvm_overview_off_linux_hides_the_serial_columns() {
+        let devices = [kvm_device("Card", Some("/dev/ttyUSB0"))];
+        let warnings = [(0, "Two sources share one serial port.".to_string())];
+
+        let off = painted_texts_with(|ui| {
+            render_kvm_overview(ui, 1.0, &devices, &warnings, false);
+        });
+        let shown: Vec<&str> = off.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(shown.iter().any(|t| t.contains("Name")), "{off:?}");
+        assert!(shown.iter().any(|t| t.contains("Mode")), "{off:?}");
+        assert!(
+            shown.iter().any(|t| t.contains("Pouncelot never writes CH9329 settings.")),
+            "{off:?}"
+        );
+        for hidden in ["Serial port", "Baud", "/dev/ttyUSB0", "9600", "Two sources share one serial port."] {
+            assert!(!shown.iter().any(|t| t.contains(hidden)), "{hidden:?} must stay hidden: {off:?}");
+        }
+        assert_no_painted_text_too_small(&off);
+
+        let on = painted_texts_with(|ui| {
+            render_kvm_overview(ui, 1.0, &devices, &warnings, true);
+        });
+        let shown: Vec<&str> = on.iter().map(|(t, _)| t.as_str()).collect();
+        for must in ["Name", "Serial port", "Baud", "Mode", "Two sources share one serial port."] {
+            assert!(shown.iter().any(|t| t.contains(must)), "missing {must:?} in {on:?}");
+        }
+        assert_no_painted_text_too_small(&on);
     }
 }

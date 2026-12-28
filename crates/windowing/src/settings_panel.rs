@@ -972,6 +972,7 @@ impl SettingsPanel {
                     s,
                     &self.working.devices,
                     &self.kvm_warnings,
+                    cfg!(target_os = "linux"),
                 )
             }
         };
@@ -1983,6 +1984,7 @@ impl SettingsPanel {
                     dev,
                     picker,
                     warning.as_deref(),
+                    cfg!(target_os = "linux"),
                 );
             });
         // Story 9.2 review C: a password save that started under an id the
