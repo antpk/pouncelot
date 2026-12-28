@@ -260,8 +260,8 @@ pub struct Chosen {
 /// the one whose nearest rate is closest (a tie prefers the higher
 /// rate); then two channels, then more channels (fewer first), then
 /// one; then i16, then f32, then the other PCM types (more bits
-/// first); then the first in the list. DSD types, offers with zero
-/// channels and offers with an impossible range (min above max) never
+/// first); then the first in the list. DSD types, offers with zero or
+/// more than 64 channels and offers with an impossible range (min above max) never
 /// count, and only the rates inside what `SoundFormat` accepts
 /// (8000..=192000 Hz) count: an offer without any such rate does not
 /// count either. Returns `None` when nothing is usable.
@@ -309,7 +309,11 @@ struct Scored {
 /// never counts: DSD, zero channels, an impossible range, or no rate
 /// inside what `SoundFormat` accepts.
 fn score(offer: &Offer, wanted_rate: u32) -> Option<Scored> {
-    if offer.sample.is_dsd() || offer.channels == 0 || offer.min_rate > offer.max_rate {
+    if offer.sample.is_dsd() || offer.min_rate > offer.max_rate {
+        return None;
+    }
+    // SoundFormat refuses other channel counts, so they cannot be used.
+    if !(MIN_CHANNELS..=MAX_CHANNELS).contains(&offer.channels) {
         return None;
     }
     // Only the rates inside the SoundFormat limits count; the nearest
@@ -991,5 +995,20 @@ mod tests {
         ];
         let chosen = choose_format(&offers, 48000).unwrap();
         assert_eq!(chosen.index, 1);
+    }
+
+    /// SoundFormat takes at most 64 channels, so an offer with more never
+    /// counts, however well its rate fits.
+    #[test]
+    fn more_than_64_channels_never_count() {
+        let offer = |channels, rate| Offer {
+            channels,
+            min_rate: rate,
+            max_rate: rate,
+            sample: cpal::SampleFormat::I16,
+        };
+        assert_eq!(choose_format(&[offer(65, 48_000)], 48_000), None);
+        let chosen = choose_format(&[offer(65, 48_000), offer(64, 44_100)], 48_000);
+        assert_eq!(chosen, Some(Chosen { index: 1, rate: 44_100 }));
     }
 }
