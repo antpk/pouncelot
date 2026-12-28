@@ -1187,7 +1187,8 @@ pub fn card_sound_not_found_warning(card_name: &str, error: &AudioError) -> Opti
 }
 
 /// Minimal view of a running audio stream, so [`AudioCaptureStream::stop`]
-/// can be tested with a fake stream instead of a real sound device.
+/// and [`AudioPlaybackStream::stop`] can be tested with a fake stream
+/// instead of a real sound device.
 /// Dropping the boxed stream closes it (for `cpal::Stream` this joins its
 /// worker thread, so it must never happen while a lock is held).
 trait RunningStream: Send {
@@ -1225,7 +1226,8 @@ fn error_kind_is_news(kind: cpal::ErrorKind) -> bool {
     )
 }
 
-/// Throttling error handler for one capture stream's cpal error callback.
+/// Throttling error handler for one stream's cpal error callback — the
+/// capture stream's and the playback stream's alike (plan T9 row R7).
 ///
 /// After a device is unplugged the ALSA backend calls the error callback in
 /// a tight loop. The first real error is logged once and marks the stream
@@ -1234,17 +1236,19 @@ fn error_kind_is_news(kind: cpal::ErrorKind) -> bool {
 /// underrun (Xrun), a changed route (DeviceChanged), a refused priority
 /// (RealtimeDenied) — is not a dead stream: one debug line, the stream
 /// stays active and the news never consumes the throttle slot.
+/// `label` names the stream in every line: `audio-capture <name>` for a
+/// capture, `audio-playback` for the player.
 struct StreamErrorHandler {
-    card_name: String,
+    label: String,
     active: Arc<Mutex<bool>>,
     /// True once the first real (non-news) error has been handled.
     errored: AtomicBool,
 }
 
 impl StreamErrorHandler {
-    fn new(card_name: String, active: Arc<Mutex<bool>>) -> Self {
+    fn new(label: String, active: Arc<Mutex<bool>>) -> Self {
         Self {
-            card_name,
+            label,
             active,
             errored: AtomicBool::new(false),
         }
@@ -1256,9 +1260,9 @@ impl StreamErrorHandler {
             // News, not a dead stream: one debug line, the stream goes on.
             // An underrun keeps its own wording; the other news kinds get one.
             if kind == cpal::ErrorKind::Xrun {
-                debug!("[audio-capture {}] buffer underrun (harmless)", self.card_name);
+                debug!("[{}] buffer underrun (harmless)", self.label);
             } else {
-                debug!("[audio-capture {}] stream news: {} (harmless)", self.card_name, kind);
+                debug!("[{}] stream news: {} (harmless)", self.label, kind);
             }
             return;
         }
@@ -1269,10 +1273,54 @@ impl StreamErrorHandler {
             return;
         }
 
-        error!("[audio-capture {}] stream error: {}", self.card_name, err);
+        error!("[{}] stream error: {}", self.label, err);
         let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *a = false;
     }
+}
+
+/// Close one stream and mark it inactive — the shared body of
+/// [`AudioCaptureStream::stop`] and [`AudioPlaybackStream::stop`] (plan T9
+/// row R7).
+///
+/// Takes the stream out of its mutex and releases the guard at the end of
+/// that statement, so the pause and the drop below hold no lock: dropping a
+/// cpal stream joins its worker thread, and that thread may be inside the
+/// error callback waiting for the `active` lock — holding it here would
+/// deadlock. Closes the stream whether or not it is still marked active (an
+/// unplugged device makes the error callback clear `active` first).
+/// Returns whether a stream was installed or the stream was marked active,
+/// so each `stop` can log "stopped" once. `label` names the stream in the
+/// poisoned-mutex warning.
+fn close_stream_and_deactivate(
+    label: &str,
+    stream: &Mutex<Option<Box<dyn RunningStream>>>,
+    active: &Mutex<bool>,
+) -> (bool, bool) {
+    let stream = stream
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    let had_stream = stream.is_some();
+    let was_active = match active.lock() {
+        Ok(g) => *g,
+        Err(_) => {
+            warn!("[{}] active mutex poisoned — treating as inactive", label);
+            false
+        }
+    };
+
+    if let Some(s) = stream {
+        s.pause();
+        drop(s);
+    }
+
+    {
+        let mut a = active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *a = false;
+    }
+
+    (had_stream, was_active)
 }
 
 /// Audio Capture Stream (Story 10.2)
@@ -1365,7 +1413,7 @@ impl AudioCaptureStream {
         let card_name_1 = self.card_name.clone();
         // Share the active flag with the error callback for disconnect detection.
         let error_handler = Arc::new(StreamErrorHandler::new(
-            self.card_name.clone(),
+            format!("audio-capture {}", self.card_name),
             Arc::clone(&self.active),
         ));
 
@@ -1407,36 +1455,13 @@ impl AudioCaptureStream {
     }
 
     pub fn stop(&mut self) -> Result<(), AudioError> {
-        // Take the stream out and release the guard at the end of this
-        // statement. The pause and the drop below then hold no lock: dropping
-        // a cpal stream joins its worker thread, and that thread may be
-        // inside the error callback waiting for the `active` lock — holding
-        // it here would deadlock. Closes the stream whether or not it is
-        // still marked active (an unplugged device makes the error callback
-        // clear `active` first).
-        let stream = self
-            .stream
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        let had_stream = stream.is_some();
-        let was_active = match self.active.lock() {
-            Ok(g) => *g,
-            Err(_) => {
-                warn!("[audio-capture {}] active mutex poisoned — treating as inactive", self.card_name);
-                false
-            }
-        };
-
-        if let Some(s) = stream {
-            s.pause();
-            drop(s);
-        }
-
-        {
-            let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            *a = false;
-        }
+        // The shared helper takes the stream out, pauses and drops it with
+        // no lock held, and clears `active` (plan T9 row R7).
+        let (had_stream, was_active) = close_stream_and_deactivate(
+            &format!("audio-capture {}", self.card_name),
+            &self.stream,
+            &self.active,
+        );
 
         if had_stream || was_active {
             info!("[audio-capture {}] stopped", self.card_name);
@@ -1541,7 +1566,9 @@ impl AudioCaptureStream {
 /// Audio Playback Stream (Story 10.2)
 /// Uses a single shared ring buffer that can be swapped when the active capture device changes.
 pub struct AudioPlaybackStream {
-    stream: Mutex<Option<cpal::Stream>>,
+    /// Boxed like the capture stream's, so tests can install a fake
+    /// [`RunningStream`] instead of a real sound device.
+    stream: Mutex<Option<Box<dyn RunningStream>>>,
     active: Arc<Mutex<bool>>,
     /// Shared ring buffer — swapped via set_ring_buffer() when active device changes.
     /// Uses RwLock so the playback callback can read without blocking (single mutex
@@ -1600,7 +1627,12 @@ impl AudioPlaybackStream {
 
         // Clone references for closure capture
         let ring_buffer = Arc::clone(&self.ring_buffer);
-        let active_err = Arc::clone(&self.active);
+        // Share the active flag with the error callback, throttled and
+        // logged like the capture stream's (plan T9 row R7).
+        let error_handler = Arc::new(StreamErrorHandler::new(
+            "audio-playback".to_string(),
+            Arc::clone(&self.active),
+        ));
         let output_name = self.output_device_name.clone();
 
         let stream = device
@@ -1621,19 +1653,11 @@ impl AudioPlaybackStream {
                     }
                 },
                 move |err| {
-                    // catch_unwind + active=false mirrors input callback protection
+                    // catch_unwind prevents callback panics from poisoning
+                    // mutexes further; the handler deactivates on the first
+                    // real error and throttles the rest (plan T9 row R7).
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        // News (underrun, route change, refused priority) is not
-                        // a dead stream: the player goes on, so it stays active.
-                        if error_kind_is_news(err.kind()) {
-                            debug!("[audio-playback] stream news: {} (harmless)", err.kind());
-                            return;
-                        }
-                        error!("[audio-playback] stream error: {}", err);
-                        // Mark inactive so the pipeline knows playback has stopped
-                        if let Ok(mut a) = active_err.lock() {
-                            *a = false;
-                        }
+                        error_handler.on_error(err);
                     }));
                 },
                 None,
@@ -1643,7 +1667,7 @@ impl AudioPlaybackStream {
         stream.play().map_err(AudioError::PlayStreamError)?;
 
         let mut s = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *s = Some(stream);
+        *s = Some(Box::new(stream));
         {
             let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             *a = true;
@@ -1654,19 +1678,15 @@ impl AudioPlaybackStream {
     }
 
     pub fn stop(&mut self) -> Result<(), AudioError> {
-        let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !*a {
-            return Ok(());
-        }
+        // Closes the stream whether or not the error callback already
+        // cleared `active`, holding no lock while the stream is dropped
+        // (plan T9 row R7).
+        let (had_stream, was_active) =
+            close_stream_and_deactivate("audio-playback", &self.stream, &self.active);
 
-        let stream = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
-        if let Some(s) = stream {
-            StreamTrait::pause(&s).ok();
-            drop(s);
+        if had_stream || was_active {
+            info!("[audio-playback] stopped");
         }
-
-        *a = false;
-        info!("[audio-playback] stopped");
         Ok(())
     }
 
@@ -2862,6 +2882,133 @@ mod tests {
         capture.stop().expect("first stop");
         assert!(dropped.load(Ordering::SeqCst));
         capture.stop().expect("second stop must be a no-op");
+    }
+
+    // ============================================================
+    // AudioPlaybackStream stop() and error handling (task C2, row R7)
+    // No sound device: a fake RunningStream is installed directly.
+    // ============================================================
+
+    /// Build a playback stream with a fake stream installed and `active`
+    /// set to `initial_active`, without touching any cpal host. Returns
+    /// the playback and its shared `active` flag, so tests can wire the
+    /// same `StreamErrorHandler` the start callback uses.
+    fn playback_with_fake_stream(
+        stream: Box<dyn RunningStream>,
+        initial_active: bool,
+    ) -> (AudioPlaybackStream, Arc<Mutex<bool>>) {
+        let playback = AudioPlaybackStream::new(None);
+        *playback.stream.lock().expect("stream lock") = Some(stream);
+        let active = Arc::clone(&playback.active);
+        *active.lock().expect("active lock") = initial_active;
+        (playback, active)
+    }
+
+    #[test]
+    fn playback_stop_closes_the_stream_after_an_error_cleared_active() {
+        // A failed device makes the error callback set `active` to false
+        // before anyone calls stop(). stop() must still close the stream
+        // (row R7: the capture stream got this in T5e; the player too).
+        let (fake, dropped, pauses) = FakeStream::new();
+        let (mut playback, active) = playback_with_fake_stream(Box::new(fake), true);
+        let handler = StreamErrorHandler::new("audio-playback".to_string(), Arc::clone(&active));
+
+        // Simulate the callback having already fired: active is false, the
+        // stream is still installed.
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(!playback.is_active());
+
+        playback.stop().expect("stop must succeed");
+        assert!(dropped.load(Ordering::SeqCst), "stop() must drop the dead stream");
+        assert_eq!(pauses.load(Ordering::SeqCst), 1, "stop() must pause before dropping");
+    }
+
+    #[test]
+    fn playback_stop_does_not_deadlock_when_drop_runs_the_error_callback() {
+        // Dropping a cpal stream joins its worker thread, which may sit in
+        // the error callback waiting for the `active` lock. stop() must
+        // hold no lock while dropping. Run stop() on its own thread and
+        // give up after 5 s so a deadlock fails the test instead of
+        // hanging it (same bound as the capture's deadlock test).
+        let (mut fake, _dropped, _pauses) = FakeStream::new();
+
+        // Build the playback first so the handler shares its `active` mutex.
+        let (mut playback, active) =
+            playback_with_fake_stream(Box::new(FakeStream::new().0), true);
+        let handler = Arc::new(StreamErrorHandler::new(
+            "audio-playback".to_string(),
+            Arc::clone(&active),
+        ));
+
+        let drop_handler = Arc::clone(&handler);
+        fake.on_drop = Some(Arc::new(move || {
+            // Mirrors cpal teardown: the worker thread runs the error
+            // callback, which takes the `active` lock. If stop() held
+            // that lock across the drop, this join would hang forever.
+            let inner = Arc::clone(&drop_handler);
+            std::thread::spawn(move || {
+                inner.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+            })
+            .join()
+            .expect("error-callback thread must not deadlock");
+        }));
+        *playback.stream.lock().expect("stream lock") = Some(Box::new(fake));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = playback.stop();
+            let _ = tx.send(result.is_ok());
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(true) => {}
+            Ok(false) => panic!("stop() returned an error"),
+            Err(_) => panic!("stop() deadlocked (timed out after 5 s)"),
+        }
+        // `active` is the same Arc the stopped playback used.
+        assert!(!*active.lock().expect("active lock"));
+    }
+
+    #[test]
+    fn playback_stop_twice_is_fine() {
+        let (fake, dropped, _) = FakeStream::new();
+        let (mut playback, _active) = playback_with_fake_stream(Box::new(fake), true);
+
+        playback.stop().expect("first stop");
+        assert!(dropped.load(Ordering::SeqCst));
+        playback.stop().expect("second stop must be a no-op");
+    }
+
+    #[test]
+    fn stopped_playback_is_not_active() {
+        let (fake, _dropped, _pauses) = FakeStream::new();
+        let (mut playback, _active) = playback_with_fake_stream(Box::new(fake), true);
+
+        assert!(playback.is_active());
+        playback.stop().expect("stop");
+        assert!(!playback.is_active(), "a stopped player must answer is_active() = false");
+    }
+
+    #[test]
+    fn playback_error_handler_deactivates_on_a_real_error_and_news_do_not() {
+        // The player's error callback uses the same handler as the
+        // capture's (row R7): a real error deactivates, news does not.
+        let active = Arc::new(Mutex::new(true));
+        let handler = StreamErrorHandler::new("audio-playback".to_string(), Arc::clone(&active));
+
+        // News first: it must not consume the throttle slot.
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::Xrun));
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceChanged));
+        assert!(
+            *active.lock().expect("active lock"),
+            "news must not deactivate the player"
+        );
+
+        // A real error deactivates.
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(
+            !*active.lock().expect("active lock"),
+            "a real error must deactivate the player"
+        );
     }
 
     // ============================================================
