@@ -1449,6 +1449,11 @@ fn render_kvm_overview_inner(
                 .size(20.0 * s)
                 .color(overlay_text_dim()),
         );
+        ui.label(
+            egui::RichText::new("CH9329 support is alpha and Linux only.")
+                .size(15.0 * s)
+                .color(overlay_text_dim()),
+        );
         return false;
     }
 
@@ -1487,6 +1492,11 @@ fn render_kvm_overview_inner(
     }
     ui.label(
         egui::RichText::new("Turn control on or off per source under Sources. Pouncelot never writes CH9329 settings.")
+            .size(15.0 * s)
+            .color(overlay_text_dim()),
+    );
+    ui.label(
+        egui::RichText::new("CH9329 support is alpha and Linux only.")
             .size(15.0 * s)
             .color(overlay_text_dim()),
     );
@@ -2249,6 +2259,10 @@ mod tests {
             shown.iter().any(|t| t.contains("Pouncelot never writes CH9329 settings.")),
             "{off:?}"
         );
+        assert!(
+            shown.iter().any(|t| t.contains("CH9329 support is alpha and Linux only.")),
+            "{off:?}"
+        );
         for hidden in ["Serial port", "Baud", "/dev/ttyUSB0", "9600", "Two sources share one serial port."] {
             assert!(!shown.iter().any(|t| t.contains(hidden)), "{hidden:?} must stay hidden: {off:?}");
         }
@@ -2258,7 +2272,14 @@ mod tests {
             render_kvm_overview(ui, 1.0, &devices, &warnings, true);
         });
         let shown: Vec<&str> = on.iter().map(|(t, _)| t.as_str()).collect();
-        for must in ["Name", "Serial port", "Baud", "Mode", "Two sources share one serial port."] {
+        for must in [
+            "Name",
+            "Serial port",
+            "Baud",
+            "Mode",
+            "Two sources share one serial port.",
+            "CH9329 support is alpha and Linux only.",
+        ] {
             assert!(shown.iter().any(|t| t.contains(must)), "missing {must:?} in {on:?}");
         }
         assert_no_painted_text_too_small(&on);

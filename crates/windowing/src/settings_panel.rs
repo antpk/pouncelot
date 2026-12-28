@@ -3754,6 +3754,82 @@ mod tests {
         }
     }
 
+    /// The panel passes serial_supported = cfg!(target_os = "linux") to the
+    /// KVM block and the overview: the serial fields show exactly on Linux,
+    /// and both pages say the CH9329 is alpha on every system.
+    #[test]
+    fn the_panel_shows_serial_fields_only_on_linux() {
+        let linux = cfg!(target_os = "linux");
+        let mut config = config_abc();
+        config.devices[0].kvm = Some(pouncelot_config::KvmConfig {
+            enabled: true,
+            serial_port: Some("/dev/ttyUSB0".to_string()),
+            ..Default::default()
+        });
+
+        // A tall screen, as painted() uses: the source page is long and the
+        // KVM block sits at its end, below the fold on a small screen.
+        // The source detail is a ScrollArea clipped to the window height, so
+        // the KVM block at its end paints only after scrolling down to it:
+        // send wheel events over the detail pane, then measure.
+        let painted_scrolled = |panel: &mut SettingsPanel| -> Vec<(String, f32)> {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(3840.0, 8000.0));
+            let mut texts = Vec::new();
+            for frame in 0..6 {
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                if frame < 4 {
+                    // Hover the detail pane (right of the 40% source list) so
+                    // the wheel scrolls its ScrollArea, then scroll down.
+                    input.events.push(egui::Event::PointerMoved(egui::Pos2 {
+                        x: 2500.0,
+                        y: 4000.0,
+                    }));
+                    input.events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::Vec2 { x: 0.0, y: -20.0 },
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let output = ctx.run_ui(input, |ui| {
+                    panel.render(ui.ctx());
+                });
+                texts = settings_sections::painted_texts(&output);
+            }
+            texts
+        };
+
+        let mut panel = SettingsPanel::default();
+        panel.open(&config, Section::Sources);
+        panel.select_source(0);
+        let source_texts = painted_scrolled(&mut panel);
+        let shown: Vec<&str> = source_texts.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            shown.iter().any(|t| t.contains("Serial port")),
+            linux,
+            "the source page shows the serial fields exactly on Linux: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|t| t.to_lowercase().contains("alpha")),
+            "the source page says alpha on every system: {shown:?}"
+        );
+
+        let mut panel = SettingsPanel::default();
+        panel.open(&config, Section::Kvm);
+        let kvm_texts = painted_scrolled(&mut panel);
+        let shown: Vec<&str> = kvm_texts.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            shown.iter().any(|t| t.contains("Serial port")),
+            linux,
+            "the control section shows the serial column exactly on Linux: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|t| t.to_lowercase().contains("alpha")),
+            "the control section says alpha on every system: {shown:?}"
+        );
+    }
+
     #[test]
     fn a_mistyped_address_cannot_be_added() {
         for (host, ok) in [("", false), ("192..168.1.20", false), ("192.168.1", false), ("192.168.1.20", true), ("pc", true)] {
