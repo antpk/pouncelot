@@ -2,6 +2,7 @@
 ///
 /// Provides a decorationless window system backed by winit with wgpu GPU rendering.
 
+#[path = "settings/config.rs"]
 pub mod config;
 pub mod window;
 pub mod clipboard;
@@ -45,27 +46,43 @@ mod video_rect;
 pub mod app_menu;
 #[path = "menus/feed_menu.rs"]
 pub mod feed_menu;
+#[path = "settings/settings_panel.rs"]
 pub mod settings_panel;
+#[path = "settings/source_editor.rs"]
 pub mod source_editor;
+#[path = "settings/card_modes.rs"]
 pub mod card_modes;
+#[path = "settings/remote_editor.rs"]
 pub mod remote_editor;
+#[path = "settings/sources_list.rs"]
 pub mod sources_list;
+#[path = "settings/vnc_editor.rs"]
 pub mod vnc_editor;
+#[path = "settings/password_editor.rs"]
 pub mod password_editor;
+#[path = "settings/ca_check.rs"]
 pub mod ca_check;
+#[path = "settings/spice_editor.rs"]
 pub mod spice_editor;
+#[path = "settings/rdp_editor.rs"]
 pub mod rdp_editor;
+#[path = "settings/certificate_check.rs"]
 pub mod certificate_check;
+#[path = "settings/incus_picker.rs"]
 pub mod incus_picker;
 #[path = "input/vnc_keysym.rs"]
 pub mod vnc_keysym;
 #[path = "input/pc_scancode.rs"]
 pub mod pc_scancode;
+#[path = "settings/config_save.rs"]
 pub mod config_save;
+#[path = "settings/config_watch.rs"]
 pub mod config_watch;
 pub mod new_window;
+#[path = "settings/settings_sections.rs"]
 pub mod settings_sections;
 pub mod welcome;
+#[path = "settings/live_apply.rs"]
 pub mod live_apply;
 pub mod telemetry;
 
