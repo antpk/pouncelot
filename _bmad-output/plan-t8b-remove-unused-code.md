@@ -72,7 +72,7 @@ context:
 - [x] `docs/building.md`, `docs/architecture.md`, `docs/configuration.md` -- drop the telemetry feature row and telemetry mentions -- docs match code (task A2)
 
 **Part B — remove dead benchmark functions** (its own commit):
-- [ ] `crates/core_pipeline/src/benchmark.rs` -- delete `report_stats` and `run_benchmark`; fix the stale `--features telemetry` comment near line 394 -- dead code gone
+- [x] `crates/core_pipeline/src/benchmark.rs` -- delete `report_stats` and `run_benchmark`; fix the stale `--features telemetry` comment near line 394 -- dead code gone
 
 **Acceptance Criteria:**
 - `cargo check --all` and the test suite pass with default features and with `--features benchmark`; no `telemetry` string remains in `crates/` except `carry_over.rs` (old-file handling) and the overlay strip naming.
@@ -102,6 +102,8 @@ Kept (cover live code): all 7 tests in `crates/core_pipeline/src/benchmark.rs` (
 ## Implementation Notes
 
 Plan approved by the brief from the planning thread (scope agreed by the owner); no separate checkpoint.
+
+Part B (two functions in one file) was made by the thread's own agent, without a Qwen task.
 
 `--benchmark --duration 3` with the mock source on the unchanged code prints the table and JSON and exits 1, because the mock paces frames and misses the 15 ms target.
 

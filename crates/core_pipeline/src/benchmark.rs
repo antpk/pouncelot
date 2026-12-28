@@ -362,33 +362,6 @@ pub fn validate_target(stats: &LatencyStats) -> bool {
     stats.p99 <= 15.0
 }
 
-/// Legacy report function for backward compatibility.
-pub fn report_stats(stats: &LatencyStats) {
-    log::info!("=== Benchmark Results ===");
-    log::info!("Samples: {}", stats.sample_count);
-    log::info!("Min MS: {:.3}", stats.min);
-    log::info!("Max MS: {:.3}", stats.max);
-    log::info!("Mean MS: {:.3}", stats.mean);
-    log::info!("P50 MS: {:.3}", stats.p50);
-    log::info!("P95 MS: {:.3}", stats.p95);
-    log::info!("P99 MS: {:.3}", stats.p99);
-    log::info!("Target (≤15ms): {}", if validate_target(stats) { "PASS" } else { "FAIL" });
-    log::info!("========================");
-}
-
-/// Legacy compatibility wrapper — now delegates to run_real_benchmark in mock mode.
-pub fn run_benchmark(duration_secs: u64, fps: u32) -> LatencyStats {
-    // Deprecated: uses mock mode to measure real conversion latency without hardware.
-    let result = run_real_benchmark(duration_secs as f64, fps, true);
-    match result {
-        Ok(r) => r.stats,
-        Err(e) => {
-            log::error!("Benchmark failed: {}", e);
-            LatencyStats::default()
-        }
-    }
-}
-
 /// Benchmark MJPEG decode throughput at various resolutions.
 ///
 /// This is a manual benchmark — requires actual MJPEG frames from the MacroSilicon cards
