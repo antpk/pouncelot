@@ -1759,10 +1759,20 @@ pub struct AudioPlaybackStream {
     output_device_name: Option<String>,
 }
 
+/// "Silence in the player": a fresh empty ring, so the playback stream
+/// has nothing to play until a real source's ring takes over. One helper
+/// for every place that needs it — the playback stream's first ring and
+/// the pipeline's "the active source just went away" swap (task D2) — so
+/// the size cannot drift apart between them.
+fn silence_ring() -> Arc<RingBuffer> {
+    // 10 ms at 48 kHz stereo.
+    Arc::new(RingBuffer::new(960))
+}
+
 impl AudioPlaybackStream {
     pub fn new(output_device_name: Option<String>) -> Self {
         // Start with an empty ring buffer (outputs silence until first capture starts)
-        let empty_rb = Arc::new(RingBuffer::new(960)); // 10ms at 48kHz stereo
+        let empty_rb = silence_ring();
         Self {
             stream: Mutex::new(None),
             active: Arc::new(Mutex::new(false)),
@@ -1941,10 +1951,17 @@ impl AudioPipeline {
     /// Remove a previously registered external source. If it was the active
     /// device, the pipeline falls back to having no active device so a later
     /// [`Self::set_active_device`] with the same name fails instead of
-    /// silently staying on the removed source.
+    /// silently staying on the removed source — and the player gets a new
+    /// empty ring at once, so the rest of the removed source's sound is
+    /// never played (and a source that goes on writing into its old ring
+    /// cannot sneak its new sound past the switch).
     pub fn remove_external_source(&mut self, name: &str) {
+        let was_active = self.active_device.as_deref() == Some(name);
         self.external_sources.remove(name);
-        if self.active_device.as_deref() == Some(name) {
+        if was_active {
+            if let Some(ref playback) = self.playback {
+                playback.set_ring_buffer(silence_ring());
+            }
             self.active_device = None;
         }
     }
@@ -2095,6 +2112,11 @@ impl AudioPipeline {
             return Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", device_name)));
         };
 
+        // Empty the ring BEFORE the player gets it: sound the new source
+        // collected during an earlier stint (or while it sat inactive) is
+        // old, and must not be played after the switch (row W6).
+        ring.clear();
+
         if let Some(ref mut playback) = self.playback {
             playback.set_ring_buffer(ring);
         }
@@ -2110,6 +2132,8 @@ impl AudioPipeline {
     /// [`Self::restart_capture`] reopens it only when the card is chosen
     /// again; if it was the active device, the pipeline forgets it, so a
     /// later [`Self::set_active_device`] with the same name really switches.
+    /// When the stopped capture was the active device, the player gets a
+    /// new empty ring at once, so the rest of its sound is never played.
     /// An unknown name does nothing.
     pub fn stop_capture(&mut self, name: &str) {
         let Some(capture) = self.captures.get_mut(name) else {
@@ -2125,6 +2149,11 @@ impl AudioPipeline {
             capture.stopped_pending_restart = true;
         }
         if self.active_device.as_deref() == Some(name) {
+            // The player gets a new empty ring at once, so the rest of
+            // the stopped capture's sound is never played (row W5).
+            if let Some(ref playback) = self.playback {
+                playback.set_ring_buffer(silence_ring());
+            }
             self.active_device = None;
         }
     }
@@ -3218,6 +3247,194 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
             Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
         }
+    }
+
+    // ---- Rows W5 and W6: silence at once when a source goes away or
+    // comes back (task D2). ----
+
+    /// W5: removing the ACTIVE external source puts a new, empty ring into
+    /// the player — the old ring is no longer played, so whatever the
+    /// removed source (or anything else) still writes into it is not heard.
+    #[test]
+    fn removing_the_active_external_source_gives_the_player_a_new_empty_ring() {
+        let mut pipeline = pipeline_with_playback();
+        let ring = Arc::new(RingBuffer::new(960));
+        pipeline.add_external_source("feed", Arc::clone(&ring));
+        pipeline.set_active_device("feed").expect("activate");
+        ring.write(&[1i16; 100]);
+        assert_eq!(playback_ring(&pipeline).available(), 100);
+
+        pipeline.remove_external_source("feed");
+
+        let new_ring = playback_ring(&pipeline);
+        assert!(
+            !Arc::ptr_eq(&new_ring, &ring),
+            "the player must get a NEW ring, not the removed one"
+        );
+        assert_eq!(new_ring.available(), 0, "the new ring must be empty");
+
+        // Sound written to the removed ring afterwards is not heard.
+        ring.write(&[2i16; 50]);
+        assert_eq!(
+            playback_ring(&pipeline).available(),
+            0,
+            "the removed ring must not feed the player any more"
+        );
+    }
+
+    /// W5: the same for stopping the ACTIVE capture — the player gets a new
+    /// empty ring at once, and the stopped capture's ring is dead.
+    #[test]
+    fn stopping_the_active_capture_gives_the_player_a_new_empty_ring() {
+        let (mut pipeline, _dropped) =
+            pipeline_with_fake_capture("card", Some("plughw:3,0".to_string()));
+        pipeline.set_active_device("card").expect("activate");
+        let capture_ring = pipeline.captures["card"].ring_buffer();
+        capture_ring.write(&[3i16; 50]);
+        assert_eq!(playback_ring(&pipeline).available(), 50);
+
+        pipeline.stop_capture("card");
+
+        let new_ring = playback_ring(&pipeline);
+        assert!(
+            !Arc::ptr_eq(&new_ring, &capture_ring),
+            "the player must get a NEW ring, not the stopped capture's"
+        );
+        assert_eq!(new_ring.available(), 0, "the new ring must be empty");
+
+        capture_ring.write(&[4i16; 25]);
+        assert_eq!(
+            playback_ring(&pipeline).available(),
+            0,
+            "the stopped capture's ring must not feed the player any more"
+        );
+    }
+
+    /// W5: removing a source that is NOT active leaves the player's ring
+    /// exactly as it is — the active sound keeps playing.
+    #[test]
+    fn removing_an_inactive_source_leaves_the_player_ring_alone() {
+        let mut pipeline = pipeline_with_playback();
+        let ring_a = Arc::new(RingBuffer::new(960));
+        let ring_b = Arc::new(RingBuffer::new(960));
+        pipeline.add_external_source("feed-a", Arc::clone(&ring_a));
+        pipeline.add_external_source("feed-b", Arc::clone(&ring_b));
+        pipeline.set_active_device("feed-a").expect("activate a");
+        ring_a.write(&[5i16; 32]);
+
+        pipeline.remove_external_source("feed-b");
+
+        assert!(
+            Arc::ptr_eq(&playback_ring(&pipeline), &ring_a),
+            "the player must still consume the active ring"
+        );
+        assert_eq!(playback_ring(&pipeline).available(), 32);
+    }
+
+    /// W5: stopping a capture that is NOT active leaves the player's ring
+    /// exactly as it is.
+    #[test]
+    fn stopping_an_inactive_capture_leaves_the_player_ring_alone() {
+        let (mut pipeline, _dropped) =
+            pipeline_with_fake_capture("card-a", Some("plughw:3,0".to_string()));
+        pipeline.add_capture("card-b", None).expect("capture add");
+        let (fake_b, dropped_b, _pauses) = FakeStream::new();
+        let cap_b = pipeline.captures.get_mut("card-b").expect("card-b");
+        *cap_b.stream.lock().expect("stream lock") = Some(Box::new(fake_b));
+        *cap_b.active.lock().expect("active lock") = true;
+        pipeline.set_active_device("card-a").expect("activate card-a");
+        let ring_a = pipeline.captures["card-a"].ring_buffer();
+        ring_a.write(&[6i16; 64]);
+
+        pipeline.stop_capture("card-b");
+
+        assert!(dropped_b.load(Ordering::SeqCst), "card-b's stream closes");
+        assert!(
+            Arc::ptr_eq(&playback_ring(&pipeline), &ring_a),
+            "the player must still consume the active ring"
+        );
+        assert_eq!(playback_ring(&pipeline).available(), 64);
+    }
+
+    /// W6: switching to a source empties its ring BEFORE the player gets
+    /// it — old sound from an earlier stint is gone, and sound written
+    /// after the switch is heard.
+    #[test]
+    fn switching_to_a_source_clears_its_ring_before_the_player_gets_it() {
+        let mut pipeline = pipeline_with_playback();
+        let ring_a = Arc::new(RingBuffer::new(960));
+        let ring_b = Arc::new(RingBuffer::new(960));
+        pipeline.add_external_source("feed-a", Arc::clone(&ring_a));
+        pipeline.add_external_source("feed-b", Arc::clone(&ring_b));
+
+        // feed-b collects old sound while feed-a is active.
+        pipeline.set_active_device("feed-a").expect("activate a");
+        ring_b.write(&[7i16; 80]);
+
+        pipeline.set_active_device("feed-b").expect("activate b");
+
+        let player_ring = playback_ring(&pipeline);
+        assert!(Arc::ptr_eq(&player_ring, &ring_b));
+        assert_eq!(
+            player_ring.available(),
+            0,
+            "the old sound in feed-b's ring must be gone after the switch"
+        );
+
+        ring_b.write(&[8i16; 16]);
+        assert_eq!(playback_ring(&pipeline).available(), 16);
+    }
+
+    /// W6: choosing the active source again does nothing — its sound is
+    /// kept, not cleared.
+    #[test]
+    fn choosing_the_active_source_again_keeps_its_sound() {
+        let mut pipeline = pipeline_with_playback();
+        let ring_a = Arc::new(RingBuffer::new(960));
+        pipeline.add_external_source("feed-a", Arc::clone(&ring_a));
+        pipeline.set_active_device("feed-a").expect("activate");
+        ring_a.write(&[9i16; 64]);
+
+        pipeline.set_active_device("feed-a").expect("choose again");
+
+        assert!(
+            Arc::ptr_eq(&playback_ring(&pipeline), &ring_a),
+            "the player must still consume the same ring"
+        );
+        assert_eq!(
+            playback_ring(&pipeline).available(),
+            64,
+            "choosing the active source again must not clear its sound"
+        );
+    }
+
+    /// W6: switching A → B → A plays nothing from A's first time — the
+    /// ring is cleared on every real switch.
+    #[test]
+    fn switching_a_to_b_to_a_plays_nothing_from_as_first_time() {
+        let mut pipeline = pipeline_with_playback();
+        let ring_a = Arc::new(RingBuffer::new(960));
+        let ring_b = Arc::new(RingBuffer::new(960));
+        pipeline.add_external_source("feed-a", Arc::clone(&ring_a));
+        pipeline.add_external_source("feed-b", Arc::clone(&ring_b));
+
+        // A's first stint: old sound accumulates.
+        pipeline.set_active_device("feed-a").expect("activate a");
+        ring_a.write(&[10i16; 64]);
+
+        pipeline.set_active_device("feed-b").expect("activate b");
+        pipeline.set_active_device("feed-a").expect("back to a");
+
+        let player_ring = playback_ring(&pipeline);
+        assert!(Arc::ptr_eq(&player_ring, &ring_a));
+        assert_eq!(
+            player_ring.available(),
+            0,
+            "nothing from A's first time may be played"
+        );
+
+        ring_a.write(&[11i16; 16]);
+        assert_eq!(playback_ring(&pipeline).available(), 16);
     }
 
     #[test]
