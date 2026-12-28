@@ -13,10 +13,12 @@ mkdir -p "$logs" "$homes"
 
 # Prints why the tests in a log failed. With --test-threads=1 --nocapture there
 # is no captured "failures:" block, so a failed test's panic message and its own
-# output stand between its "test <name> ... " line and the word "FAILED"; those
-# lines are printed for the failed tests only (the names in the log's "failures:"
-# list), the last 60 of them per test and 300 per program at most. A program that
-# died before finishing -- a crash, an abort, the five minute alarm -- leaves no
+# output stand between its "test <name> ... " line and the next test's line, the
+# "test result" line or the "failures:" list; those lines are printed for the
+# failed tests only (the names in the log's "failures:" list). A part always
+# keeps its "test <name> ... " header line plus the last 59 lines of the part,
+# so 60 per test and 300 per program at most. A program that died before
+# finishing -- a crash, an abort, the five minute alarm -- leaves no
 # "test result" line: the last 80 lines of its log are printed instead, as they
 # are whenever no such part is found. The whole report is echoed in one piece, since programs run in parallel.
 failure_report() {
@@ -33,22 +35,38 @@ failure_report() {
             if (inflist) { inflist = 0 }
             next
         }
-        {
-            if (!cap) {
-                if ($1 == "test" && $3 == "..." && ($2 in failed)) { cap = 1; n = 0; buf[n++] = $0 }
-                next
-            }
-            if ($0 ~ /^FAILED[ \t]*$/) {
-                cap = 0
-                start = (n > 60) ? n - 60 : 0
-                room = 300 - total
-                if (room <= 0) next
-                if (n - start > room) start = n - room
-                for (i = start; i < n; i++) { print buf[i]; total++ }
-                next
-            }
-            buf[n++] = $0
+        function flush(    count, room, first, i) {
+            count = (n > 60) ? 60 : n
+            room = 300 - total
+            if (count > room) count = room
+            if (count <= 0) return
+            print buf[0]; total++ # the header line is always kept
+            first = n - (count - 1)
+            if (first < 1) first = 1
+            for (i = first; i < n; i++) { print buf[i]; total++ }
         }
+        {
+            if (cap) {
+                # A part ends at the next test header, the result line or the
+                # failures list -- not at a FAILED line, which a test may print
+                # itself; the ending line is not part of the report, but it can
+                # itself start the next failed part.
+                if ($0 ~ /^test .* \.\.\./ || $0 ~ /^test result:/ || $0 ~ /^failures:$/) {
+                    flush()
+                    cap = 0
+                    if ($1 == "test" && ($2 in failed) && index($0, " ... ")) {
+                        delete buf; cap = 1; n = 0; buf[n++] = $0
+                    }
+                    next
+                }
+                buf[n++] = $0
+                next
+            }
+            if ($1 == "test" && ($2 in failed) && index($0, " ... ")) {
+                delete buf; cap = 1; n = 0; buf[n++] = $0
+            }
+        }
+        END { if (cap) flush() }
     ' "$log" "$log")"
     if [ -n "$parts" ]; then
         printf '%s\n' "$parts"
