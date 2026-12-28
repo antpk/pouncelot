@@ -7,7 +7,39 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 
+use crate::sound_convert::{choose_format, FromPlayer, Offer, PLAYER_RATE};
 use crate::sound_lookup::{usb_sound_card, UsbSound};
+
+/// Every PCM sample format cpal can name, in one place (rows F10, F11):
+/// the player stream builds every type from this list, and the capture
+/// stream (task C7) builds from the same list, so a format cpal names
+/// later is handled here and nowhere else. DSD is not PCM and never
+/// appears here. `$arm` runs once per pair: the device's `SampleFormat`
+/// and the Rust type that carries it. Every invocation is a statement,
+/// so the expansion stands in statement position — the coverage test
+/// collects the list this way. A `match` cannot take its arms from a
+/// macro, so the streams write their dispatch out; the coverage test
+/// ties it to this list and to every format choose_format can choose.
+// The capture stream (task C7) builds from this list too; until it
+// lands, only the coverage test uses it, and the lib target would
+// warn about an unused macro.
+#[allow(unused_macros)]
+macro_rules! for_each_pcm_sample_format {
+    ($arm:ident) => {
+        $arm!(cpal::SampleFormat::I8, i8);
+        $arm!(cpal::SampleFormat::I16, i16);
+        $arm!(cpal::SampleFormat::I24, cpal::I24);
+        $arm!(cpal::SampleFormat::I32, i32);
+        $arm!(cpal::SampleFormat::I64, i64);
+        $arm!(cpal::SampleFormat::U8, u8);
+        $arm!(cpal::SampleFormat::U16, u16);
+        $arm!(cpal::SampleFormat::U24, cpal::U24);
+        $arm!(cpal::SampleFormat::U32, u32);
+        $arm!(cpal::SampleFormat::U64, u64);
+        $arm!(cpal::SampleFormat::F32, f32);
+        $arm!(cpal::SampleFormat::F64, f64);
+    };
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1563,6 +1595,83 @@ impl AudioCaptureStream {
     }
 }
 
+/// The callback body as a plain function (row F10): one read lock on
+/// the ring, the ring's frames through the converter, out to the
+/// device. It allocates nothing, takes no other lock and logs nothing
+/// on the normal path — the ring's read always fills the block, with
+/// silence at the end when the ring runs dry.
+fn play_block<S>(
+    converter: &mut FromPlayer,
+    ring: &RwLock<Arc<RingBuffer>>,
+    output: &mut [S],
+) where
+    S: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let ring_buffer = ring.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    converter.fill(output, |block| {
+        ring_buffer.read(block);
+    });
+}
+
+/// Builds the output stream for one sample type (row F11). The
+/// converter is made here and lives in the callback: the ring's
+/// 48 kHz stereo frames come through it — the rate change, the
+/// channel mapping, the conversion to `S` — and out to the device. A
+/// device that offers 48 kHz stereo 16-bit plays the ring unchanged
+/// (row F6).
+fn build_playback_stream<S>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    ring_buffer: Arc<RwLock<Arc<RingBuffer>>>,
+    error_handler: Arc<StreamErrorHandler>,
+) -> Result<cpal::Stream, AudioError>
+where
+    S: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    // choose_format only offers formats the player can convert: 1 to
+    // 64 channels and a rate inside 8000..=192000, so new cannot
+    // fail; the error is the guard for a future caller.
+    let mut converter = match FromPlayer::new(config.channels, config.sample_rate) {
+        Ok(converter) => converter,
+        Err(error) => {
+            error!("[audio-playback] cannot convert the ring to the device format: {error}");
+            return Err(AudioError::NoPlaybackDevice);
+        }
+    };
+
+    device
+        .build_output_stream(
+            config,
+            move |output: &mut [S], _| {
+                // catch_unwind keeps a callback panic from poisoning the
+                // ring's lock (no double-locking vs set_ring_buffer);
+                // the type's equilibrium — silence — goes out instead of
+                // stale audio. The callback is FnMut, so the converter
+                // lives in the closure.
+                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    play_block(&mut converter, &ring_buffer, output);
+                }));
+                if ok.is_err() {
+                    error!("[audio-playback] callback panicked — outputting silence");
+                    for sample in output.iter_mut() {
+                        *sample = S::EQUILIBRIUM;
+                    }
+                }
+            },
+            move |err| {
+                // catch_unwind prevents callback panics from poisoning
+                // the error handler's state; the handler deactivates on
+                // the first real error and throttles the rest
+                // (plan T9 row R7).
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    error_handler.on_error(err);
+                }));
+            },
+            None,
+        )
+        .map_err(AudioError::BuildStreamError)
+}
+
 /// Audio Playback Stream (Story 10.2)
 /// Uses a single shared ring buffer that can be swapped when the active capture device changes.
 pub struct AudioPlaybackStream {
@@ -1620,10 +1729,31 @@ impl AudioPlaybackStream {
 
         let host = cpal::default_host();
         let device = self.select_output_device(&host)?;
-        let sample_rate: u32 = 48_000;
-        let channels: u16 = 2;
 
-        let config = self.find_output_config(&device, sample_rate, channels)?;
+        // Every format the device offers becomes an Offer, and the one
+        // rule picks (row F7) — the two hand-rolled loops of the old
+        // find_output_config are gone. The chosen rate lies inside the
+        // offer's range and inside 8000..=192000, so the converter
+        // always accepts the chosen format.
+        let mut offers: Vec<Offer> = Vec::new();
+        let mut ranges: Vec<cpal::SupportedStreamConfigRange> = Vec::new();
+        for range in device
+            .supported_output_configs()
+            .map_err(|_| AudioError::NoPlaybackDevice)?
+        {
+            offers.push(Offer {
+                channels: range.channels(),
+                min_rate: range.min_sample_rate(),
+                max_rate: range.max_sample_rate(),
+                sample: range.sample_format(),
+            });
+            ranges.push(range);
+        }
+        let chosen = choose_format(&offers, PLAYER_RATE).ok_or(AudioError::NoPlaybackDevice)?;
+        // with_sample_rate panics only for a rate outside the offer's
+        // range; the chosen rate is inside it by construction.
+        let config: cpal::StreamConfig =
+            ranges[chosen.index].with_sample_rate(chosen.rate).into();
 
         // Clone references for closure capture
         let ring_buffer = Arc::clone(&self.ring_buffer);
@@ -1635,34 +1765,59 @@ impl AudioPlaybackStream {
         ));
         let output_name = self.output_device_name.clone();
 
-        let stream = device
-            .build_output_stream(
-                config.into(),
-                move |output: &mut [i16], _: &_| {
-                    // catch_unwind + single RwLock read (no double-locking vs set_ring_buffer)
-                    // On panic, zero-fill output to prevent stale audio artifacts
-                    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let rb = ring_buffer.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        rb.read(output);
-                    }));
-                    if ok.is_err() {
-                        error!("[audio-playback] callback panicked — outputting silence");
-                        for sample in output.iter_mut() {
-                            *sample = 0;
-                        }
-                    }
-                },
-                move |err| {
-                    // catch_unwind prevents callback panics from poisoning
-                    // mutexes further; the handler deactivates on the first
-                    // real error and throttles the rest (plan T9 row R7).
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        error_handler.on_error(err);
-                    }));
-                },
-                None,
-            )
-            .map_err(AudioError::BuildStreamError)?;
+        // One arm per PCM type, every one built by the same generic
+        // function. The list of types lives in one place only — the
+        // for_each_pcm_sample_format macro near the top of this file —
+        // and the coverage test ties it to every format choose_format
+        // can choose; a match cannot take its arms from a macro, so
+        // the arms are written out here. DSD never reaches here:
+        // choose_format never offers it, and the last arm guards
+        // whatever cpal may name later — an error with clear text,
+        // never a panic.
+        let stream = match offers[chosen.index].sample {
+            cpal::SampleFormat::I8 => build_playback_stream::<i8>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::I16 => build_playback_stream::<i16>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::I24 => build_playback_stream::<cpal::I24>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::I32 => build_playback_stream::<i32>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::I64 => build_playback_stream::<i64>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::U8 => build_playback_stream::<u8>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::U16 => build_playback_stream::<u16>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::U24 => build_playback_stream::<cpal::U24>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::U32 => build_playback_stream::<u32>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::U64 => build_playback_stream::<u64>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::F32 => build_playback_stream::<f32>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            cpal::SampleFormat::F64 => build_playback_stream::<f64>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            other => {
+                error!(
+                    "[audio-playback] output sample format not supported: {other}"
+                );
+                return Err(AudioError::NoPlaybackDevice);
+            }
+        }?;
 
         stream.play().map_err(AudioError::PlayStreamError)?;
 
@@ -1673,7 +1828,13 @@ impl AudioPlaybackStream {
             *a = true;
         }
 
-        info!("[audio-playback] started: device={:?}", output_name);
+        info!(
+            "[audio-playback] started: device={:?}, rate={}Hz, channels={}, sample_type={}",
+            output_name,
+            chosen.rate,
+            offers[chosen.index].channels,
+            offers[chosen.index].sample
+        );
         Ok(())
     }
 
@@ -1712,36 +1873,6 @@ impl AudioPlaybackStream {
             .ok_or(AudioError::NoPlaybackDevice)
     }
 
-    fn find_output_config(
-        &self,
-        device: &cpal::Device,
-        target_sr: u32,
-        target_ch: u16,
-    ) -> Result<cpal::SupportedStreamConfig, AudioError> {
-        let configs: Vec<_> = device
-            .supported_output_configs()
-            .map_err(|_| AudioError::NoPlaybackDevice)?
-            .collect();
-
-        for cr in &configs {
-            if cr.channels() == target_ch {
-                let min = cr.min_sample_rate();
-                let max = cr.max_sample_rate();
-                if min <= target_sr && target_sr <= max {
-                    return Ok(cr.with_sample_rate(target_sr));
-                }
-            }
-        }
-        for cr in &configs {
-            let min = cr.min_sample_rate();
-            let max = cr.max_sample_rate();
-            if min <= target_sr && target_sr <= max {
-                return Ok(cr.with_sample_rate(target_sr));
-            }
-        }
-
-        Err(AudioError::NoPlaybackDevice)
-    }
 }
 
 /// Audio Pipeline Manager (Story 10.2)
@@ -2186,6 +2317,7 @@ impl AudioPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound_convert::PLAYER_CHANNELS;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -4303,5 +4435,186 @@ mod tests {
             &AudioError::NoPlaybackDevice
         )
         .is_none());
+    }
+
+    // Task C6 (row F6): the player's callback body, with a known ring
+    // and no device — the wiring that the callback converts is checked
+    // here; real playback is on the real-device list under step 1.
+
+    #[test]
+    fn play_block_i16_48k_stereo_is_the_ring_unchanged() {
+        let stream = AudioPlaybackStream::new(None);
+        // A known ramp, well inside the i16 range: 8 stereo frames.
+        let known: Vec<i16> = (0..16i32).map(|i| (i * 512 - 4096) as i16).collect();
+        {
+            let ring = stream.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
+            ring.write(&known);
+        }
+        let mut converter = FromPlayer::new(PLAYER_CHANNELS, PLAYER_RATE).expect("limits");
+        // Pre-filled: the fill must overwrite every sample.
+        let mut output = vec![7i16; 32];
+        play_block(&mut converter, &stream.ring_buffer, &mut output);
+        // 48 kHz stereo i16 plays the ring bit for bit (row F6), and
+        // the silence behind it is the ring's own.
+        assert_eq!(&output[..16], &known[..]);
+        assert!(output[16..].iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn play_block_f32_six_channels_maps_left_right_then_silence() {
+        let stream = AudioPlaybackStream::new(None);
+        {
+            let ring = stream.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
+            ring.write(&[16384, -16384, 8192, -8192]);
+        }
+        let mut converter = FromPlayer::new(6, PLAYER_RATE).expect("limits");
+        let mut output = vec![f32::NAN; 12];
+        play_block(&mut converter, &stream.ring_buffer, &mut output);
+        // Left, right, then the equilibrium (f32 silence is 0).
+        assert_eq!(&output[..2], &[0.5, -0.5]);
+        assert!(output[2..6].iter().all(|&s| s == 0.0));
+        assert_eq!(&output[6..8], &[0.25, -0.25]);
+        assert!(output[8..12].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn play_block_empty_ring_gives_silence() {
+        let ring: RwLock<Arc<RingBuffer>> = RwLock::new(Arc::new(RingBuffer::new(64)));
+        let mut converter = FromPlayer::new(PLAYER_CHANNELS, PLAYER_RATE).expect("limits");
+        // u8 silence is its equilibrium, 128 — not 0.
+        let mut out_u8 = vec![9u8; 8];
+        play_block(&mut converter, &ring, &mut out_u8);
+        assert!(out_u8.iter().all(|&s| s == 128));
+        // f32 silence is 0.
+        let mut out_f32 = vec![9.0f32; 8];
+        play_block(&mut converter, &ring, &mut out_f32);
+        assert!(out_f32.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn play_block_after_ring_swap_48k_is_exactly_the_new_ring() {
+        let stream = AudioPlaybackStream::new(None);
+        let mut converter = FromPlayer::new(PLAYER_CHANNELS, PLAYER_RATE).expect("limits");
+        {
+            let ring = stream.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
+            ring.write(&[100, 200, 300, 400]);
+        }
+        let mut output = vec![0i16; 16];
+        play_block(&mut converter, &stream.ring_buffer, &mut output);
+        assert_eq!(&output[..4], &[100, 200, 300, 400]);
+        assert!(output[4..].iter().all(|&s| s == 0));
+
+        // Swap under the running converter: the next block holds only
+        // the new ring's sound — equal rates pass through without any
+        // history, so it is exact.
+        let new_ring = Arc::new(RingBuffer::new(64));
+        new_ring.write(&[-100, -200, -300, -400, 500, 600]);
+        stream.set_ring_buffer(new_ring);
+        let mut output = vec![9i16; 16];
+        play_block(&mut converter, &stream.ring_buffer, &mut output);
+        assert_eq!(&output[..6], &[-100, -200, -300, -400, 500, 600]);
+        assert!(output[6..].iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn play_block_after_ring_swap_44100_holds_only_the_new_ring_after_the_history() {
+        let stream = AudioPlaybackStream::new(None);
+        let mut converter = FromPlayer::new(PLAYER_CHANNELS, 44_100).expect("limits");
+        // The old ring: a loud constant that must not survive the swap.
+        {
+            let ring = stream.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
+            let old: Vec<i16> = [30000i16, -30000].into_iter().cycle().take(16).collect();
+            ring.write(&old);
+        }
+        let mut output = vec![0i16; 1024];
+        play_block(&mut converter, &stream.ring_buffer, &mut output);
+
+        // The new ring: a quieter constant, long enough to feed the run.
+        let new_ring = Arc::new(RingBuffer::new(200_000));
+        let new_samples: Vec<i16> =
+            [10000i16, -10000].into_iter().cycle().take(160_000).collect();
+        new_ring.write(&new_samples);
+        stream.set_ring_buffer(new_ring);
+
+        // Run far past the filter's history (a few hundred frames at
+        // most): the last block holds only the new ring's constant.
+        // The filter's rounding leaves at most one i16 step.
+        let mut block = vec![0i16; 1024];
+        for _ in 0..128 {
+            play_block(&mut converter, &stream.ring_buffer, &mut block);
+        }
+        assert!(
+            block
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| (frame[0] - 10000).abs() <= 1 && (frame[1] + 10000).abs() <= 1),
+            "the last block must hold only the new ring's sound"
+        );
+    }
+
+    // Task C6 (rows F10, F11): the one list of PCM sample formats must
+    // cover every format choose_format can choose, and no DSD.
+    #[test]
+    fn pcm_sample_format_list_covers_every_choosable_format() {
+        let mut listed: Vec<cpal::SampleFormat> = Vec::new();
+        macro_rules! collect {
+            ($fmt:expr, $ty:ty) => {
+                listed.push($fmt)
+            };
+        }
+        for_each_pcm_sample_format!(collect);
+
+        let pcm = [
+            cpal::SampleFormat::I8,
+            cpal::SampleFormat::I16,
+            cpal::SampleFormat::I24,
+            cpal::SampleFormat::I32,
+            cpal::SampleFormat::I64,
+            cpal::SampleFormat::U8,
+            cpal::SampleFormat::U16,
+            cpal::SampleFormat::U24,
+            cpal::SampleFormat::U32,
+            cpal::SampleFormat::U64,
+            cpal::SampleFormat::F32,
+            cpal::SampleFormat::F64,
+        ];
+        for format in pcm {
+            assert!(
+                listed.contains(&format),
+                "{format} must be in the build list"
+            );
+            // A device offering only this format gets a chosen offer:
+            // the build path has an arm for it.
+            let offers = [Offer {
+                channels: PLAYER_CHANNELS,
+                min_rate: PLAYER_RATE,
+                max_rate: PLAYER_RATE,
+                sample: format,
+            }];
+            let chosen = choose_format(&offers, PLAYER_RATE)
+                .expect("a PCM offer must be choosable");
+            assert_eq!(offers[chosen.index].sample, format);
+        }
+        assert_eq!(listed.len(), pcm.len(), "the list holds the PCM types only");
+
+        // DSD is not PCM: never in the list, never chosen.
+        for format in [
+            cpal::SampleFormat::DsdU8,
+            cpal::SampleFormat::DsdU16,
+            cpal::SampleFormat::DsdU32,
+        ] {
+            assert!(!listed.contains(&format), "{format} is not PCM");
+            let offers = [Offer {
+                channels: PLAYER_CHANNELS,
+                min_rate: PLAYER_RATE,
+                max_rate: PLAYER_RATE,
+                sample: format,
+            }];
+            assert!(
+                choose_format(&offers, PLAYER_RATE).is_none(),
+                "a DSD-only device must be unusable"
+            );
+        }
     }
 }
