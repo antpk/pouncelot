@@ -3,7 +3,7 @@ title: 'T6: tidy the repository'
 type: chore
 ticket: ''
 created: '2026-12-28'
-status: ready-for-dev
+status: in-review
 baseline_revision: 'c59cb9b'
 route: full
 route_source: auto
@@ -86,15 +86,15 @@ E, wording (2.6, 1.4).
 
 **Execution:** each task is one Qwen run of `bmad-build-auto` with its own commit.
 - [x] A1: remove the `windowing` monitor module and the `cli_interface` library target, with dependencies only it used.
-- [ ] A2: remove the four `core_pipeline` items.
-- [ ] A3: remove the three `device_manager` items.
-- [ ] B: delete the leftovers and their references.
-- [ ] C: `git mv` the 14 crates to `crates/` and fix the paths, one commit.
-- [ ] D: move the sample config to `assets/`.
-- [ ] E1: README and `docs/configuration.md` wording; split the README row into SPICE (not tested) and Incus (no) on Windows.
-- [ ] E2: settings page as in the matrix; `render_kvm_block` and `render_kvm_overview` take `serial_supported`, callers pass `cfg!(target_os = "linux")`; tests for R26-1, R26-2, R26-4.
-- [ ] F: (added by the planning thread, 2026-12-28) `scripts/run-tests-macos.sh` also prints the failed tests' panic message and captured output, length capped, and still fails; record in `deferred-work.md` that `vnc_input_a_b_a_keeps_each_source_clean` failed once on the Mac and passed on the second run. If it fails in this row's Mac build, read the text and tell the planning thread before running again.
-- [ ] Tick 1.4 (Incus row), 2.1 to 2.6 and 2.8 in the initiative plan.
+- [x] A2: remove the four `core_pipeline` items.
+- [x] A3: remove the three `device_manager` items.
+- [x] B: delete the leftovers and their references.
+- [x] C: `git mv` the 14 crates to `crates/` and fix the paths, one commit.
+- [x] D: move the sample config to `assets/`.
+- [x] E1: README and `docs/configuration.md` wording; split the README row into SPICE (not tested) and Incus (no) on Windows.
+- [x] E2: settings page as in the matrix; `render_kvm_block` and `render_kvm_overview` take `serial_supported`, callers pass `cfg!(target_os = "linux")`; tests for R26-1, R26-2, R26-4.
+- [x] F: (added by the planning thread, 2026-12-28) `scripts/run-tests-macos.sh` also prints the failed tests' panic message and captured output, length capped, and still fails; record in `deferred-work.md` that `vnc_input_a_b_a_keeps_each_source_clean` failed once on the Mac and passed on the second run. If it fails in this row's Mac build, read the text and tell the planning thread before running again.
+- [x] Tick 1.4 (Incus row), 2.1 to 2.6 and 2.8 in the initiative plan.
 
 **Acceptance Criteria:**
 - `make ci-local` (in the image `pouncelot-build-public`), `make check-windows`, `make check-macos`, `scripts/check-source-kinds.sh` pass.
@@ -110,6 +110,11 @@ E, wording (2.6, 1.4).
 - For the owner: the rest of the never-enabled `telemetry` feature (in `cli_interface` and `core_pipeline`, with tests that never run) is left, because 2.8 names only the library target.
 
 - A1: `serde` dropped and `serde_json` moved to dev-dependencies of `cli_interface`. `core_pipeline::benchmark::run_benchmark` and `report_stats` now have no caller; left, for the owner.
+
+- A to F built by Qwen (low thinking) with `bmad-build-auto`, one plan file each (`plan-t6-task-*.md`).
+- C: the move left `scripts/run-tests-macos.sh` stripping `crates/` from the folder it found; fixed by the thread, with comments that named old crate paths.
+- F: the thread added the fall-back to the end of the log when no failure text is found.
+- Checks on the built tree: `ci-local` 1846 passed, 0 failed, 57 ignored (1843 before; the three new tests are those of E2; no test removed); `check-windows`, `check-macos`, `check-source-kinds.sh`, AppImage, Windows zip pass; a fresh clone with submodules builds. The AppImage script names the old image, so a temporary copy with the public image was run.
 
 ## Plan Change Log
 
