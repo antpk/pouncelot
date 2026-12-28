@@ -137,7 +137,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
   - Log names change with the module paths: check that the log filters and the documented `RUST_LOG` examples still work.
   - Change the rule in `AGENTS.md` ("no nested module directories") to: one level of folders, in crates with more than about 20 files. **Done 2026-12-28.** The module tree stayed flat (`#[path]`), so module, test and log names did not change.
 - 2.8 Remove the production code that only tests use, with its tests, as listed under "What else turned up" in `test-review.md`. Check each for callers on all three systems and behind every feature first. Built in T6, in its own commits. (Owner, 2026-12-27.) **Done 2026-12-28.**
-- 2.9 Remove the `telemetry` feature, which no build switches on, with its code and tests, and `benchmark::run_benchmark` and `report_stats`, which nothing calls. Check for callers on all three systems first. `--benchmark` and the frame-rate display stay. (Owner, 2026-12-28.)
+- 2.9 Remove the `telemetry` feature, which no build switches on, with its code and tests, and `benchmark::run_benchmark` and `report_stats`, which nothing calls. Check for callers on all three systems first. `--benchmark` and the frame-rate display stay. (Owner, 2026-12-28.) **Done 2026-12-28.**
 
 These stay in the root because tools look for them there: `.agents`, `.claude`, `.opencode`, `.github`, `.cargo`, `.bmad-loop`, `_bmad`, `_bmad-output`, `skills-lock.json`.
 

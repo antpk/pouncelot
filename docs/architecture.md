@@ -38,7 +38,7 @@ The fourteen crates live in `crates/`.
 | Crate | Description |
 |---|---|
 | `cli_interface` | Binary entry point (`pouncelot`). CLI flags, config loading, capture thread, network/driver feed wiring. |
-| `core_pipeline` | V4L2/FFmpeg capture, frame splitting and fallback conversion, buffer pool wrapper, audio (`cpal`), benchmark. |
+| `core_pipeline` | V4L2/FFmpeg capture, frame splitting and fallback conversion, buffer pool wrapper, audio (`cpal`) and benchmark. |
 | `device_manager` | V4L2 discovery, hot-plug monitor, config loading, app paths, secret store, device claims (locks), Project X carry-over. |
 | `gamestream_client` | GameStream client for Sunshine: identity, mTLS HTTP with certificate pinning, pairing, host API, video/audio/input. |
 | `incus_client` | Reads Incus client config, lists VMs over the Incus API, and bridges console websockets over a local socket. |
