@@ -46,29 +46,42 @@ use log::info;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
+#[path = "startup/appimage_env.rs"]
 mod appimage_env;
 #[cfg(windows)]
-#[path = "windows_start.rs"]
+#[path = "startup/windows_start.rs"]
 mod app_start;
 #[cfg(target_os = "macos")]
-#[path = "mac_start.rs"]
+#[path = "startup/mac_start.rs"]
 mod app_start;
 #[cfg(feature = "audio")]
+#[path = "startup/audio_start.rs"]
 mod audio_start;
+#[path = "startup/cli_commands.rs"]
 mod cli_commands;
+#[path = "startup/config_start.rs"]
 mod config_start;
+#[path = "startup/window_start.rs"]
 mod window_start;
+#[path = "startup/monitor_start.rs"]
 mod monitor_start;
+#[path = "startup/log_setup.rs"]
 mod log_setup;
 #[path = "feeds/capture_loop.rs"]
 mod capture_loop;
+#[path = "startup/capture_start.rs"]
 mod capture_start;
+#[path = "startup/stdin_commands.rs"]
 mod stdin_commands;
 #[cfg(unix)]
+#[path = "startup/stop_signals.rs"]
 mod stop_signals;
+#[path = "startup/shutdown.rs"]
 mod shutdown;
 #[cfg(feature = "telemetry")]
+#[path = "startup/telemetry_start.rs"]
 mod telemetry_start;
+
 #[path = "feeds/source_driver.rs"]
 mod source_driver;
 #[path = "feeds/drivers.rs"]
