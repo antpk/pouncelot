@@ -3,7 +3,7 @@ title: 'T5e: a lost capture card no longer ends the capture thread'
 type: bugfix
 ticket: ''
 created: '2026-12-27'
-status: in-review
+status: built
 baseline_revision: 'd818f9a2894559ceca3f387a4bb314d57337b1f8'
 route: full
 route_source: auto
@@ -91,7 +91,8 @@ context:
 - Dropping a cpal stream joins its worker thread, and `stop()` held the lock that the error callback of that thread takes: closing the sound of an unplugged card could hang. `stop()` now holds no lock while it closes the stream.
 - The normal search for a sound device accepts parts of names. The restart does not use it: only the exact ALSA name, a card number translated to its name, or the exact description counts. A device that the settings name only in part therefore stays silent after the card was lost, with a line in the log.
 - `restart_capture` is called from `switch_audio`, so every way to open a card goes through it. It also replaces a stream that died before the card counted as lost.
-- Row L is tested in `core_pipeline` without a sound device, up to the search. That the capture loop calls it, and that sound really comes back, needs a real card (1.5).
+- Row L is tested without a sound device, up to the search: the functions in `core_pipeline`, the capture loop's calls in `loop_tests.rs` (feature `test-support` of `core_pipeline`, only for tests). That sound really comes back needs a real card (1.5).
+- Review fixes (V1, A11, A14a): built by Qwen with `bmad-build-auto`, see `plan-t5e-task-7-review-fixes.md`.
 - `deferred-work.md` is the existing one in `initiative-kvm-extension/`.
 
 ## Plan Change Log
@@ -147,3 +148,5 @@ Yes, about 20 to 60 lines plus tests in 2 or 3 files. The window already hears f
 
 - `make native-check`, `make native-test`, then `make ci-local`, `make check-windows`, `make check-macos` -- all pass.
 - `OVERLAY_SNAPSHOT_DIR=<dir>` with `overlay_gpu_render` -- look at `lost-card.png`.
+
+Results 2026-12-28, at `617e6f6`: the commands of `make ci-local` in the image `pouncelot-build-public` (1,843 passed, 0 failed, 57 ignored; clippy without errors), `make check-windows` and `make check-macos` passed. The `Makefile` has no setting for the image, so its printed commands ran with the image name replaced. `lost-card.png` was looked at after task 4. Still open: the Mac job of "Build downloads" after the push, and a real card (1.5).
