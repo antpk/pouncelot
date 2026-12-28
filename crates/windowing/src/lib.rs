@@ -5,11 +5,17 @@
 pub mod config;
 pub mod window;
 pub mod clipboard;
+#[path = "input/input.rs"]
 pub mod input;
+#[path = "input/input_sink.rs"]
 pub mod input_sink;
+#[path = "input/gamestream_sink.rs"]
 pub mod gamestream_sink;
+#[path = "input/remote_sink.rs"]
 pub mod remote_sink;
+#[path = "input/kvm_gesture.rs"]
 pub mod kvm_gesture;
+#[path = "input/kvm_manager.rs"]
 pub mod kvm_manager;
 pub mod trigger_latency;
 pub mod state_saver;
@@ -39,7 +45,9 @@ pub mod spice_editor;
 pub mod rdp_editor;
 pub mod certificate_check;
 pub mod incus_picker;
+#[path = "input/vnc_keysym.rs"]
 pub mod vnc_keysym;
+#[path = "input/pc_scancode.rs"]
 pub mod pc_scancode;
 pub mod config_save;
 pub mod config_watch;
