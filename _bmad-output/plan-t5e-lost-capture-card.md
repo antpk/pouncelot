@@ -73,12 +73,12 @@ context:
 ## Tasks & Acceptance
 
 **Execution:** one Qwen job each, checked before the next.
-- [ ] 1. `capture_loop.rs`, `test_support.rs`, `capture_start.rs` -- take the two open calls into `open_card(path, target, controls)`, passed in like `driver_for` (`Shared.open_card`). No behaviour change; makes a scripted card possible.
-- [ ] 2. `loop_tests.rs` -- scripted card, tests for A to I and K, seen failing. The eleventh-error test becomes H; A gets its own.
-- [ ] 3. `capture_loop.rs` -- `end_session` out of the live `EndOfStream` arm, also used for H; the lost path for A and G; `errors = 0` on `NoFrameYet`; `publish_no_source` also sends `PictureStopped`; the text for a card that is not there.
-- [ ] 4. `window.rs`, `overlay.rs` -- `WindowCommand::PictureStopped`: dim until the next picture, one redraw, no fade; never darker than one dim together with the network dim. Row J. The message wraps at 85 % of the window. Tests, and a picture in `overlay_gpu_render.rs` (`lost-card.png`).
-- [ ] 5. `audio.rs`, `capture_loop.rs` -- the error callback logs the first error only and waits 100 ms on every further one that is not an underrun; `stop()` closes the stream also after an error; new `AudioPipeline::{stop_capture, restart_capture}(name)`. The lost path calls the first; opening a card whose stream was stopped calls the second before `switch_audio`. `restart_capture` needs a named input device and fails instead of taking the default one (`select_input_device` falls back today; leave the normal start as it is). Tests without a sound device: `stop()` after an error, and a restart with an unknown or missing device name stays silent. Two jobs: callback and `stop()` first, then the two functions.
-- [ ] 6. Docs: tick 4.16, add the real-card list to step 1 (T14), leftovers to `deferred-work.md`.
+- [x] 1. `capture_loop.rs`, `test_support.rs`, `capture_start.rs` -- take the two open calls into `open_card(path, target, controls)`, passed in like `driver_for` (`Shared.open_card`). No behaviour change; makes a scripted card possible.
+- [x] 2. `loop_tests.rs` -- scripted card, tests for A to I and K, seen failing. The eleventh-error test becomes H; A gets its own.
+- [x] 3. `capture_loop.rs` -- `end_session` out of the live `EndOfStream` arm, also used for H; the lost path for A and G; `errors = 0` on `NoFrameYet`; `publish_no_source` also sends `PictureStopped`; the text for a card that is not there.
+- [x] 4. `window.rs`, `overlay.rs` -- `WindowCommand::PictureStopped`: dim until the next picture, one redraw, no fade; never darker than one dim together with the network dim. Row J. The message wraps at 85 % of the window. Tests, and a picture in `overlay_gpu_render.rs` (`lost-card.png`).
+- [x] 5. `audio.rs`, `capture_loop.rs` -- the error callback logs the first error only and waits 100 ms on every further one that is not an underrun; `stop()` closes the stream also after an error; new `AudioPipeline::{stop_capture, restart_capture}(name)`. The lost path calls the first; opening a card whose stream was stopped calls the second before `switch_audio`. `restart_capture` needs a named input device and fails instead of taking the default one (`select_input_device` falls back today; leave the normal start as it is). Tests without a sound device: `stop()` after an error, and a restart with an unknown or missing device name stays silent. Two jobs: callback and `stop()` first, then the two functions.
+- [x] 6. Docs: tick 4.16, add the real-card list to step 1 (T14), leftovers to `deferred-work.md`.
 
 **Acceptance Criteria:**
 - WHEN a card is lost, the system shall name it and say what to do, in one message.
@@ -86,6 +86,13 @@ context:
 - WHEN a new picture arrives, the system shall stop dimming.
 
 ## Implementation Notes
+
+- Tasks 1 to 4 were built by Qwen from plain briefs, task 5 by Qwen with `bmad-build-auto` (see `plan-t5e-task-5-stop-dead-stream.md` and `plan-t5e-task-5-restart-capture.md`). The calls from the capture loop to the sound were added by hand.
+- Dropping a cpal stream joins its worker thread, and `stop()` held the lock that the error callback of that thread takes: closing the sound of an unplugged card could hang. `stop()` now holds no lock while it closes the stream.
+- The normal search for a sound device accepts parts of names. The restart does not use it: only the exact ALSA name, a card number translated to its name, or the exact description counts. A device that the settings name only in part therefore stays silent after the card was lost, with a line in the log.
+- `restart_capture` is called from `switch_audio`, so every way to open a card goes through it. It also replaces a stream that died before the card counted as lost.
+- Row L is tested in `core_pipeline` without a sound device, up to the search. That the capture loop calls it, and that sound really comes back, needs a real card (1.5).
+- `deferred-work.md` is the existing one in `initiative-kvm-extension/`.
 
 ## Plan Change Log
 
