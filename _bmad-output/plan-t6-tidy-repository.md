@@ -3,14 +3,14 @@ title: 'T6: tidy the repository'
 type: chore
 ticket: ''
 created: '2026-12-28'
-status: in-review
+status: built
 baseline_revision: 'c59cb9b'
 route: full
 route_source: auto
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 review_loop_iteration: 0
 context:
   - AGENTS.md
@@ -116,9 +116,36 @@ E, wording (2.6, 1.4).
 - F: the thread added the fall-back to the end of the log when no failure text is found.
 - Checks on the built tree: `ci-local` 1846 passed, 0 failed, 57 ignored (1843 before; the three new tests are those of E2; no test removed); `check-windows`, `check-macos`, `check-source-kinds.sh`, AppImage, Windows zip pass; a fresh clone with submodules builds. The AppImage script names the old image, so a temporary copy with the public image was run.
 
+- After the review fixes, all checks again: `ci-local` 1847 passed, 0 failed, 57 ignored; `check-windows`, `check-macos`, source kinds, AppImage and Windows zip pass. The new tests are three of E2 and one panel test from the review.
+
 ## Plan Change Log
 
 ## Review Triage Log
+
+One pass, 2026-12-28, over the diff from `c59cb9b` (deleted files without their bodies, `.agent/` and this row's plan files left out). Gemini Helium: blind hunter (adversarial), edge-case hunter, intent alignment. Qwen (medium): verification gap. No high, no intent_gap, no bad_plan. 20 rows (findings with one root cause share a row): medium 2, low 12, false 6. Patches went back to the Qwen task that built the part (`f8f3d81`, `760f554`).
+
+| # | Lens | Finding | Verdict | Route | Evidence |
+|---|------|---------|---------|-------|----------|
+| 1 | verification, blind, intent | No test sees what the panel passes as `serial_supported` | medium | patch | The new tests called the two render functions directly; added a panel test that follows `cfg!(target_os = "linux")`. |
+| 2 | blind | A failed test with a one-line `... FAILED` swallows the next tests' output | medium | patch | The header line was taken with `next`, so it never ended its own part; a part now ends at the next test header. |
+| 3 | edge | `- should panic` header never matched | low | patch | `$3` was `-`; matched by name and ` ... ` now. |
+| 4 | edge | `FAILED` at the end of an output line does not end the part | low | patch | Same new end rule as row 2. |
+| 5 | edge, blind | A `FAILED` line in a test's own output cuts the panic message off | low | patch | Same new end rule. |
+| 6 | blind | No flush at the end of the log | low | patch | `END` flush added. |
+| 7 | edge | The header is dropped from a part of more than 60 lines | low | patch | Header always kept, then the last 59 lines. |
+| 8 | blind | The control overview does not say alpha and Linux only | low | patch | Row 2.6 asks for it on the settings page; one dim line added. |
+| 9 | edge | Shared-port warning off Linux with control off | false | reject | `shared_port_warnings` skips disabled sources and is recomputed after each change. |
+| 10 | blind, intent | Two different alpha sentences; the press-window row is inline on Linux and a function elsewhere | false | reject | The off-Linux sentence says why the fields are missing; on Linux the row is part of the grid of serial fields, and a second grid would break the column alignment. |
+| 11 | intent | Network sources off Linux have no new test | low | reject | Their branch returns before the new flag is read; only the grid moved into a function. |
+| 12 | blind, intent | The failure report is outside the initiative plan and has no automated test | false | reject | The planning thread added it during the row (task F); it was tried with fake test programs, and a fault shows only as missing text in a failed run. |
+| 13 | blind | Diagram and its script still say 13 crates and leave out `rdp_client` | low | defer | Already wrong before the move; recorded. |
+| 14 | blind, intent | `run_benchmark`, `report_stats` and the `telemetry` feature stay | low | defer | 2.8 names only the library target; recorded for the owner. |
+| 15 | blind | `README.md` troubleshooting line leaves `incus` out of the source kinds | low | defer | Untouched by this row; recorded. |
+| 16 | verification | `check-source-kinds.sh` would pass silently if its paths broke again | low | defer | Already so before; the new paths were shown to reject a planted line. Recorded. |
+| 17 | blind | Two integration tests named `qemu.rs`: the Mac script takes the first folder | low | defer | Already so before the move; those tests are ignored there. Recorded. |
+| 18 | blind | Test panic messages and a comment name `sample_config.yaml` without `assets/` | false | reject | They give the file's name, which is unchanged, not a path. |
+| 19 | blind | `build-appimage.sh` error text names a `Cargo.toml` it does not parse | false | reject | `cargo metadata` reads the version from that file. |
+| 20 | blind | `serde_json` stays a dev-dependency only for an included test file | false | reject | The `#[path]` include needs it; nothing goes wrong. |
 
 ## Verification
 

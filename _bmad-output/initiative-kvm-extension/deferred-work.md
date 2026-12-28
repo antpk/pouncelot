@@ -117,3 +117,12 @@
 - source_plan: `_bmad-output/plan-t6-tidy-repository.md`
   summary: scripts/draw-diagrams.py and assets/diagram-crates.svg say "13 crates"; there are 14.
   evidence: `git grep "13 crates"` finds the phrase in `scripts/draw-diagrams.py` (line 244) and `assets/diagram-crates.svg` (lines 2 and 13); `crates/` holds 14 crates.
+- source_plan: `_bmad-output/plan-t6-tidy-repository.md`
+  summary: The troubleshooting line in `README.md` says a source needs exactly one of `by_id`, `gamestream`, `vnc`, `spice` or `rdp`, and leaves out Incus.
+  evidence: Found by the T6 review. An Incus source is a `spice` block with `incus` inside, so the line may be read as true; check the wording against `crates/pouncelot-config/src/lib.rs`.
+- source_plan: `_bmad-output/plan-t6-tidy-repository.md`
+  summary: `scripts/check-source-kinds.sh` passes when its paths match no file at all.
+  evidence: `check()` takes "nothing found" as a pass, so a later move of the sources would switch the guard off without a sign.
+- source_plan: `_bmad-output/plan-t6-tidy-repository.md`
+  summary: `scripts/run-tests-macos.sh` picks a package folder by the test file's name, and `spice_client` and `vnc_client` both have `tests/qemu.rs`.
+  evidence: The first folder wins for both. Those tests are ignored on the Mac, so nothing fails today.
