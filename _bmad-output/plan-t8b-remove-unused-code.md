@@ -62,11 +62,11 @@ context:
 ## Tasks & Acceptance
 
 **Part A — remove the telemetry feature.** Built in two Qwen tasks (core_pipeline and cli_interface first, then the rest), joined into one commit:
-- [ ] `crates/core_pipeline/Cargo.toml` -- delete `telemetry = []` (line 10) -- feature gone
-- [ ] `crates/core_pipeline/src/lib.rs` -- delete Arc import, `mod telemetry`, `telemetry` field, its 6 inits, `set_logger`, and the `next_frame` frame_id/capture_start/record blocks -- module and its plumbing gone; reword the doc comments at lines 236-240 and 420 that mention telemetry
-- [ ] `crates/core_pipeline/src/telemetry.rs`, `crates/core_pipeline/tests/integration_test.rs` -- delete both files -- module and its only integration test file gone
-- [ ] `crates/cli_interface/Cargo.toml`, `crates/cli_interface/src/main.rs`, `crates/cli_interface/src/startup/telemetry_start.rs` -- delete feature line, `mod telemetry_start`, the file -- start-up step gone
-- [ ] `crates/cli_interface/src/startup/capture_start.rs`, `crates/cli_interface/src/feeds/capture_loop.rs`, `crates/cli_interface/src/tests/test_support.rs` -- delete all `#[cfg(feature = "telemetry")]` blocks, the `_telemetry_logger`/`telemetry` fields and params, and the now-unneeded `mut`/`#[allow(unused_mut)]` in capture_loop -- wiring gone
+- [x] `crates/core_pipeline/Cargo.toml` -- delete `telemetry = []` (line 10) -- feature gone (task A1, commit pending)
+- [x] `crates/core_pipeline/src/lib.rs` -- delete Arc import, `mod telemetry`, `telemetry` field, its 6 inits, `set_logger`, and the `next_frame` frame_id/capture_start/record blocks -- module and its plumbing gone; reword the doc comments at lines 236-240 and 420 that mention telemetry (task A1)
+- [x] `crates/core_pipeline/src/telemetry.rs`, `crates/core_pipeline/tests/integration_test.rs` -- delete both files -- module and its only integration test file gone (task A1)
+- [x] `crates/cli_interface/Cargo.toml`, `crates/cli_interface/src/main.rs`, `crates/cli_interface/src/startup/telemetry_start.rs` -- delete feature line, `mod telemetry_start`, the file -- start-up step gone (task A1)
+- [x] `crates/cli_interface/src/startup/capture_start.rs`, `crates/cli_interface/src/feeds/capture_loop.rs`, `crates/cli_interface/src/tests/test_support.rs` -- delete all `#[cfg(feature = "telemetry")]` blocks, the `_telemetry_logger`/`telemetry` fields and params, and the now-unneeded `mut`/`#[allow(unused_mut)]` in capture_loop -- wiring gone (task A1)
 - [ ] `crates/windowing/src/window/telemetry.rs`, `crates/windowing/src/lib.rs`, `crates/windowing/src/window/window.rs` -- delete the module, its declaration, the recorder field/init/setter and the PipelineEnd record block in `render` -- recorder gone; `FRAME_COUNTER` and the overlay strip untouched
 - [ ] `crates/device_manager/src/app_paths.rs` -- delete `TELEMETRY_FILE`, `telemetry_path`, and the telemetry mentions in the doc comments at lines 13 and 163 -- path helper gone
 - [ ] `docs/building.md`, `docs/architecture.md`, `docs/configuration.md` -- drop the telemetry feature row and telemetry mentions -- docs match code

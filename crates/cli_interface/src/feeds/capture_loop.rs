@@ -58,8 +58,6 @@ pub(crate) struct Shared<'a> {
     pub(crate) input: &'a InputRegistry,
     pub(crate) driver_for: DriverFactory,
     pub(crate) open_card: CardOpener,
-    #[cfg(feature = "telemetry")]
-    pub(crate) telemetry: &'a Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 }
 
 /// Opens the capture card at a path. The tests put a scripted card here.
@@ -90,11 +88,7 @@ impl Shared<'_> {
         pool: FramePool,
         fps: u32,
     ) -> VideoCapture {
-        #[allow(unused_mut)]
-        let mut capture = VideoCapture::new_with_provider(video, pool, fps);
-        #[cfg(feature = "telemetry")]
-        capture.set_logger(self.telemetry.clone());
-        capture
+        VideoCapture::new_with_provider(video, pool, fps)
     }
 
     /// Never gives a picture and never ends, so the loop keeps running while
@@ -160,10 +154,7 @@ pub(crate) fn create_capture_for_feed(
     let device = app_config.devices.get(feed_index);
     if use_mock_capture() {
         info!("Using mock capture (POUNCELOT_MOCK set)");
-        #[allow(unused_mut)]
-        let mut capture = VideoCapture::new_mock(10000);
-        #[cfg(feature = "telemetry")]
-        capture.set_logger(shared.telemetry.clone());
+        let capture = VideoCapture::new_mock(10000);
         publish_app_list(proxy, false, Vec::new(), None);
         *current = None;
         publish_network_status(proxy, None);
@@ -264,8 +255,7 @@ pub(crate) fn create_capture_for_feed(
     // open failure but a lost card: the overlay says what to do, and
     // the original error only goes to the log. The claim (if taken)
     // drops with this Err — a failed open must not hold the card.
-    #[allow(unused_mut)]
-    let mut capture = (shared.open_card)(device_path, target, controls).map_err(|e| {
+    let capture = (shared.open_card)(device_path, target, controls).map_err(|e| {
         if !std::path::Path::new(device_path).exists() {
             warn!("Open of {} ({}) failed: {}", device.name, device_path, e);
             not_connected(&device.name)
@@ -273,10 +263,6 @@ pub(crate) fn create_capture_for_feed(
             format!("Can't open {}: {}", device.name, e)
         }
     })?;
-
-    // Share telemetry logger for cross-thread frame correlation (FR14)
-    #[cfg(feature = "telemetry")]
-    capture.set_logger(shared.telemetry.clone());
 
     publish_app_list(proxy, false, Vec::new(), None);
     // Only now that the card is open does the old session end.
@@ -896,7 +882,6 @@ pub(crate) fn spawn_capture_thread(
     driver_for: DriverFactory,
     open_card: CardOpener,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
-    #[cfg(feature = "telemetry")] telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         // The tests run this thread without a window.
@@ -910,8 +895,6 @@ pub(crate) fn spawn_capture_thread(
             input: &input_registry,
             driver_for,
             open_card,
-            #[cfg(feature = "telemetry")]
-            telemetry: &telemetry_logger,
         };
         // Only what 'run opens next; `current.feed` is the one that is open.
         let mut next_feed = if initial_feed < app_config.devices.len() { initial_feed } else { 0 };

@@ -7,7 +7,6 @@ license = "GPL-3.0-or-later"
 [features]
 default = ["audio", "benchmark"]
 audio = ["core_pipeline/audio", "gamestream_client/audio"]
-telemetry = ["core_pipeline/telemetry"]
 benchmark = ["core_pipeline/benchmark"]
 
 [[bin]]

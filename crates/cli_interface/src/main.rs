@@ -78,9 +78,6 @@ mod stdin_commands;
 mod stop_signals;
 #[path = "startup/shutdown.rs"]
 mod shutdown;
-#[cfg(feature = "telemetry")]
-#[path = "startup/telemetry_start.rs"]
-mod telemetry_start;
 
 #[path = "feeds/source_driver.rs"]
 mod source_driver;

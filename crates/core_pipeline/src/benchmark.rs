@@ -391,8 +391,6 @@ pub fn run_benchmark(duration_secs: u64, fps: u32) -> LatencyStats {
 
 /// Benchmark MJPEG decode throughput at various resolutions.
 ///
-/// Run with: cargo test --features telemetry -- benchmark_mjpeg_decode_stub
-///
 /// This is a manual benchmark — requires actual MJPEG frames from the MacroSilicon cards
 /// to produce meaningful results. The goal is to confirm that decode at 1080p60 and
 /// 1440p30 completes within the frame budget.

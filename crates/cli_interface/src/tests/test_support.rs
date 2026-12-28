@@ -33,15 +33,11 @@ pub(crate) fn with_shared<R>(
     input: &InputRegistry,
     run: impl FnOnce(&Shared<'_>) -> R,
 ) -> R {
-    #[cfg(feature = "telemetry")]
-    let telemetry = Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new()));
     run(&Shared {
         window,
         input,
         driver_for: crate::drivers::driver_for,
         open_card,
-        #[cfg(feature = "telemetry")]
-        telemetry: &telemetry,
     })
 }
 
@@ -177,8 +173,6 @@ impl TestLoop {
             open_card,
             #[cfg(feature = "audio")]
             Arc::clone(&audio_pipeline),
-            #[cfg(feature = "telemetry")]
-            Arc::new(Mutex::new(core_pipeline::telemetry::LatencyLogger::new())),
         );
         Self {
             thread,

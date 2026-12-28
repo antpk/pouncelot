@@ -12,8 +12,6 @@ use windowing::WindowManager;
 pub(crate) struct RunningCapture {
     pub(crate) handle: std::thread::JoinHandle<()>,
     pub(crate) input_registry: Arc<InputRegistry>,
-    #[cfg(feature = "telemetry")]
-    pub(crate) _telemetry_logger: Arc<Mutex<core_pipeline::telemetry::LatencyLogger>>,
     pub(crate) redraw_proxy_holder: WindowProxy,
     pub(crate) drop_counter: Arc<AtomicU64>,
     pub(crate) shutdown: Arc<AtomicBool>,
@@ -62,9 +60,6 @@ pub(crate) fn start(
     wm.set_feed_switch_tx(feed_switch_tx);
     wm.set_app_switch_tx(app_switch_tx);
 
-    #[cfg(feature = "telemetry")]
-    let telemetry_logger = crate::telemetry_start::start(wm);
-
     // VNC input registry (story 9.3): one slot per VNC source, shared
     // between the capture thread (the driver side) and the window's
     // KvmManager (the sink side). Both compute a source's key with
@@ -88,8 +83,6 @@ pub(crate) fn start(
         open_card,
         #[cfg(feature = "audio")]
         Arc::clone(audio_pipeline),
-        #[cfg(feature = "telemetry")]
-        telemetry_logger.clone(),
     );
 
     info!(
@@ -101,8 +94,6 @@ pub(crate) fn start(
         RunningCapture {
             handle: capture_handle,
             input_registry,
-            #[cfg(feature = "telemetry")]
-            _telemetry_logger: telemetry_logger,
             redraw_proxy_holder,
             drop_counter,
             shutdown,
