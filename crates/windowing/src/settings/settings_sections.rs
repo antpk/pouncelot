@@ -449,7 +449,9 @@ fn section(
             ui.style_mut().override_font_id = Some(FontId::proportional(21.0 * s));
             apply_form_style(ui, s);
             // Always-visible scrollbar: long sections must not look clipped.
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            // `solid()` alone would let a trackpad pull the page past its end.
+            let kinetic = ui.spacing().scroll.kinetic;
+            ui.spacing_mut().scroll = egui::style::ScrollStyle { kinetic, ..egui::style::ScrollStyle::solid() };
             for e in errors {
                 error_line(ui, s, &format!("{}: {}", e.path, e.message));
             }

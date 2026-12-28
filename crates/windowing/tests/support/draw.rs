@@ -34,10 +34,17 @@ impl Default for Shot<'_> {
     }
 }
 
+/// The graphics card, or llvmpipe. Without either the picture tests are
+/// skipped, and say so.
 pub fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = futures::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-    futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    let Ok(adapter) = futures::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        eprintln!("no wgpu adapter: this picture test is skipped");
+        return None;
+    };
+    let gpu = futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()));
+    Some(gpu.expect("a device of the adapter"))
 }
 
 /// A press and release of the left button at `pos`, in passes 2 to 4. Needs
@@ -103,6 +110,7 @@ pub fn render_and_read(
     render: &mut dyn FnMut(&mut wgpu::RenderPass<'static>),
 ) -> Vec<u8> {
     let [w, h] = size;
+    assert_eq!(w % 64, 0, "the width must be a multiple of 64");
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("overlay-test-target"),
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
