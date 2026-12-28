@@ -717,6 +717,62 @@ fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, Au
     Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
 }
 
+/// The card part of an ALSA device id: the text after `CARD=` up to `,`
+/// or the end of the id (`sysdefault:CARD=HID` has no comma), else the
+/// number right after `:` (`hw:3,0`). An id without a card (`default`,
+/// `pulse`, an empty `CARD=`) gives None.
+fn alsa_card_text(device_id: &str) -> Option<&str> {
+    if let Some((_, rest)) = device_id.split_once("CARD=") {
+        let card = rest.split(',').next().unwrap_or("");
+        return (!card.is_empty()).then_some(card);
+    }
+    // No CARD=: the number right after ":" is the card.
+    let after_colon = device_id.split_once(':').map(|(_, rest)| rest)?;
+    let end = after_colon
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(after_colon.len());
+    let card = &after_colon[..end];
+    (!card.is_empty()).then_some(card)
+}
+
+/// The card id a card number names, when `card_name_for_index` knows the
+/// number. A text that is not a number, and an unknown number, give None.
+fn number_to_card_id(
+    text: &str,
+    card_name_for_index: &impl Fn(i32) -> Option<String>,
+) -> Option<String> {
+    let idx = text.parse::<i32>().ok()?;
+    card_name_for_index(idx)
+}
+
+/// Whether two ALSA device ids name the same card: their card texts are
+/// equal, or one is a card number that `card_name_for_index` turns into
+/// the other's card id. An id without a card is never the same card as
+/// one with a card, and an unknown number confirms nothing.
+fn alsa_ids_same_card(
+    a: &str,
+    b: &str,
+    card_name_for_index: impl Fn(i32) -> Option<String>,
+) -> bool {
+    let (Some(card_a), Some(card_b)) = (alsa_card_text(a), alsa_card_text(b)) else {
+        return false;
+    };
+    if card_a == card_b {
+        return true;
+    }
+    // One side may name the card by number: turn the number into the
+    // card's id and compare again.
+    number_to_card_id(card_a, &card_name_for_index).as_deref() == Some(card_b)
+        || number_to_card_id(card_b, &card_name_for_index).as_deref() == Some(card_a)
+}
+
+/// The device number of an ALSA id: the text after the first `,` with
+/// `DEV=` taken off; a missing device number means 0.
+fn alsa_dev_number(device_id: &str) -> &str {
+    let dev = device_id.split(',').nth(1).unwrap_or("0").trim();
+    dev.strip_prefix("DEV=").unwrap_or(dev)
+}
+
 /// Decide whether the device with ALSA id `device_id` and description name
 /// `description_name` is the capture card the user named as `wanted`.
 ///
@@ -724,10 +780,13 @@ fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, Au
 /// microphone that happens to be the default input) — so there are no
 /// substring matches at all:
 /// - the device's ALSA id equals `wanted` exactly;
-/// - `wanted` carries a card number (`plughw:3,0`, `hw:3,0`,
-///   `plughw:CARD=3,DEV=0`) and the id equals that card's named form, the
-///   same plugin prefix and device number with `CARD=<card 3's name>`,
-///   resolved through `card_name_for_index`;
+/// - both are ALSA names with a card ([`alsa_card_text`]): the same plugin
+///   prefix before `:`, the same device number (a missing one means 0)
+///   and the same card. The numbered and the named form of a card count
+///   as the same device ([`alsa_ids_same_card`]), so a card that newer
+///   ALSA lists only as "plughw:CARD=0,DEV=0" matches the stored
+///   "plughw:CARD=HID,DEV=0"; a card number that `card_name_for_index`
+///   does not know matches nothing unless the ids are equal;
 /// - `wanted` is not an ALSA name at all and equals the description's name
 ///   (`DeviceDescription::name()`) exactly.
 ///
@@ -749,32 +808,21 @@ fn alsa_device_matches(
         return true;
     }
 
-    match parse_alsa_device_name(wanted) {
-        // Numeric card reference: "plughw:N,D"/"hw:N,D" parse to (N, "");
-        // "plughw:CARD=N,DEV=0" parses to (-1, "N") — a numeric card name.
-        Some((card_idx, card_name)) => {
-            let number = if card_idx >= 0 {
-                Some(card_idx)
-            } else {
-                card_name.parse::<i32>().ok()
-            };
-            match number.and_then(|idx| card_name_for_index(idx)) {
-                Some(name) => {
-                    // The sub-device stays the one that was asked for.
-                    let prefix = wanted.split(':').next().unwrap_or("");
-                    let dev = wanted.split(',').nth(1).unwrap_or("0").trim();
-                    let dev = dev.strip_prefix("DEV=").unwrap_or(dev);
-                    device_id == format!("{}:CARD={},DEV={}", prefix, name, dev)
-                }
-                // The card number is unknown (the card is not in
-                // /proc/asound/cards): nothing can be confirmed, so nothing
-                // matches — a restart is not a discovery.
-                None => false,
-            }
-        }
-        // Not an ALSA name: only an exact match on the description's name.
-        None => description_name == wanted,
+    // Both are ALSA names with a card: the sub-device (the plugin prefix
+    // and the device number) stays the one that was asked for, and the
+    // card is the same device in its numbered or named form.
+    if alsa_card_text(device_id).is_some() && alsa_card_text(wanted).is_some() {
+        let same_prefix = device_id.split(':').next().unwrap_or("")
+            == wanted.split(':').next().unwrap_or("");
+        let same_dev = alsa_dev_number(device_id) == alsa_dev_number(wanted);
+        return same_prefix
+            && same_dev
+            && alsa_ids_same_card(device_id, wanted, card_name_for_index);
     }
+
+    // Not an ALSA name with a card: only an exact match on the
+    // description's name.
+    description_name == wanted
 }
 
 /// Whether the card `wanted` names is listed in the text of
@@ -2597,6 +2645,170 @@ mod tests {
             "UVC Capture",
             "",
             &lookup
+        ));
+    }
+
+    // ============================================================
+    // T9 task A5 (row N3, first half): the numbered and the named
+    // form of a card are the same device. Newer ALSA lists a USB
+    // card only as "plughw:CARD=0,DEV=0" (cpal adds that form
+    // itself), while the search asks for "plughw:CARD=HID,DEV=0"
+    // (HID is card 0): the exact search has to find the card either
+    // way, or a card that comes back stays silent.
+    // ============================================================
+
+    /// The card lookup of the numbered/named tests: card 0 is "HID".
+    fn hid_lookup(idx: i32) -> Option<String> {
+        match idx {
+            0 => Some("HID".to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn alsa_card_text_extracts_the_card_of_an_id() {
+        // The text after CARD= up to "," or the end ...
+        assert_eq!(alsa_card_text("plughw:CARD=HID,DEV=0"), Some("HID"));
+        assert_eq!(alsa_card_text("sysdefault:CARD=HID"), Some("HID"));
+        // ... else the number right after ":" ...
+        assert_eq!(alsa_card_text("hw:3,0"), Some("3"));
+        assert_eq!(alsa_card_text("plughw:0,0"), Some("0"));
+        // ... and no card at all: None.
+        assert_eq!(alsa_card_text("default"), None);
+        assert_eq!(alsa_card_text("pulse"), None);
+        // An empty card text is no card.
+        assert_eq!(alsa_card_text("plughw:CARD=,DEV=0"), None);
+    }
+
+    #[test]
+    fn alsa_ids_same_card_compares_two_ids() {
+        // Equal card texts ...
+        assert!(alsa_ids_same_card(
+            "plughw:CARD=HID,DEV=0",
+            "plughw:CARD=HID,DEV=1",
+            hid_lookup
+        ));
+        // ... or a number turned into the card's id, both ways round.
+        assert!(alsa_ids_same_card(
+            "plughw:CARD=0,DEV=0",
+            "plughw:CARD=HID,DEV=0",
+            hid_lookup
+        ));
+        assert!(alsa_ids_same_card(
+            "plughw:CARD=HID,DEV=0",
+            "plughw:CARD=0,DEV=0",
+            hid_lookup
+        ));
+        // A different card, and a number the lookup does not know.
+        assert!(!alsa_ids_same_card(
+            "plughw:CARD=0,DEV=0",
+            "plughw:CARD=OTHER,DEV=0",
+            hid_lookup
+        ));
+        assert!(!alsa_ids_same_card(
+            "plughw:CARD=9,DEV=0",
+            "plughw:CARD=HID,DEV=0",
+            hid_lookup
+        ));
+        // No card on one side: not the same card.
+        assert!(!alsa_ids_same_card(
+            "default",
+            "plughw:CARD=HID,DEV=0",
+            hid_lookup
+        ));
+    }
+
+    #[test]
+    fn alsa_device_matches_numbered_and_named_form_of_a_card() {
+        // The bug of row N3: newer ALSA lists the card only as
+        // "plughw:CARD=0,DEV=0" (HID is card 0); the stored name is
+        // the named form, and the exact search has to find it.
+        assert!(alsa_device_matches(
+            "plughw:CARD=0,DEV=0",
+            "HID Capture",
+            "plughw:CARD=HID,DEV=0",
+            hid_lookup
+        ));
+        // ... and the other way round: a numbered wanted name against
+        // a named device id.
+        assert!(alsa_device_matches(
+            "plughw:CARD=HID,DEV=0",
+            "HID Capture",
+            "plughw:CARD=0,DEV=0",
+            hid_lookup
+        ));
+        // The same through the plain number forms.
+        assert!(alsa_device_matches(
+            "plughw:CARD=HID,DEV=0",
+            "HID Capture",
+            "plughw:0,0",
+            hid_lookup
+        ));
+        assert!(alsa_device_matches(
+            "plughw:CARD=0,DEV=0",
+            "HID Capture",
+            "plughw:0,0",
+            hid_lookup
+        ));
+    }
+
+    #[test]
+    fn alsa_device_matches_numbered_form_still_rejects_other_devices() {
+        // Another card does not match.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=OTHER,DEV=0",
+            "Other Capture",
+            "plughw:CARD=HID,DEV=0",
+            hid_lookup
+        ));
+        // Another DEV number does not match (a missing DEV means 0).
+        assert!(!alsa_device_matches(
+            "plughw:CARD=HID,DEV=1",
+            "HID Capture",
+            "plughw:CARD=HID,DEV=0",
+            hid_lookup
+        ));
+        // Another prefix does not match (hw against plughw).
+        assert!(!alsa_device_matches(
+            "plughw:CARD=HID,DEV=0",
+            "HID Capture",
+            "hw:CARD=HID,DEV=0",
+            hid_lookup
+        ));
+        assert!(!alsa_device_matches(
+            "hw:CARD=HID,DEV=0",
+            "HID Capture",
+            "plughw:0,0",
+            hid_lookup
+        ));
+        // A card number the lookup does not know matches nothing ...
+        assert!(!alsa_device_matches(
+            "plughw:CARD=HID,DEV=0",
+            "HID Capture",
+            "plughw:9,0",
+            hid_lookup
+        ));
+        // ... unless the ids are equal.
+        assert!(alsa_device_matches(
+            "plughw:9,0",
+            "HID Capture",
+            "plughw:9,0",
+            hid_lookup
+        ));
+        // A card id that looks like a number is not a card number: it
+        // matches only when the ids are equal or the lookup confirms
+        // it. Card 0 is "HID"; the id "0" names no card but card 0.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=0,DEV=0",
+            "HID Capture",
+            "plughw:1,0",
+            hid_lookup
+        ));
+        assert!(alsa_device_matches(
+            "plughw:CARD=0,DEV=0",
+            "HID Capture",
+            "plughw:CARD=0,DEV=0",
+            hid_lookup
         ));
     }
 
