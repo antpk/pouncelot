@@ -13,7 +13,6 @@ Pouncelot (called Project X until December 2026): watch and control computers fr
 ## Where things are
 
 - Active initiative: `_bmad-output/initiative-kvm-extension/` (tickets and plans under `tickets/`); Phase 1 is `initiative-capture-utility/` (closed). Ask the `bmad` agent what's next; `bmad-build` implements a ticket.
-- `spike-wgpu/` and `spike-spice/` are throwaway and not workspace members — never depend on them from production crates.
 
 ## Running and verifying
 

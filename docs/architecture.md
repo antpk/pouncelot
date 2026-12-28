@@ -80,7 +80,6 @@ pouncelot/
 ├── windowing/                  # winit + wgpu + egui UI, settings, welcome screen
 ├── scripts/                    # Packaging, cross-build and SSH test scripts
 ├── tools/                      # linuxdeploy & appimagetool (not in git)
-├── spike-wgpu/, spike-spice/   # Throwaway prototypes (not workspace members)
 ├── _bmad/                      # BMad config
 └── _bmad-output/               # Plans, reviews and decisions
 ```

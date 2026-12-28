@@ -20,7 +20,7 @@ trap 'rm -f "$list"' EXIT
 {
     git ls-files --recurse-submodules
     git ls-files --others --exclude-standard
-} | grep -vE '^(_bmad|docs/|spike-)' | while IFS= read -r file; do
+} | grep -vE '^(_bmad|docs/)' | while IFS= read -r file; do
     if [ -f "$file" ]; then printf '%s\n' "$file"; fi
 done | sort -u >"$list"
 rsync -a --files-from="$list" ./ "$host:pouncelot-dev/src/"
