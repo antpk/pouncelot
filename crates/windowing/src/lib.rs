@@ -98,8 +98,6 @@ pub mod settings_sections;
 pub mod welcome;
 #[path = "settings/live_apply.rs"]
 pub mod live_apply;
-#[path = "window/telemetry.rs"]
-pub mod telemetry;
 
 pub use kvm_manager::{KvmManager, RemovedTarget, TargetKvmState};
 

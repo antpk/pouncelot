@@ -67,9 +67,9 @@ context:
 - [x] `crates/core_pipeline/src/telemetry.rs`, `crates/core_pipeline/tests/integration_test.rs` -- delete both files -- module and its only integration test file gone (task A1)
 - [x] `crates/cli_interface/Cargo.toml`, `crates/cli_interface/src/main.rs`, `crates/cli_interface/src/startup/telemetry_start.rs` -- delete feature line, `mod telemetry_start`, the file -- start-up step gone (task A1)
 - [x] `crates/cli_interface/src/startup/capture_start.rs`, `crates/cli_interface/src/feeds/capture_loop.rs`, `crates/cli_interface/src/tests/test_support.rs` -- delete all `#[cfg(feature = "telemetry")]` blocks, the `_telemetry_logger`/`telemetry` fields and params, and the now-unneeded `mut`/`#[allow(unused_mut)]` in capture_loop -- wiring gone (task A1)
-- [ ] `crates/windowing/src/window/telemetry.rs`, `crates/windowing/src/lib.rs`, `crates/windowing/src/window/window.rs` -- delete the module, its declaration, the recorder field/init/setter and the PipelineEnd record block in `render` -- recorder gone; `FRAME_COUNTER` and the overlay strip untouched
-- [ ] `crates/device_manager/src/app_paths.rs` -- delete `TELEMETRY_FILE`, `telemetry_path`, and the telemetry mentions in the doc comments at lines 13 and 163 -- path helper gone
-- [ ] `docs/building.md`, `docs/architecture.md`, `docs/configuration.md` -- drop the telemetry feature row and telemetry mentions -- docs match code
+- [x] `crates/windowing/src/window/telemetry.rs`, `crates/windowing/src/lib.rs`, `crates/windowing/src/window/window.rs` -- delete the module, its declaration, the recorder field/init/setter and the PipelineEnd record block in `render` -- recorder gone; `FRAME_COUNTER` and the overlay strip untouched (task A2)
+- [x] `crates/device_manager/src/app_paths.rs` -- delete `TELEMETRY_FILE`, `telemetry_path`, and the telemetry mentions in the doc comments at lines 13 and 163 -- path helper gone (task A2)
+- [x] `docs/building.md`, `docs/architecture.md`, `docs/configuration.md` -- drop the telemetry feature row and telemetry mentions -- docs match code (task A2)
 
 **Part B — remove dead benchmark functions** (its own commit):
 - [ ] `crates/core_pipeline/src/benchmark.rs` -- delete `report_stats` and `run_benchmark`; fix the stale `--features telemetry` comment near line 394 -- dead code gone
