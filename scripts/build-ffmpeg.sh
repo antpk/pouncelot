@@ -15,8 +15,8 @@ set -euo pipefail
 PREFIX=${1:?usage: build-ffmpeg.sh <prefix>}
 FFMPEG=9.1
 FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
-DAV1D=1.5.5
-DAV1D_SHA256=ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e
+DAV1D=1.6.0
+DAV1D_SHA256=bf6e056c1260cd0de03bacc41a49c738809750c7c3544ec2629070dc512562b7
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

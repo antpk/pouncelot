@@ -14,7 +14,7 @@ make submodules
 
 | Target | What you need |
 |---|---|
-| **Linux (container)** | Podman. The `Dockerfile` uses Ubuntu 22.04 with Rust 1.101 and builds FFmpeg 9.1, `dav1d` 1.5.5 and `spice-gtk` 0.43 from source. |
+| **Linux (container)** | Podman. The `Dockerfile` uses Ubuntu 22.04 with Rust 1.101 and builds FFmpeg 9.1, `dav1d` 1.6.0 and `spice-gtk` 0.43 from source. |
 | **Linux (native)** | Rust (`rustup`), **system FFmpeg 9.x** (`libavcodec.so.63`), plus the C/system dev libraries listed in the `Dockerfile` (GLib, GStreamer, `spice-gtk`, Wayland/X11, ALSA, udev, OpenSSL, etc.). Native builds write to `target/host/`. |
 | **Windows from Linux** | `git`, `curl`, `tar`, `pkg-config`, `clang`, `lld`, `llvm`, `cmake`, `nasm`, `perl`, `python3`, `zstd`, and `rustup target add x86_64-pc-windows-gnullvm`. First run downloads about 250 MB of MSYS2 libraries into `~/.cache/pouncelot-dev/windows-libs` (override with `WINDOWS_LIBS_DIR`). |
 | **macOS (on a Mac)** | Apple's command line tools and Rust (`rustup`). `scripts/build-macos-app.sh` builds static C libraries (FFmpeg without AV1, GLib, SPICE) inside `~/pouncelot-dev` (override with `POUNCELOT_DEV`). |
