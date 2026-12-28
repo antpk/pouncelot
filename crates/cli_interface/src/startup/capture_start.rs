@@ -1,5 +1,12 @@
 //! Start-up step: the capture thread and what it shares with the window.
-use crate::capture_loop::{open_card, spawn_capture_thread, LatestFrameSender, WindowProxy};
+use crate::capture_loop::{
+    open_card,
+    spawn_capture_thread,
+    CardReturn,
+    LatestFrameSender,
+    WindowProxy,
+    CARD_RETURN_DELAY,
+};
 use device_manager::AppConfig;
 use log::info;
 use remote_input::InputRegistry;
@@ -23,6 +30,9 @@ pub(crate) fn start(
     wm: &mut WindowManager,
     config: &AppConfig,
     initial_feed: usize,
+    // The monitor's watch on the capture card's path (plan T8c); the monitor
+    // starts before the capture thread, so it can hand it over here.
+    card_watch: device_manager::CardWatch,
     #[cfg(feature = "audio")] audio_pipeline: &Arc<Mutex<core_pipeline::audio::AudioPipeline>>,
 ) -> (RunningCapture, crossbeam::channel::Receiver<windowing::IncomingFrame>) {
     // Create crossbeam channel for frame transfer (bounded: capacity 1).
@@ -81,6 +91,7 @@ pub(crate) fn start(
         Arc::clone(&input_registry),
         crate::drivers::driver_for,
         open_card,
+        CardReturn { watch: card_watch, delay: CARD_RETURN_DELAY },
         #[cfg(feature = "audio")]
         Arc::clone(audio_pipeline),
     );

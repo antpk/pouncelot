@@ -63,6 +63,35 @@ pub(crate) struct Shared<'a> {
 /// Opens the capture card at a path. The tests put a scripted card here.
 pub(crate) type CardOpener = fn(&str, V4l2TargetSpec, V4l2Controls) -> Result<VideoCapture, String>;
 
+/// The wait before each automatic return try: the device node appears
+/// before the card is ready (plan T8c).
+pub(crate) const CARD_RETURN_DELAY: Duration = Duration::from_secs(1);
+
+/// What the capture loop needs to bring a lost capture card back: the
+/// monitor's watch on the card's path, and the delay before each try.
+// Nothing reads the fields yet: the next task of plan T8c builds the return.
+#[allow(dead_code)]
+pub(crate) struct CardReturn {
+    /// The monitor thread checks this on every pass.
+    pub(crate) watch: device_manager::CardWatch,
+    /// How long to wait before each try.
+    pub(crate) delay: Duration,
+}
+
+/// Why a feed could not be opened: the text the overlay shows, and whether
+/// another Pouncelot copy holds the device.
+#[derive(Debug)]
+pub(crate) struct OpenError {
+    /// The line the overlay shows.
+    pub(crate) text: String,
+    /// True only for the claim `Busy` error: the card is in use in another
+    /// Pouncelot window, and trying again is pointless.
+    // Nothing reads it yet: the next task of plan T8c tells a busy card from
+    // a lost one.
+    #[allow(dead_code)]
+    pub(crate) in_use: bool,
+}
+
 pub(crate) fn open_card(
     path: &str,
     target: V4l2TargetSpec,
@@ -138,19 +167,19 @@ fn open_session(
 /// already be stopped. A capture card that cannot be opened is an error, and
 /// the running source (`current`) then goes on untouched. The error text is
 /// what the overlay shows.
+///
+/// Callers clear the capture-problem line before calling this, so a return
+/// try changes nothing on screen until it works. The error says whether the
+/// card is in use in another Pouncelot window.
 pub(crate) fn create_capture_for_feed(
     app_config: &device_manager::AppConfig,
     feed_index: usize,
     current: &mut Option<Box<dyn SourceDriver>>,
     app_overrides: &std::collections::HashMap<String, String>,
     shared: &Shared<'_>,
-) -> Result<Opened, String> {
+) -> Result<Opened, OpenError> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
     let proxy = shared.window;
-    // A new attempt clears the line about the last capture problem. The
-    // network status stays until the new source is open: when this fails, the
-    // old one goes on and its status must stay.
-    publish_capture_problem(proxy, None);
     let device = app_config.devices.get(feed_index);
     if use_mock_capture() {
         info!("Using mock capture (POUNCELOT_MOCK set)");
@@ -167,8 +196,10 @@ pub(crate) fn create_capture_for_feed(
         });
     }
 
-    let device = device
-        .ok_or_else(|| format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()))?;
+    let device = device.ok_or_else(|| OpenError {
+        text: format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()),
+        in_use: false,
+    })?;
 
     if let Some(driver) = (shared.driver_for)(device) {
         publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
@@ -190,10 +221,13 @@ pub(crate) fn create_capture_for_feed(
     // is set there is no path to open, so fail with an actionable message
     // instead of handing an empty string down to the V4L2 open.
     let Some(device_path) = card_path(device) else {
-        return Err(format!(
-            "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
-            device.name
-        ));
+        return Err(OpenError {
+            text: format!(
+                "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
+                device.name
+            ),
+            in_use: false,
+        });
     };
     info!(
         "Creating capture from feed {} — device: {} ({})",
@@ -217,7 +251,10 @@ pub(crate) fn create_capture_for_feed(
                     "Capture '{}' is claimed by another Pouncelot copy (holder pid: {:?})",
                     device.name, pid
                 );
-                return Err(format!("{} is in use in another Pouncelot window", device.name));
+                return Err(OpenError {
+                    text: format!("{} is in use in another Pouncelot window", device.name),
+                    in_use: true,
+                });
             }
             Err(device_manager::claims::ClaimError::Io(e)) => {
                 warn!("Device claim for {} failed ({}); carrying on unclaimed", device_path, e);
@@ -258,9 +295,9 @@ pub(crate) fn create_capture_for_feed(
     let capture = (shared.open_card)(device_path, target, controls).map_err(|e| {
         if !std::path::Path::new(device_path).exists() {
             warn!("Open of {} ({}) failed: {}", device.name, device_path, e);
-            not_connected(&device.name)
+            OpenError { text: not_connected(&device.name), in_use: false }
         } else {
-            format!("Can't open {}: {}", device.name, e)
+            OpenError { text: format!("Can't open {}: {}", device.name, e), in_use: false }
         }
     })?;
 
@@ -574,6 +611,10 @@ pub(crate) fn switch_capture_for_feed(
     #[cfg(feature = "audio")] audio_pipeline: &Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
 ) -> Result<(), SwitchRejection> {
     info!("Feed switch requested: {} → {}", current.feed, idx);
+    // A new attempt clears the line about the last capture problem. The
+    // network status stays until the new source is open: when this fails, the
+    // old one goes on and its status must stay.
+    publish_capture_problem(shared.window, None);
     match create_capture_for_feed(app_config, idx, &mut current.source.driver, app_overrides, shared) {
         Ok(source) => {
             *current = Current::new(idx, source);
@@ -588,7 +629,7 @@ pub(crate) fn switch_capture_for_feed(
             // The window has already moved to the requested feed: tell it
             // which one still runs, so that it can go back.
             publish_switch_rejected(shared.window, current.feed, switch_seq, capture_epoch);
-            Err(SwitchRejection { reason: e, active: current.feed, seq: switch_seq, epoch: capture_epoch })
+            Err(SwitchRejection { reason: e.text, active: current.feed, seq: switch_seq, epoch: capture_epoch })
         }
     }
 }
@@ -881,9 +922,14 @@ pub(crate) fn spawn_capture_thread(
     input_registry: Arc<InputRegistry>,
     driver_for: DriverFactory,
     open_card: CardOpener,
+    card_return: CardReturn,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        // The card-return setup (plan T8c): the monitor's watch on the lost
+        // card's path and the delay before each try. A later task of the plan
+        // reads it; nothing does yet, so bind it to keep the warning away.
+        let _ = &card_return;
         // The tests run this thread without a window.
         #[cfg(not(test))]
         wait_for_window(&redraw_proxy_holder, &shutdown);
@@ -974,14 +1020,18 @@ pub(crate) fn spawn_capture_thread(
                 // index: the startup path below opens the capture.
                 need_start = false;
             }
+            // A new attempt clears the line about the last capture problem;
+            // `create_capture_for_feed` no longer does it, so a return try
+            // changes nothing on screen until it works.
+            publish_capture_problem(&redraw_proxy_holder, None);
             let mut current = match create_capture_for_feed(&app_config, next_feed, &mut None, &app_overrides, &shared) {
                 Ok(source) => Current::new(next_feed, source),
                 Err(e) => {
-                    error!("Failed to create capture: {}", e);
+                    error!("Failed to create capture: {}", e.text);
                     // The reason stays on screen until the next attempt. The
                     // thread goes idle and waits for a command that can start
                     // a source.
-                    publish_capture_problem(&redraw_proxy_holder, Some(e));
+                    publish_capture_problem(&redraw_proxy_holder, Some(e.text));
                     publish_no_source(
                         &redraw_proxy_holder,
                         #[cfg(feature = "audio")]
@@ -1841,7 +1891,10 @@ mod tests {
         // The startup Err path turns this into idle + the overlay problem line;
         // the exact text is the contract with the overlay.
         match result {
-            Err(msg) => assert_eq!(msg, "Claimed card is in use in another Pouncelot window"),
+            Err(err) => {
+                assert!(err.in_use, "the claim's Busy error says the card is in use");
+                assert_eq!(err.text, "Claimed card is in use in another Pouncelot window");
+            }
             Ok(_) => panic!("a claimed source must never open"),
         }
     }

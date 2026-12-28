@@ -176,6 +176,8 @@ fn main() {
         &mut wm,
         &config,
         choice.initial_feed,
+        // The monitor started above, so its card watch exists already.
+        monitor.monitor.card_watch(),
         #[cfg(feature = "audio")]
         &audio_pipeline,
     );
