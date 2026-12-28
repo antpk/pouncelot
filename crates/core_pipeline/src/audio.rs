@@ -10,34 +10,32 @@ use serde::{Deserialize, Serialize};
 use crate::sound_convert::{choose_format, FromPlayer, Offer, PLAYER_RATE};
 use crate::sound_lookup::{usb_sound_card, UsbSound};
 
-/// Every PCM sample format cpal can name, in one place (rows F10, F11):
-/// the player stream builds every type from this list, and the capture
-/// stream (task C7) builds from the same list, so a format cpal names
-/// later is handled here and nowhere else. DSD is not PCM and never
-/// appears here. `$arm` runs once per pair: the device's `SampleFormat`
-/// and the Rust type that carries it. Every invocation is a statement,
-/// so the expansion stands in statement position — the coverage test
-/// collects the list this way. A `match` cannot take its arms from a
-/// macro, so the streams write their dispatch out; the coverage test
-/// ties it to this list and to every format choose_format can choose.
-// The capture stream (task C7) builds from this list too; until it
-// lands, only the coverage test uses it, and the lib target would
-// warn about an unused macro.
-#[allow(unused_macros)]
-macro_rules! for_each_pcm_sample_format {
-    ($arm:ident) => {
-        $arm!(cpal::SampleFormat::I8, i8);
-        $arm!(cpal::SampleFormat::I16, i16);
-        $arm!(cpal::SampleFormat::I24, cpal::I24);
-        $arm!(cpal::SampleFormat::I32, i32);
-        $arm!(cpal::SampleFormat::I64, i64);
-        $arm!(cpal::SampleFormat::U8, u8);
-        $arm!(cpal::SampleFormat::U16, u16);
-        $arm!(cpal::SampleFormat::U24, cpal::U24);
-        $arm!(cpal::SampleFormat::U32, u32);
-        $arm!(cpal::SampleFormat::U64, u64);
-        $arm!(cpal::SampleFormat::F32, f32);
-        $arm!(cpal::SampleFormat::F64, f64);
+/// Every PCM sample format cpal can name, as one match (rows F10,
+/// F11): the player and the capture stream build from it, so a format
+/// cpal names later is handled here and nowhere else. `$fmt` is the
+/// device's format; `$S` is the name the body uses for the Rust type
+/// that carries it; `$body` runs in every arm; the last arm (`$other`)
+/// takes whatever cpal may name later — DSD is not PCM and never gets
+/// an arm. The expansion is a `match` expression, so the call stands
+/// in expression position; the coverage test ties it to every format
+/// choose_format can choose.
+macro_rules! with_pcm_type {
+    ($fmt:expr, $S:ident => $body:expr, $other:ident => $else:expr) => {
+        match $fmt {
+            cpal::SampleFormat::I8 => { type $S = i8; $body }
+            cpal::SampleFormat::I16 => { type $S = i16; $body }
+            cpal::SampleFormat::I24 => { type $S = cpal::I24; $body }
+            cpal::SampleFormat::I32 => { type $S = i32; $body }
+            cpal::SampleFormat::I64 => { type $S = i64; $body }
+            cpal::SampleFormat::U8 => { type $S = u8; $body }
+            cpal::SampleFormat::U16 => { type $S = u16; $body }
+            cpal::SampleFormat::U24 => { type $S = cpal::U24; $body }
+            cpal::SampleFormat::U32 => { type $S = u32; $body }
+            cpal::SampleFormat::U64 => { type $S = u64; $body }
+            cpal::SampleFormat::F32 => { type $S = f32; $body }
+            cpal::SampleFormat::F64 => { type $S = f64; $body }
+            $other => $else,
+        }
     };
 }
 
@@ -1766,49 +1764,14 @@ impl AudioPlaybackStream {
         let output_name = self.output_device_name.clone();
 
         // One arm per PCM type, every one built by the same generic
-        // function. The list of types lives in one place only — the
-        // for_each_pcm_sample_format macro near the top of this file —
-        // and the coverage test ties it to every format choose_format
-        // can choose; a match cannot take its arms from a macro, so
-        // the arms are written out here. DSD never reaches here:
-        // choose_format never offers it, and the last arm guards
-        // whatever cpal may name later — an error with clear text,
-        // never a panic.
-        let stream = match offers[chosen.index].sample {
-            cpal::SampleFormat::I8 => build_playback_stream::<i8>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::I16 => build_playback_stream::<i16>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::I24 => build_playback_stream::<cpal::I24>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::I32 => build_playback_stream::<i32>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::I64 => build_playback_stream::<i64>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::U8 => build_playback_stream::<u8>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::U16 => build_playback_stream::<u16>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::U24 => build_playback_stream::<cpal::U24>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::U32 => build_playback_stream::<u32>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::U64 => build_playback_stream::<u64>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::F32 => build_playback_stream::<f32>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            cpal::SampleFormat::F64 => build_playback_stream::<f64>(
+        // function (row F11): the macro near the top of this file is
+        // the one list, and the coverage test ties it to every format
+        // choose_format can choose. DSD never reaches here: choose_format
+        // never offers it, and the last arm guards whatever cpal may
+        // name later — an error with clear text, never a panic.
+        let stream = with_pcm_type!(
+            offers[chosen.index].sample,
+            S => build_playback_stream::<S>(
                 &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
             ),
             other => {
@@ -1817,7 +1780,7 @@ impl AudioPlaybackStream {
                 );
                 return Err(AudioError::NoPlaybackDevice);
             }
-        }?;
+        )?;
 
         stream.play().map_err(AudioError::PlayStreamError)?;
 
@@ -4553,19 +4516,15 @@ mod tests {
         );
     }
 
-    // Task C6 (rows F10, F11): the one list of PCM sample formats must
-    // cover every format choose_format can choose, and no DSD.
+    // Task C7 (rows F10, F11): the one macro that names every PCM
+    // format must give, for every format choose_format can choose, a
+    // type whose FORMAT is the format itself; DSD has no arm and goes
+    // to the last one.
     #[test]
     fn pcm_sample_format_list_covers_every_choosable_format() {
         let mut listed: Vec<cpal::SampleFormat> = Vec::new();
-        macro_rules! collect {
-            ($fmt:expr, $ty:ty) => {
-                listed.push($fmt)
-            };
-        }
-        for_each_pcm_sample_format!(collect);
-
-        let pcm = [
+        let mut reached_last_arm = 0;
+        for format in [
             cpal::SampleFormat::I8,
             cpal::SampleFormat::I16,
             cpal::SampleFormat::I24,
@@ -4578,12 +4537,24 @@ mod tests {
             cpal::SampleFormat::U64,
             cpal::SampleFormat::F32,
             cpal::SampleFormat::F64,
-        ];
-        for format in pcm {
-            assert!(
-                listed.contains(&format),
-                "{format} must be in the build list"
+            cpal::SampleFormat::DsdU8,
+            cpal::SampleFormat::DsdU16,
+            cpal::SampleFormat::DsdU32,
+        ] {
+            // The arm for `format` carries a type whose FORMAT is the
+            // format itself; DSD has no arm and lands in the last one.
+            with_pcm_type!(
+                format,
+                S => {
+                    listed.push(format);
+                    assert_eq!(<S as cpal::SizedSample>::FORMAT, format);
+                },
+                other => {
+                    reached_last_arm += 1;
+                    assert!(other.is_dsd(), "{other} must be DSD");
+                }
             );
+
             // A device offering only this format gets a chosen offer:
             // the build path has an arm for it.
             let offers = [Offer {
@@ -4592,29 +4563,15 @@ mod tests {
                 max_rate: PLAYER_RATE,
                 sample: format,
             }];
-            let chosen = choose_format(&offers, PLAYER_RATE)
-                .expect("a PCM offer must be choosable");
-            assert_eq!(offers[chosen.index].sample, format);
+            let chosen = choose_format(&offers, PLAYER_RATE);
+            if format.is_dsd() {
+                assert!(chosen.is_none(), "a DSD-only device must be unusable");
+            } else {
+                let chosen = chosen.expect("a PCM offer must be choosable");
+                assert_eq!(offers[chosen.index].sample, format);
+            }
         }
-        assert_eq!(listed.len(), pcm.len(), "the list holds the PCM types only");
-
-        // DSD is not PCM: never in the list, never chosen.
-        for format in [
-            cpal::SampleFormat::DsdU8,
-            cpal::SampleFormat::DsdU16,
-            cpal::SampleFormat::DsdU32,
-        ] {
-            assert!(!listed.contains(&format), "{format} is not PCM");
-            let offers = [Offer {
-                channels: PLAYER_CHANNELS,
-                min_rate: PLAYER_RATE,
-                max_rate: PLAYER_RATE,
-                sample: format,
-            }];
-            assert!(
-                choose_format(&offers, PLAYER_RATE).is_none(),
-                "a DSD-only device must be unusable"
-            );
-        }
+        assert_eq!(listed.len(), 12, "the macro has one arm per PCM type");
+        assert_eq!(reached_last_arm, 3, "only DSD reaches the last arm");
     }
 }
