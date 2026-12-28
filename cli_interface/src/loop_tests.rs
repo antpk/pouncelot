@@ -35,6 +35,14 @@ enum Video {
     Broken(usize),
 }
 
+/// What one read of a scripted capture card gives.
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    Error,
+    NoPicture,
+    Picture,
+}
+
 /// What the scripted sources do next, and what was asked of them.
 struct Script {
     /// Results of the next openings; when empty, they succeed.
@@ -49,18 +57,30 @@ struct Script {
     calls: Vec<String>,
     /// Pictures read so far.
     pictures: usize,
+    /// Opening a card fails with the error "scripted".
+    card_fails: bool,
+    /// What the card gives on its next reads; looked at before `video`.
+    reads: VecDeque<Read>,
 }
 
-static SCRIPT: Mutex<Script> = Mutex::new(Script {
-    opens: VecDeque::new(),
-    video: Video::Nothing,
-    settles: false,
-    idle_settles: false,
-    idle_status: None,
-    end: (false, None),
-    calls: Vec::new(),
-    pictures: 0,
-});
+impl Script {
+    const fn new() -> Self {
+        Self {
+            opens: VecDeque::new(),
+            video: Video::Nothing,
+            settles: false,
+            idle_settles: false,
+            idle_status: None,
+            end: (false, None),
+            calls: Vec::new(),
+            pictures: 0,
+            card_fails: false,
+            reads: VecDeque::new(),
+        }
+    }
+}
+
+static SCRIPT: Mutex<Script> = Mutex::new(Script::new());
 
 fn script() -> MutexGuard<'static, Script> {
     SCRIPT.lock().unwrap_or_else(|e| e.into_inner())
@@ -88,6 +108,16 @@ impl VideoCaptureProvider for FakeVideo {
             // One lock only: script() guards a Mutex, and locking it
             // twice at the same time deadlocks.
             let mut script = script();
+            if let Some(read) = script.reads.pop_front() {
+                return match read {
+                    Read::Error => RgbaOutcome::Failed("scripted".to_string()),
+                    Read::NoPicture => RgbaOutcome::NoFrame,
+                    Read::Picture => {
+                        script.pictures += 1;
+                        RgbaOutcome::Frame(1, 1, vec![255; 4])
+                    }
+                };
+            }
             if let Video::Broken(left) = script.video {
                 if left > 0 {
                     script.video = Video::Broken(left - 1);
@@ -196,19 +226,17 @@ fn start_config(config: AppConfig, prepare: impl FnOnce(&mut Script)) -> TestLoo
     std::env::remove_var("POUNCELOT_MOCK");
     {
         let mut script = script();
-        *script = Script {
-            opens: VecDeque::new(),
-            video: Video::Nothing,
-            settles: false,
-            idle_settles: false,
-            idle_status: None,
-            end: (false, None),
-            calls: Vec::new(),
-            pictures: 0,
-        };
+        *script = Script::new();
         prepare(&mut script);
     }
-    TestLoop::start_with(config, 0, fake_for)
+    #[cfg(target_os = "linux")]
+    {
+        TestLoop::start_with_card(config, 0, fake_for, cards::open_fake_card)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        TestLoop::start_with(config, 0, fake_for)
+    }
 }
 
 fn wait(what: &str, running: &TestLoop, done: impl Fn() -> bool) {
@@ -256,6 +284,16 @@ fn apps(running: &TestLoop) -> Vec<bool> {
         _ => None,
     };
     running.sent().into_iter().filter_map(active).collect()
+}
+
+/// All the capture-problem lines the window was sent, in order; `None` takes
+/// the line away.
+fn problems(running: &TestLoop) -> Vec<Option<String>> {
+    let problem = |sent| match sent {
+        Sent::Problem(problem) => Some(problem),
+        _ => None,
+    };
+    running.sent().into_iter().filter_map(problem).collect()
 }
 
 fn retrying(attempt: u32, retry_in_secs: u64) -> NetworkFeedStatus {
@@ -603,13 +641,26 @@ fn ten_errors_in_a_row_are_survived_and_a_picture_starts_the_count_over() {
     running.stop();
 }
 
-/// The eleventh error in a row ends the thread, and no frame ever came.
+/// Row H: a network source whose session fails 11 times is like one whose
+/// stream ended — the driver decides, then the usual retries follow. The
+/// thread lives on and opens the source again by itself; no capture
+/// problem text is ever sent.
 #[test]
-fn the_eleventh_error_in_a_row_ends_the_thread() {
-    let running = start(vec![desk()], |script| script.video = Video::Broken(11));
-    wait("the thread to end", &running, || running.thread.is_finished());
-    assert_eq!(running.frames.try_iter().count(), 0);
-    assert_eq!(calls("desk open -"), 1);
+fn eleven_errors_in_a_row_end_the_session_of_a_network_source() {
+    let running = start(vec![desk()], |script| {
+        script.end = (false, Some(VmStopped));
+        script.video = Video::Broken(11);
+    });
+    wait_calls(&running, "desk ended", 1);
+    assert!(!running.thread.is_finished(), "the thread lives on");
+    assert_eq!(calls("desk ended"), 1, "the driver decides once");
+    wait_shown(&running, &[Connecting, VmStopped, retrying(1, 1)]);
+    wait("it opens again by itself", &running, || calls("desk open -") >= 2);
+    assert!(
+        problems(&running).iter().all(|problem| problem.is_none()),
+        "no capture problem text: {:?}",
+        problems(&running)
+    );
     running.stop();
 }
 
@@ -806,4 +857,403 @@ fn pace_step(due: &mut Option<Instant>, start: Instant, now: f64) -> f64 {
     let (wait, next) = crate::capture_loop::pace(*due, now, crate::capture_loop::pacing_interval(LIMIT_60));
     *due = Some(next);
     wait.as_secs_f64() * 1000.0
+}
+
+// ---------------------------------------------------------------------
+// The scripted capture card (plan T5e): lost, back, chosen again
+// ---------------------------------------------------------------------
+
+/// Linux only, for the same reason as
+/// `a_switch_that_fails_leaves_the_source_as_it_was`: elsewhere the claim
+/// would land in the real settings folder.
+#[cfg(target_os = "linux")]
+mod cards {
+    use core_pipeline::capture_types::{TargetSpec as V4l2TargetSpec, V4l2Controls};
+    use core_pipeline::{VideoCapture, VideoCaptureProvider};
+
+    use super::*;
+
+    /// The message for a card whose device path is gone.
+    const NOT_CONNECTED: &str = "card is not connected — plug it in, then choose it again";
+    /// The message for a card whose path is still there but that stopped.
+    const STOPPED_WORKING: &str = "card stopped working — check its cable, then choose it again";
+    /// The message for a card that cannot be opened for another reason.
+    const CANT_OPEN: &str = "Can't open card: scripted";
+
+    /// A capture card whose device path really exists: a file in the system's
+    /// temp folder. `unplug` deletes it, `plug` creates it again; the file
+    /// itself is deleted when this goes out of scope.
+    struct CardPath {
+        #[allow(dead_code)]
+        file: tempfile::NamedTempFile,
+        path: String,
+    }
+
+    impl CardPath {
+        fn new() -> Self {
+            let file = tempfile::NamedTempFile::new().expect("a temp file for the card path");
+            let path = file.path().to_string_lossy().into_owned();
+            Self { file, path }
+        }
+
+        /// The card the tests choose: named "card", its by-id path is this file.
+        fn device(&self) -> ConfigDevice {
+            ConfigDevice::with_defaults("card", &self.path)
+        }
+
+        /// The card is unplugged: its path is gone.
+        fn unplug(&self) {
+            std::fs::remove_file(&self.path).expect("the card path is there");
+        }
+
+        /// The card is plugged back in: its path exists again.
+        fn plug(&self) {
+            std::fs::write(&self.path, b"").expect("the card path can be written");
+        }
+    }
+
+    /// The scripted card: its reads are the script's, and when it closes the
+    /// window learns whether the capture closed before its lock.
+    struct FakeCard {
+        inner: FakeVideo,
+        path: String,
+    }
+
+    impl VideoCaptureProvider for FakeCard {
+        fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
+            self.inner.next_frame()
+        }
+
+        fn next_frame_rgba(&mut self) -> RgbaOutcome {
+            self.inner.next_frame_rgba()
+        }
+
+        fn is_end_of_stream(&self) -> bool {
+            self.inner.is_end_of_stream()
+        }
+
+        fn waits_for_frames(&self) -> bool {
+            self.inner.waits_for_frames()
+        }
+    }
+
+    impl Drop for FakeCard {
+        fn drop(&mut self) {
+            // The capture must close before its lock is freed: when the claim
+            // is still held here, the card closed first.
+            let held = device_manager::claims::try_claim(&self.path).is_err();
+            script().calls.push(format!(
+                "card closed, {}",
+                if held { "lock held" } else { "lock free" }
+            ));
+        }
+    }
+
+    /// Opens the scripted card: records the call, and gives either the error
+    /// or a capture around a [`FakeCard`].
+    pub(crate) fn open_fake_card(
+        path: &str,
+        _target: V4l2TargetSpec,
+        _controls: V4l2Controls,
+    ) -> Result<VideoCapture, String> {
+        script().calls.push("card open".to_string());
+        let mut script = script();
+        if script.card_fails {
+            return Err("scripted".to_string());
+        }
+        if script.video == Video::Ended {
+            script.video = Video::Nothing;
+        }
+        Ok(VideoCapture::new_with_provider(
+            Box::new(FakeCard { inner: FakeVideo, path: path.to_string() }),
+            FramePool::new(DEFAULT_POOL_CAPACITY),
+            60,
+        ))
+    }
+
+    /// The number of times `what` was sent as a capture problem.
+    fn problem_count(running: &TestLoop, what: &str) -> usize {
+        problems(running)
+            .iter()
+            .filter(|problem| problem.as_deref() == Some(what))
+            .count()
+    }
+
+    /// Waits until `what` was sent as a capture problem, then checks that it
+    /// was sent exactly once and nothing else since.
+    fn wait_problem(running: &TestLoop, what: &str) {
+        wait(&format!("the message '{what}'"), running, || {
+            problem_count(running, what) >= 1
+        });
+        assert_eq!(
+            problem_count(running, what),
+            1,
+            "exactly one '{what}': {:?}",
+            problems(running)
+        );
+        assert!(
+            problems(running).last() == Some(&Some(what.to_string())),
+            "the message is the last problem: {:?}",
+            problems(running)
+        );
+    }
+
+    /// Waits for the message and for the card to close, which comes last.
+    fn wait_lost(running: &TestLoop, what: &str) {
+        wait_problem(running, what);
+        wait_calls(running, "card closed, lock held", 1);
+        // The lock is freed right after the capture.
+        settle();
+    }
+
+    /// Row A: a card that stops giving pictures is closed with its lock
+    /// still held, says what to do, and the thread lives on. The path is
+    /// gone, so the message is "not connected".
+    #[test]
+    fn a_lost_card_with_its_path_gone_says_it_is_not_connected() {
+        let path = CardPath::new();
+        let running = start(vec![path.device()], |script| script.video = Video::Pictures);
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        {
+            let mut script = script();
+            script.video = Video::Broken(11);
+        }
+        wait_lost(&running, NOT_CONNECTED);
+        assert!(!running.thread.is_finished(), "the thread lives on");
+        assert!(running.sent().contains(&Sent::Stopped), "{:?}", running.sent());
+        assert_eq!(running.statuses().last(), Some(&None), "{:?}", running.statuses());
+        assert_eq!(apps(&running).last(), Some(&false), "{:?}", apps(&running));
+        assert_eq!(calls("card closed, lock held"), 1, "{:?}", script().calls);
+        assert_eq!(calls("card closed, lock free"), 0, "{:?}", script().calls);
+        assert!(
+            device_manager::claims::try_claim(&path.path).is_ok(),
+            "the lock is freed after the card closed"
+        );
+        let sent = running.sent().len();
+        let calls = script().calls.len();
+        let pictures = script().pictures;
+        settle();
+        assert_eq!(running.sent().len(), sent, "nothing more is sent");
+        assert_eq!(script().calls.len(), calls, "nothing more happens");
+        assert_eq!(script().pictures, pictures, "the card is not read again");
+        running.stop();
+    }
+
+    /// Row A: the same with the path still there — the message says the
+    /// cable, not the plug.
+    #[test]
+    fn a_lost_card_with_its_path_there_says_it_stopped_working() {
+        let path = CardPath::new();
+        let running = start(vec![path.device()], |script| script.video = Video::Pictures);
+        wait("pictures", &running, || script().pictures > 0);
+        {
+            let mut script = script();
+            script.video = Video::Broken(11);
+        }
+        wait_lost(&running, STOPPED_WORKING);
+        assert!(!running.thread.is_finished(), "the thread lives on");
+        assert!(running.sent().contains(&Sent::Stopped), "{:?}", running.sent());
+        assert_eq!(calls("card closed, lock held"), 1, "{:?}", script().calls);
+        running.stop();
+    }
+
+    /// Row B: ten errors and then a picture are survived, and no message is
+    /// shown; the card is not opened again.
+    #[test]
+    fn ten_errors_then_a_picture_show_nothing() {
+        let path = CardPath::new();
+        let running = start(vec![path.device()], |script| script.video = Video::Broken(10));
+        wait("the first picture", &running, || script().pictures > 0);
+        assert!(
+            problems(&running).iter().all(|problem| problem.is_none()),
+            "{:?}",
+            problems(&running)
+        );
+        assert_eq!(calls("card open"), 1, "{:?}", script().calls);
+        running.stop();
+    }
+
+    /// Row C: errors that are not in a row — a "no picture yet" between them
+    /// — do not end the card, and it is not reopened.
+    #[test]
+    fn errors_not_in_a_row_do_not_end_the_card() {
+        let path = CardPath::new();
+        let running = start(vec![path.device()], |_| {});
+        {
+            let mut script = script();
+            script.reads = std::iter::repeat(Read::Error)
+                .take(10)
+                .chain(std::iter::once(Read::NoPicture))
+                .chain(std::iter::repeat(Read::Error).take(10))
+                .chain(std::iter::once(Read::Picture))
+                .collect();
+        }
+        wait("the picture", &running, || script().pictures > 0);
+        assert!(
+            problems(&running).iter().all(|problem| problem.is_none()),
+            "{:?}",
+            problems(&running)
+        );
+        assert_eq!(calls("card open"), 1, "{:?}", script().calls);
+        running.stop();
+    }
+
+    /// Row D: while the card is lost, another source can be chosen: it
+    /// opens, streams, and the message goes.
+    #[test]
+    fn another_source_can_be_chosen_while_the_card_is_lost() {
+        let path = CardPath::new();
+        let running = start(vec![path.device(), game()], |script| script.video = Video::Pictures);
+        wait("pictures", &running, || script().pictures > 0);
+        {
+            let mut script = script();
+            script.video = Video::Broken(11);
+        }
+        wait_problem(&running, STOPPED_WORKING);
+        switch(&running, 1);
+        wait_calls(&running, "game open -", 1);
+        wait("Streaming", &running, || running.statuses().last() == Some(&Some(Streaming)));
+        assert_eq!(problems(&running).last(), Some(&None), "{:?}", problems(&running));
+        running.stop();
+    }
+
+    /// Row E: a lost card that is plugged back in can be chosen again: it
+    /// opens, gives pictures, and the message goes.
+    #[test]
+    fn a_lost_card_can_be_chosen_again_when_it_is_back() {
+        let path = CardPath::new();
+        let running = start(vec![path.device()], |script| script.video = Video::Pictures);
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        {
+            let mut script = script();
+            script.video = Video::Broken(11);
+        }
+        wait_problem(&running, NOT_CONNECTED);
+        path.plug();
+        let before = script().pictures;
+        switch(&running, 0);
+        wait_calls(&running, "card open", 2);
+        wait("new pictures", &running, || script().pictures > before);
+        assert_eq!(problems(&running).last(), Some(&None), "{:?}", problems(&running));
+        running.stop();
+    }
+
+    /// Row F: a lost card chosen again while it is still away fails to open:
+    /// the message comes again and the thread stays idle; once it is back
+    /// and the open works, the next choice gives pictures.
+    #[test]
+    fn a_lost_card_chosen_again_while_away_fails_and_later_works() {
+        let path = CardPath::new();
+        let running = start(vec![path.device()], |script| script.video = Video::Pictures);
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        {
+            let mut script = script();
+            script.video = Video::Broken(11);
+            script.card_fails = true;
+        }
+        wait_problem(&running, NOT_CONNECTED);
+        switch(&running, 0);
+        wait("the message again", &running, || problem_count(&running, NOT_CONNECTED) >= 2);
+        assert!(!running.thread.is_finished(), "the thread lives on");
+        {
+            let mut script = script();
+            script.card_fails = false;
+            script.video = Video::Pictures;
+        }
+        path.plug();
+        let before = script().pictures;
+        switch(&running, 0);
+        wait("pictures", &running, || script().pictures > before);
+        assert_eq!(problems(&running).last(), Some(&None), "{:?}", problems(&running));
+        running.stop();
+    }
+
+    /// Row G: a card whose stream ends goes like a lost card — message,
+    /// thread lives, the picture is marked as stopped.
+    #[test]
+    fn a_card_whose_stream_ends_is_like_a_lost_card() {
+        let path = CardPath::new();
+        let running = start(vec![path.device()], |script| script.video = Video::Pictures);
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Ended;
+        wait_lost(&running, NOT_CONNECTED);
+        assert!(!running.thread.is_finished(), "the thread lives on");
+        assert!(running.sent().contains(&Sent::Stopped), "{:?}", running.sent());
+        assert_eq!(calls("card closed, lock held"), 1, "{:?}", script().calls);
+        running.stop();
+    }
+
+    /// Row I: a rejected switch shows its line briefly; when the card is
+    /// lost within those three seconds, the lost message is still the last
+    /// problem 3.5 s later.
+    #[test]
+    fn the_lost_message_survives_a_brief_rejection_line() {
+        let path = CardPath::new();
+        let other = CardPath::new();
+        let _held = device_manager::claims::try_claim(&other.path).expect("hold the other claim");
+        let mut other_device = other.device();
+        other_device.name = "other".to_string();
+        let running = start(vec![path.device(), other_device], |script| {
+            script.video = Video::Pictures
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        switch(&running, 1);
+        wait(
+            "the rejection",
+            &running,
+            || problems(&running).iter().any(|problem| problem.as_deref() == Some("other is in use in another Pouncelot window")),
+        );
+        {
+            let mut script = script();
+            script.video = Video::Broken(11);
+        }
+        wait_problem(&running, STOPPED_WORKING);
+        std::thread::sleep(Duration::from_millis(3500));
+        assert_eq!(
+            problems(&running).last(),
+            Some(&Some(STOPPED_WORKING.to_string())),
+            "the lost message is still the last problem: {:?}",
+            problems(&running)
+        );
+        running.stop();
+    }
+
+    /// Row K: a card whose path does not exist at start-up says it is not
+    /// connected and stays idle; once it is plugged in and chosen, pictures
+    /// arrive.
+    #[test]
+    fn a_card_missing_at_start_says_it_is_not_connected() {
+        let path = CardPath::new();
+        path.unplug();
+        let running = start(vec![path.device()], |script| script.card_fails = true);
+        wait_problem(&running, NOT_CONNECTED);
+        assert!(!running.thread.is_finished(), "the thread lives on");
+        {
+            let mut script = script();
+            script.card_fails = false;
+            script.video = Video::Pictures;
+        }
+        path.plug();
+        let before = script().pictures;
+        switch(&running, 0);
+        wait("pictures", &running, || script().pictures > before);
+        assert_eq!(problems(&running).last(), Some(&None), "{:?}", problems(&running));
+        running.stop();
+    }
+
+    /// Row K: a card whose path exists but cannot be opened says why.
+    #[test]
+    fn a_card_that_cannot_be_opened_says_why() {
+        let path = CardPath::new();
+        let running = start(vec![path.device()], |script| script.card_fails = true);
+        wait("the message", &running, || {
+            problems(&running).iter().any(|problem| problem.as_deref() == Some(CANT_OPEN))
+        });
+        assert!(!running.thread.is_finished(), "the thread lives on");
+        running.stop();
+    }
 }
