@@ -449,47 +449,6 @@ impl VideoCapture {
         }
     }
 
-    /// Create a new VideoCapture using configuration from `PipelineConfig`.
-    ///
-    /// The pool capacity, frame rate, and latency target are all derived
-    /// from the config. These values are stored for telemetry and monitoring.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` — Video device path (e.g., `/dev/video0`).
-    /// * `config` — Pipeline configuration with fps, buffer_count, latency_target_ms.
-    pub fn from_config<S: AsRef<str>>(path: S, config: &PipelineConfig) -> Result<Self, ffmpeg::Error> {
-        log::info!("from_config: path={}, fps={}, buffer_count={}, latency_target_ms={}", 
-            path.as_ref(), config.fps, config.buffer_count, config.latency_target_ms);
-        let path_str = path.as_ref();
-        let format_context = input(&path_str)?;
-        
-        let stream = format_context
-            .streams()
-            .best(Type::Video)
-            .ok_or(ffmpeg::Error::StreamNotFound)?;
-        let stream_index = stream.index();
-        let context_decoder =
-            ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
-        let decoder = context_decoder.decoder().video()?;
-        
-        Ok(Self {
-            provider: Box::new(FfmpegProvider {
-                format_context,
-                decoder,
-                stream_index,
-                eof: false,
-            }),
-            pool: FramePool::new(config.buffer_count as usize),
-            converter: frame_converter::VideoConverter::new(),
-            yuv_plane_pool: frame_converter::YuvPlanePool::new(),
-            fps: config.fps,
-            latency_target_ms: config.latency_target_ms,
-            #[cfg(feature = "telemetry")]
-            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
-        })
-    }
-
     /// Get the pool reference for manual acquire/release if needed.
     pub fn pool(&self) -> &FramePool {
         &self.pool

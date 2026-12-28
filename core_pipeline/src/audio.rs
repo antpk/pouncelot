@@ -62,12 +62,6 @@ impl Default for DeviceAudioConfig {
     }
 }
 
-impl DeviceAudioConfig {
-    pub fn is_enabled(&self) -> bool {
-        self.audio_enabled.unwrap_or(true)
-    }
-}
-
 /// Internal state protected by a single lock for simplicity.
 pub struct RingBufferInner {
     buffer: Vec<i16>,

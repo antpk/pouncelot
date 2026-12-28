@@ -50,13 +50,6 @@ pub struct LatencyReport {
 }
 
 impl LatencyReport {
-    /// Write the latency report to a JSON file (pretty-printed).
-    pub fn write_to_file(&self, path: &str) -> std::io::Result<()> {
-        let content = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, content)?;
-        Ok(())
-    }
-
     /// Serialize the report to a pretty-printed JSON string.
     pub fn to_json(&self) -> String {
         match serde_json::to_string_pretty(self) {
