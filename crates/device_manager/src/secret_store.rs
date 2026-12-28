@@ -625,7 +625,7 @@ fn write_file_map(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use rand::RngCore;
+    use rand::Rng;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
@@ -1173,7 +1173,7 @@ mod common_tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use rand::RngCore;
+    use rand::Rng;
 
     /// Removes its entry when dropped, also after a failed assertion.
     struct TestEntry {
@@ -1251,7 +1251,7 @@ mod windows_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod macos_tests {
     use super::*;
-    use rand::RngCore;
+    use rand::Rng;
 
     /// Writes one entry to the real login keychain and removes it, so it runs
     /// only when asked for, at the Mac's own screen: over SSH the keychain is

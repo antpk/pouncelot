@@ -100,7 +100,7 @@ fn tls_config() -> Arc<ServerConfig> {
 
 fn certificate_and_key() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let certified = rcgen::generate_simple_self_signed(["machine".to_string()]).unwrap();
-    let key = PrivateKeyDer::try_from(certified.key_pair.serialize_der()).unwrap();
+    let key = PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
     (certified.cert.der().clone(), key)
 }
 

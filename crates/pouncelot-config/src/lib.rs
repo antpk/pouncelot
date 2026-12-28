@@ -345,7 +345,7 @@ pub struct ConfigDevice {
 
 /// A random 128-bit identifier in hex, for [`ConfigDevice::ensure_id`].
 fn random_source_id() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let high = rand::rng().next_u64();
     let low = rand::rng().next_u64();
     format!("{high:016x}{low:016x}")

@@ -127,7 +127,7 @@ impl FakeIncus {
             rcgen::generate_simple_self_signed(vec!["pouncelot.test".to_owned()])
                 .expect("client certificate");
         fs::write(dir.path().join("client.crt"), client.cert.pem()).expect("write client.crt");
-        fs::write(dir.path().join("client.key"), client.key_pair.serialize_pem())
+        fs::write(dir.path().join("client.key"), client.signing_key.serialize_pem())
             .expect("write client.key");
         fs::create_dir(dir.path().join("servercerts")).expect("create servercerts");
         fs::write(dir.path().join("servercerts").join("fake.crt"), server.cert.pem())
@@ -242,7 +242,10 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 
 /// The server's TLS config: `server` is presented, and the client must
 /// send `client`'s certificate byte for byte.
-fn server_config(server: &rcgen::CertifiedKey, client: &rcgen::CertifiedKey) -> ServerConfig {
+fn server_config(
+    server: &rcgen::CertifiedKey<rcgen::KeyPair>,
+    client: &rcgen::CertifiedKey<rcgen::KeyPair>,
+) -> ServerConfig {
     // Deprecated upstream only as a nudge towards post-quantum key
     // exchange; ring is the provider this workspace uses.
     #[allow(deprecated)]
@@ -250,7 +253,7 @@ fn server_config(server: &rcgen::CertifiedKey, client: &rcgen::CertifiedKey) -> 
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(server.cert.pem().as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .expect("server certificate parses");
-    let key = PrivateKeyDer::from_pem_slice(server.key_pair.serialize_pem().as_bytes())
+    let key = PrivateKeyDer::from_pem_slice(server.signing_key.serialize_pem().as_bytes())
         .expect("server key parses");
     let pinned = CertificateDer::pem_slice_iter(client.cert.pem().as_bytes())
         .next()

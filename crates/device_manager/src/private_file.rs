@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use log::debug;
-use rand::RngCore;
+use rand::Rng;
 
 #[cfg(windows)]
 use crate::windows_acl;

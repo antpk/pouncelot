@@ -51,7 +51,7 @@ impl TestCert {
         Ok(Self {
             pem: generated.cert.pem(),
             der: generated.cert.der().clone(),
-            key_der: generated.key_pair.serialize_der(),
+            key_der: generated.signing_key.serialize_der(),
         })
     }
 }
