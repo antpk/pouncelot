@@ -2,7 +2,7 @@
 //! through `the SPICE driver` against the fake Incus server, whose
 //! temporary folder stands in for the user's Incus config folder.
 
-#[path = "../../incus_client/tests/fake_incus/mod.rs"]
+#[path = "../../../incus_client/tests/fake_incus/mod.rs"]
 pub(crate) mod fake_incus;
 
 use std::net::TcpListener;

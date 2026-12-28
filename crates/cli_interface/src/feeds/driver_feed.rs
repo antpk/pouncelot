@@ -590,7 +590,7 @@ mod tests {
         }
     }
 
-    // Plan E5b (review R5) moved to `crates/cli_interface/src/vnc_e2e_tests.rs`:
+    // Plan E5b (review R5) moved to `crates/cli_interface/src/tests/vnc_e2e_tests.rs`:
     // `e5b_config_and_password_saves_in_either_order_connect_only_after_the_second`
     // drives the real capture thread instead of the decision functions.
 

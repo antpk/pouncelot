@@ -2,51 +2,95 @@
 ///
 /// Provides a decorationless window system backed by winit with wgpu GPU rendering.
 
+#[path = "settings/config.rs"]
 pub mod config;
+#[path = "window/window.rs"]
 pub mod window;
+#[path = "window/clipboard.rs"]
 pub mod clipboard;
+#[path = "input/input.rs"]
 pub mod input;
+#[path = "input/input_sink.rs"]
 pub mod input_sink;
+#[path = "input/gamestream_sink.rs"]
 pub mod gamestream_sink;
+#[path = "input/remote_sink.rs"]
 pub mod remote_sink;
+#[path = "input/kvm_gesture.rs"]
 pub mod kvm_gesture;
+#[path = "input/kvm_manager.rs"]
 pub mod kvm_manager;
+#[path = "render/trigger_latency.rs"]
 pub mod trigger_latency;
+#[path = "window/state_saver.rs"]
 pub mod state_saver;
+#[path = "render/renderer.rs"]
 pub mod renderer;
+#[path = "window/window_surface.rs"]
 pub mod window_surface;
 #[cfg(target_os = "macos")]
+#[path = "platform/mac_gl.rs"]
 mod mac_gl;
 #[cfg(target_os = "macos")]
+#[path = "platform/mac_quit.rs"]
 mod mac_quit;
+#[path = "menus/overlay.rs"]
 pub mod overlay;
+#[path = "menus/network_status.rs"]
 pub mod network_status;
+#[path = "render/cursor_dot.rs"]
 pub mod cursor_dot;
+#[path = "platform/shortcut_inhibit.rs"]
 mod shortcut_inhibit;
+#[path = "render/frame_rate.rs"]
 mod frame_rate;
+#[path = "render/video_rect.rs"]
 mod video_rect;
+#[path = "menus/app_menu.rs"]
 pub mod app_menu;
+#[path = "menus/feed_menu.rs"]
 pub mod feed_menu;
+#[path = "settings/settings_panel.rs"]
 pub mod settings_panel;
+#[path = "settings/source_editor.rs"]
 pub mod source_editor;
+#[path = "settings/card_modes.rs"]
 pub mod card_modes;
+#[path = "settings/remote_editor.rs"]
 pub mod remote_editor;
+#[path = "settings/sources_list.rs"]
 pub mod sources_list;
+#[path = "settings/vnc_editor.rs"]
 pub mod vnc_editor;
+#[path = "settings/password_editor.rs"]
 pub mod password_editor;
+#[path = "settings/ca_check.rs"]
 pub mod ca_check;
+#[path = "settings/spice_editor.rs"]
 pub mod spice_editor;
+#[path = "settings/rdp_editor.rs"]
 pub mod rdp_editor;
+#[path = "settings/certificate_check.rs"]
 pub mod certificate_check;
+#[path = "settings/incus_picker.rs"]
 pub mod incus_picker;
+#[path = "input/vnc_keysym.rs"]
 pub mod vnc_keysym;
+#[path = "input/pc_scancode.rs"]
 pub mod pc_scancode;
+#[path = "settings/config_save.rs"]
 pub mod config_save;
+#[path = "settings/config_watch.rs"]
 pub mod config_watch;
+#[path = "window/new_window.rs"]
 pub mod new_window;
+#[path = "settings/settings_sections.rs"]
 pub mod settings_sections;
+#[path = "window/welcome.rs"]
 pub mod welcome;
+#[path = "settings/live_apply.rs"]
 pub mod live_apply;
+#[path = "window/telemetry.rs"]
 pub mod telemetry;
 
 pub use kvm_manager::{KvmManager, RemovedTarget, TargetKvmState};

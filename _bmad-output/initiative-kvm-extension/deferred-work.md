@@ -126,3 +126,12 @@
 - source_plan: `_bmad-output/plan-t6-tidy-repository.md`
   summary: `scripts/run-tests-macos.sh` picks a package folder by the test file's name, and `spice_client` and `vnc_client` both have `tests/qemu.rs`.
   evidence: The first folder wins for both. Those tests are ignored on the Mac, so nothing fails today.
+- source_plan: `_bmad-output/plan-t6b-source-folders.md`
+  summary: `scripts/check-source-kinds.sh` ignores a failing filter (`grep -vE ... || true`), so a broken allow pattern would pass.
+  evidence: Found by the T6b review; the line is older than T6b. `grep` exits 2 on an invalid pattern and `|| true` hides it. All names listed today give a valid pattern.
+- source_plan: `_bmad-output/plan-t6b-source-folders.md`
+  summary: Some files that `scripts/check-source-kinds.sh` allows to use a source's crate no longer do, such as `vnc_keysym.rs` and several `*_e2e_tests.rs`.
+  evidence: Found by the T6b review; true before the move. A later import in one of them would not be reported.
+- source_plan: `_bmad-output/plan-t6b-source-folders.md`
+  summary: `scripts/check-source-kinds.sh` searches `src/` only, not the crates' `tests/` folders.
+  evidence: Found by the T6b review; true before the move. Say in the script whether that is meant.

@@ -133,7 +133,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
   - One level of folders only. Pure moves (`git mv`), one group per commit; only paths, `use` lines and the visibility that a move needs may change. No `pub` that was not there before; `pub(crate)` at most.
   - Mind the files that are pulled in with `#[path]`, `include_str!` and `include_bytes!`, and the paths in `scripts/`.
   - Log names change with the module paths: check that the log filters and the documented `RUST_LOG` examples still work.
-  - Change the rule in `AGENTS.md` ("no nested module directories") to: one level of folders, in crates with more than about 20 files.
+  - Change the rule in `AGENTS.md` ("no nested module directories") to: one level of folders, in crates with more than about 20 files. **Done 2026-12-28.** The module tree stayed flat (`#[path]`), so module, test and log names did not change.
 - 2.8 Remove the production code that only tests use, with its tests, as listed under "What else turned up" in `test-review.md`. Check each for callers on all three systems and behind every feature first. Built in T6, in its own commits. (Owner, 2026-12-27.) **Done 2026-12-28.**
 
 These stay in the root because tools look for them there: `.agents`, `.claude`, `.opencode`, `.github`, `.cargo`, `.bmad-loop`, `_bmad`, `_bmad-output`, `skills-lock.json`.
