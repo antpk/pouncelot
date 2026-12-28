@@ -7,7 +7,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 
-use crate::sound_convert::{choose_format, FromPlayer, Offer, PLAYER_RATE};
+use crate::sound_convert::{
+    choose_format, FromPlayer, Offer, PLAYER_CHANNELS, PLAYER_RATE, SampleKind, SoundFormat,
+    ToPlayer,
+};
 use crate::sound_lookup::{usb_sound_card, UsbSound};
 
 /// Every PCM sample format cpal can name, as one match (rows F10,
@@ -1200,17 +1203,19 @@ impl std::fmt::Display for AudioError {
 impl std::error::Error for AudioError {}
 
 /// The one warning a card gets when its sound device was not found
-/// (plan T9 row N3): plain words, the card's name, and how to set the
-/// name by hand. Shared by the start of the pipeline and the capture
-/// loop's last retry, so the same miss reads the same everywhere.
-/// Other errors give None — each caller keeps its own line for them.
+/// (plan T9 row N3): plain words, the card's name, how to set the name
+/// by hand, and the error's own text in brackets at the end — so a
+/// device that is there but busy, or has no usable format, does not
+/// look like a missing one. Shared by the start of the pipeline and the
+/// capture loop's last retry, so the same miss reads the same
+/// everywhere. Other errors give None — each caller keeps its own line
+/// for them.
 pub fn card_sound_not_found_warning(card_name: &str, error: &AudioError) -> Option<String> {
     match error {
-        AudioError::NoCaptureDevice(_) => Some(format!(
-            "[audio-capture {}] sound device not found: the card stays silent. \
+        AudioError::NoCaptureDevice(text) => Some(format!(
+            "[audio-capture {card_name}] sound device not found: the card stays silent. \
              Set its input name by hand (audio_input_device, or \"Input device\" \
-             in the settings of the source).",
-            card_name
+             in the settings of the source). [{text}]"
         )),
         _ => None,
     }
@@ -1353,6 +1358,23 @@ fn close_stream_and_deactivate(
     (had_stream, was_active)
 }
 
+/// Every format a device offers becomes an `Offer` (rows F7 and F9):
+/// one list for [`choose_format`] to pick from. The ranges stay
+/// alongside, because the chosen config is built from the range the
+/// chosen offer came from.
+fn offers_from_ranges(
+    ranges: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
+) -> Vec<Offer> {
+    ranges
+        .map(|range| Offer {
+            channels: range.channels(),
+            min_rate: range.min_sample_rate(),
+            max_rate: range.max_sample_rate(),
+            sample: range.sample_format(),
+        })
+        .collect()
+}
+
 /// Audio Capture Stream (Story 10.2)
 pub struct AudioCaptureStream {
     card_name: String,
@@ -1378,10 +1400,14 @@ impl AudioCaptureStream {
         card_name: String,
         input_device_name: Option<String>,
         sample_rate: u32,
-        channels: u16,
         latency_ms: u32,
     ) -> Self {
-        let samples_per_ms = (sample_rate as f64 * channels as f64) / 1000.0;
+        // The ring always holds the player's 48 kHz stereo (row F9),
+        // whatever the device gives, so its size comes from the
+        // player's rate and channels and the latency — twice the
+        // latency, as always — and not from the configured rate and
+        // channels.
+        let samples_per_ms = (PLAYER_RATE as f64 * PLAYER_CHANNELS as f64) / 1000.0;
         let capacity = (samples_per_ms * latency_ms as f64 * 2.0) as usize;
 
         Self {
@@ -1434,38 +1460,56 @@ impl AudioCaptureStream {
     /// search found, instead of [`Self::select_input_device`], which opens
     /// the capture's own name and never another device.
     fn start_on_device(&mut self, device: cpal::Device) -> Result<(), AudioError> {
-        let sample_rate = self.config_sample_rate;
-        let channels = self.detect_channels(&device)?;
-
-        let config = self.find_config(&device, sample_rate, channels)?;
+        // Every format the device offers becomes an Offer, and the one
+        // rule picks (row F9) — the hand-rolled loops of the old
+        // detect_channels and find_config are gone. The chosen rate
+        // lies inside the offer's range, so the config is built from it
+        // without a panic.
+        let ranges: Vec<cpal::SupportedStreamConfigRange> = device
+            .supported_input_configs()
+            .map_err(|e| {
+                AudioError::NoCaptureDevice(format!("Failed to get input configs: {}", e))
+            })?
+            .collect();
+        let offers = offers_from_ranges(ranges.iter().copied());
+        let chosen = choose_format(&offers, self.config_sample_rate).ok_or_else(|| {
+            AudioError::NoCaptureDevice(format!(
+                "No usable input format for card '{}' at {} Hz (device offers {} configs)",
+                self.card_name, self.config_sample_rate, offers.len()
+            ))
+        })?;
+        // with_sample_rate panics only for a rate outside the offer's
+        // range; the chosen rate is inside it by construction.
+        let config: cpal::StreamConfig =
+            ranges[chosen.index].with_sample_rate(chosen.rate).into();
 
         let ring_buffer = self.ring_buffer.clone();
-        let card_name_1 = self.card_name.clone();
         // Share the active flag with the error callback for disconnect detection.
         let error_handler = Arc::new(StreamErrorHandler::new(
             format!("audio-capture {}", self.card_name),
             Arc::clone(&self.active),
         ));
 
-        let stream = device
-            .build_input_stream(
-                config.into(),
-                move |data: &[i16], _: &_| {
-                    let _written = ring_buffer.write(data);
-                    debug!(
-                        "[audio-capture {}] captured {} samples",
-                        card_name_1, data.len()
-                    );
-                },
-                move |err| {
-                    // catch_unwind prevents callback panics from poisoning mutexes further
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        error_handler.on_error(err);
-                    }));
-                },
-                None,
-            )
-            .map_err(AudioError::BuildStreamError)?;
+        // One arm per PCM type, every one built by the same generic
+        // function (row F9): the macro near the top of this file is the
+        // one list. DSD never reaches here: choose_format never offers
+        // it, and the last arm guards whatever cpal may name later — an
+        // error with clear text, never a panic.
+        let stream = with_pcm_type!(
+            offers[chosen.index].sample,
+            S => build_capture_stream::<S>(
+                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+            ),
+            other => {
+                error!(
+                    "[audio-capture {}] input sample format not supported: {other}",
+                    self.card_name
+                );
+                return Err(AudioError::NoCaptureDevice(format!(
+                    "Input sample format not supported: {other}"
+                )));
+            }
+        )?;
 
         stream.play().map_err(AudioError::PlayStreamError)?;
 
@@ -1477,8 +1521,12 @@ impl AudioCaptureStream {
         }
 
         info!(
-            "[audio-capture {}] started: device={:?}, rate={}Hz, channels={}",
-            self.card_name, self.input_device_name, sample_rate, channels
+            "[audio-capture {}] started: device={:?}, rate={}Hz, channels={}, sample_type={}",
+            self.card_name,
+            self.input_device_name,
+            chosen.rate,
+            offers[chosen.index].channels,
+            offers[chosen.index].sample
         );
 
         Ok(())
@@ -1538,59 +1586,6 @@ impl AudioCaptureStream {
         })
     }
 
-    fn detect_channels(&self, device: &cpal::Device) -> Result<u16, AudioError> {
-        let configs: Vec<_> = device
-            .supported_input_configs()
-            .map_err(|e| {
-                AudioError::NoCaptureDevice(format!("Failed to get supported configs: {}", e))
-            })?
-            .collect();
-
-        if let Some(c) = configs.iter().find(|c| c.channels() == 2) {
-            return Ok(c.channels());
-        }
-        configs
-            .first()
-            .map(|c| c.channels())
-            .ok_or(AudioError::NoCaptureDevice(
-                "No supported input configurations".to_string(),
-            ))
-    }
-
-    fn find_config(
-        &self,
-        device: &cpal::Device,
-        target_sr: u32,
-        target_ch: u16,
-    ) -> Result<cpal::SupportedStreamConfig, AudioError> {
-        let configs: Vec<_> = device
-            .supported_input_configs()
-            .map_err(|e| {
-                AudioError::NoCaptureDevice(format!("Failed to get input configs: {}", e))
-            })?
-            .collect();
-
-        for cr in &configs {
-            if cr.channels() == target_ch {
-                let min = cr.min_sample_rate();
-                let max = cr.max_sample_rate();
-                if min <= target_sr && target_sr <= max {
-                    return Ok(cr.with_sample_rate(target_sr));
-                }
-            }
-        }
-        for cr in &configs {
-            let min = cr.min_sample_rate();
-            let max = cr.max_sample_rate();
-            if min <= target_sr && target_sr <= max {
-                return Ok(cr.with_sample_rate(target_sr));
-            }
-        }
-
-        Err(AudioError::NoCaptureDevice(
-            "No compatible input config found".to_string(),
-        ))
-    }
 }
 
 /// The callback body as a plain function (row F10): one read lock on
@@ -1670,6 +1665,86 @@ where
         .map_err(AudioError::BuildStreamError)
 }
 
+/// The callback body as a plain function (row F9): the device's
+/// samples through the converter — the rate change, the channel
+/// mapping, the conversion to 48 kHz stereo — and every finished
+/// block into the ring. It allocates nothing, takes no lock but the
+/// ring's, and logs nothing per block: the hot path stays quiet.
+fn capture_block<S>(converter: &mut ToPlayer, ring: &RingBuffer, input: &[S])
+where
+    S: cpal::SizedSample,
+    f32: cpal::FromSample<S>,
+{
+    converter.push_samples(input, |block| {
+        // The ring's write is the only lock; a full ring drops the
+        // oldest samples, which is the capture's one kind of loss.
+        let _written = ring.write(block);
+    });
+}
+
+/// The converter's sample kind for `S`: the byte path only knows
+/// 16-bit and float, and the sample path never reads the kind, but
+/// the format must name one.
+fn sample_kind_of<S: cpal::SizedSample>() -> SampleKind {
+    if S::FORMAT.is_float() {
+        SampleKind::F32
+    } else {
+        SampleKind::I16
+    }
+}
+
+/// Builds the input stream for one sample type (row F9). The
+/// converter is made here and lives in the callback: the device's
+/// samples come through it — the rate change, the channel mapping,
+/// the conversion to 48 kHz stereo — and every finished block into
+/// the ring. Whatever the device gives, the ring always gets the
+/// player's format.
+fn build_capture_stream<S>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    ring_buffer: Arc<RingBuffer>,
+    error_handler: Arc<StreamErrorHandler>,
+) -> Result<cpal::Stream, AudioError>
+where
+    S: cpal::SizedSample,
+    f32: cpal::FromSample<S>,
+{
+    // The chosen offer comes from the device, so its channels and rate
+    // are inside the limits SoundFormat accepts for a normal device;
+    // the error is the guard for a future caller (a device with more
+    // than 64 channels, say).
+    let format =
+        SoundFormat::new(sample_kind_of::<S>(), config.channels, config.sample_rate).map_err(
+            |error| {
+                AudioError::NoCaptureDevice(format!(
+                    "Cannot capture this device's format: {error}"
+                ))
+            },
+        )?;
+    let mut converter = ToPlayer::new(format);
+
+    device
+        .build_input_stream(
+            config,
+            move |input: &[S], _| {
+                // The callback is FnMut, so the converter lives in the
+                // closure; no log line per block keeps the hot path quiet.
+                capture_block(&mut converter, &ring_buffer, input);
+            },
+            move |err| {
+                // catch_unwind prevents callback panics from poisoning
+                // the error handler's state; the handler deactivates on
+                // the first real error and throttles the rest
+                // (plan T9 row R7).
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    error_handler.on_error(err);
+                }));
+            },
+            None,
+        )
+        .map_err(AudioError::BuildStreamError)
+}
+
 /// Audio Playback Stream (Story 10.2)
 /// Uses a single shared ring buffer that can be swapped when the active capture device changes.
 pub struct AudioPlaybackStream {
@@ -1733,20 +1808,11 @@ impl AudioPlaybackStream {
         // find_output_config are gone. The chosen rate lies inside the
         // offer's range and inside 8000..=192000, so the converter
         // always accepts the chosen format.
-        let mut offers: Vec<Offer> = Vec::new();
-        let mut ranges: Vec<cpal::SupportedStreamConfigRange> = Vec::new();
-        for range in device
+        let ranges: Vec<cpal::SupportedStreamConfigRange> = device
             .supported_output_configs()
             .map_err(|_| AudioError::NoPlaybackDevice)?
-        {
-            offers.push(Offer {
-                channels: range.channels(),
-                min_rate: range.min_sample_rate(),
-                max_rate: range.max_sample_rate(),
-                sample: range.sample_format(),
-            });
-            ranges.push(range);
-        }
+            .collect();
+        let offers = offers_from_ranges(ranges.iter().copied());
         let chosen = choose_format(&offers, PLAYER_RATE).ok_or(AudioError::NoPlaybackDevice)?;
         // with_sample_rate panics only for a rate outside the offer's
         // range; the chosen rate is inside it by construction.
@@ -1914,7 +1980,6 @@ impl AudioPipeline {
                 device_audio.and_then(|d| d.audio_input_device.clone())
             }),
             sample_rate,
-            self.config.channels,
             self.config.capture_latency_ms,
         );
         capture.by_hand_name = by_hand;
@@ -2190,7 +2255,6 @@ impl AudioPipeline {
             name.to_string(),
             None,
             self.config.sample_rate,
-            self.config.channels,
             self.config.capture_latency_ms,
         );
         {
@@ -2280,7 +2344,7 @@ impl AudioPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sound_convert::PLAYER_CHANNELS;
+    use crate::sound_convert::{PLAYER_CHANNELS, SampleKind, SoundFormat, ToPlayer};
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -2775,7 +2839,7 @@ mod tests {
         stream: Box<dyn RunningStream>,
         initial_active: bool,
     ) -> (AudioCaptureStream, Arc<Mutex<bool>>) {
-        let capture = AudioCaptureStream::new("fake-card".to_string(), None, 48_000, 2, 20);
+        let capture = AudioCaptureStream::new("fake-card".to_string(), None, 48_000, 20);
         *capture.stream.lock().expect("stream lock") = Some(stream);
         let active = Arc::clone(&capture.active);
         *active.lock().expect("active lock") = initial_active;
@@ -4341,13 +4405,7 @@ mod tests {
         // the host, but nothing is searched or opened).
         let host = cpal::default_host();
 
-        let capture = AudioCaptureStream::new(
-            "card-a".to_string(),
-            None,
-            48000,
-            2,
-            100,
-        );
+        let capture = AudioCaptureStream::new("card-a".to_string(), None, 48000, 100);
         // `.err()` and not `expect_err`: cpal::Device is not Debug.
         let err = capture
             .select_input_device(&host)
@@ -4359,7 +4417,6 @@ mod tests {
             "card-b".to_string(),
             Some("   ".to_string()),
             48000,
-            2,
             100,
         );
         let err = blank
@@ -4390,6 +4447,12 @@ mod tests {
         assert!(
             warning.contains("Input device"),
             "the sentence must name the Input device setting"
+        );
+        // The error's own text goes in brackets at the end, so a device
+        // that is there but busy does not look like a missing one.
+        assert!(
+            warning.ends_with("[Device 'x' not found]"),
+            "the sentence must end with the error's own text, got: {warning}"
         );
 
         // Other errors keep the caller's own line: no shared warning.
@@ -4514,6 +4577,183 @@ mod tests {
                 .all(|frame| (frame[0] - 10000).abs() <= 1 && (frame[1] + 10000).abs() <= 1),
             "the last block must hold only the new ring's sound"
         );
+    }
+
+    // Task C7 (row F9): the capture callback body, with a known ring
+    // and no device — whatever the device gives, the ring gets 48 kHz
+    // stereo.
+
+    /// Pushes one second of the device stream — `rate` frames of
+    /// `channels` channels each — in blocks that do not divide the
+    /// second, and hands back everything the ring got. The ring is made
+    /// big enough that nothing overflows. `make_sample` builds the
+    /// interleaved stream's frame number `n`, channel `channel`.
+    fn capture_second<S>(
+        converter: &mut ToPlayer,
+        rate: u32,
+        channels: usize,
+        make_sample: impl Fn(usize, usize) -> S,
+    ) -> Vec<i16>
+    where
+        S: cpal::SizedSample,
+        f32: cpal::FromSample<S>,
+    {
+        let ring = RingBuffer::new(100_000);
+        let total = (rate as usize) * channels;
+        let mut sent = 0;
+        let mut index = 0;
+        while sent < total {
+            let take = 256.min(total - sent);
+            let block: Vec<S> = (0..take)
+                .map(|k| make_sample((index + k) / channels, (index + k) % channels))
+                .collect();
+            capture_block(converter, &ring, &block);
+            index += take;
+            sent += take;
+        }
+        let mut out = marked_output(100_000);
+        let read = ring.read(&mut out);
+        out.truncate(read);
+        out
+    }
+
+    /// One second of mono 44.1 kHz i16 comes out as about 48000 frames
+    /// — the exact count is what the filter's settling leaves — left
+    /// equals right, and the 1 kHz tone keeps its pitch.
+    #[test]
+    fn capture_block_mono_44k16_lands_48k_stereo_at_the_same_pitch() {
+        let mut converter = ToPlayer::new(
+            SoundFormat::new(SampleKind::I16, 1, 44_100).expect("the device format is valid"),
+        );
+        let amplitude: f32 = 29_000.0;
+        let out = capture_second(&mut converter, 44_100, 1, |n, _| {
+            let phase = 2.0 * std::f32::consts::PI * 1000.0 * n as f32 / 44_100.0;
+            (phase.sin() * amplitude) as i16
+        });
+
+        let frames = out.len() / 2;
+        assert!(
+            (48_000 - 64..=48_000).contains(&frames),
+            "one second in gives about 48000 frames out, got {frames}"
+        );
+        // Mono lands on both sides: every frame holds the same value.
+        assert!(
+            out.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| frame[0] == frame[1]),
+            "mono must land on both sides"
+        );
+        // The 1 kHz tone keeps its pitch: past the filter's settling,
+        // every frame follows the ideal 48 kHz sine, and the sign
+        // changes keep the 1 kHz spacing.
+        let left: Vec<i16> = out.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
+        for (n, &value) in left.iter().enumerate() {
+            if n < 64 {
+                continue; // the filter settles over its width
+            }
+            let expected =
+                (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / 48_000.0).sin() * amplitude;
+            assert!(
+                (value as f32 - expected).abs() <= 0.02 * amplitude,
+                "frame {n}: got {value}, expected about {expected:.0}"
+            );
+        }
+        // A sample that lands exactly on zero belongs to no side: the
+        // zeros go, and every true crossing then shows as one sign
+        // change between its neighbours.
+        let non_zero: Vec<i16> = left.iter().copied().filter(|&value| value != 0).collect();
+        let crossings = non_zero
+            .windows(2)
+            .filter(|pair| (pair[0] as i32) * (pair[1] as i32) < 0)
+            .count();
+        // 1 kHz over about a second: about 2000 sign changes.
+        assert!(
+            (1_900..=2_100).contains(&crossings),
+            "the 1 kHz tone must keep its pitch, got {crossings} crossings"
+        );
+    }
+
+    /// At the player's own rate the device's samples land bit for bit,
+    /// also when a block ends in the middle of a frame: the half frame
+    /// waits for the next block, and the extremes survive.
+    #[test]
+    fn capture_block_stereo_48k16_lands_bit_for_bit_across_split_blocks() {
+        let mut converter = ToPlayer::new(
+            SoundFormat::new(SampleKind::I16, 2, 48_000).expect("the device format is valid"),
+        );
+        let ring = RingBuffer::new(1_024);
+
+        // The first block ends in the middle of a frame.
+        capture_block(&mut converter, &ring, &[1_000i16, 2_000, 3_000]);
+        capture_block(&mut converter, &ring, &[4_000i16, 5_000, 6_000, 7_000]);
+        capture_block(&mut converter, &ring, &[i16::MIN, i16::MAX]);
+        // The last frame completes here.
+        capture_block(&mut converter, &ring, &[0i16]);
+
+        let mut out = marked_output(16);
+        let read = ring.read(&mut out);
+        assert_eq!(read, 10, "ten samples in, ten samples out");
+        assert_eq!(
+            &out[..10],
+            &[1_000i16, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000, i16::MIN, i16::MAX, 0]
+        );
+        // The ring's own silence fills the rest of the output, not the
+        // marker: a short read never leaves old bytes behind.
+        assert!(out[10..].iter().all(|&s| s == 0));
+    }
+
+    /// A device with more channels than the ring keeps the first two
+    /// and drops the rest — the markers never reach the ring.
+    #[test]
+    fn capture_block_f32_six_channels_takes_the_first_two() {
+        let mut converter = ToPlayer::new(
+            SoundFormat::new(SampleKind::F32, 6, 44_100).expect("the device format is valid"),
+        );
+        let out = capture_second(&mut converter, 44_100, 6, |n, channel| match channel {
+            0 => (2.0 * std::f32::consts::PI * 440.0 * n as f32 / 44_100.0).sin(),
+            1 => (2.0 * std::f32::consts::PI * 880.0 * n as f32 / 44_100.0).sin(),
+            _ => 0.5,
+        });
+
+        let frames = out.len() / 2;
+        assert!(
+            (48_000 - 64..=48_000).contains(&frames),
+            "one second in gives about 48000 frames out, got {frames}"
+        );
+        // Left follows the 440 Hz channel, right the 880 Hz one, both
+        // past the filter's settling; the markers stay out.
+        // The ring only ever holds whole stereo frames, so the chunks
+        // are whole and the conversion cannot fail.
+        let chunks: Vec<[i16; 2]> = out.as_chunks::<2>().0.into();
+        for (n, frame) in chunks.iter().enumerate().skip(64) {
+            let left = (2.0 * std::f32::consts::PI * 440.0 * n as f32 / 48_000.0).sin() * 32768.0;
+            let right =
+                (2.0 * std::f32::consts::PI * 880.0 * n as f32 / 48_000.0).sin() * 32768.0;
+            assert!(
+                (frame[0] as f32 - left).abs() <= 700.0,
+                "frame {n} left: got {}, expected about {left:.0}",
+                frame[0]
+            );
+            assert!(
+                (frame[1] as f32 - right).abs() <= 700.0,
+                "frame {n} right: got {}, expected about {right:.0}",
+                frame[1]
+            );
+        }
+    }
+
+    /// Row F9: the ring holds the player's 48 kHz stereo whatever the
+    /// configured rate is, so its size comes from the player and the
+    /// latency, not from the device's rate.
+    #[test]
+    fn a_configured_rate_gives_the_ring_the_players_size() {
+        let at_44k = AudioCaptureStream::new("card-a".to_string(), None, 44_100, 20);
+        let at_48k = AudioCaptureStream::new("card-b".to_string(), None, 48_000, 20);
+        assert_eq!(at_44k.ring_buffer.capacity, at_48k.ring_buffer.capacity);
+        // Twice the latency, as always: 48 kHz stereo is 96 samples per
+        // ms, so 20 ms gives 96 * 20 * 2.
+        assert_eq!(at_48k.ring_buffer.capacity, 96 * 20 * 2);
     }
 
     // Task C7 (rows F10, F11): the one macro that names every PCM
