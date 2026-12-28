@@ -14,10 +14,9 @@ mkdir -p "$logs" "$homes"
 run_one() {
     name="$(basename "$1")"
     # The package folder is where cargo would start it: found by its name.
-    folder="$(cd "$source" && ls -d */tests/"${name%-*}.rs" crates/*/tests/"${name%-*}.rs" 2>/dev/null | head -1 | cut -d/ -f1-2)"
-    folder="${folder#crates/}"
-    [ -n "$folder" ] || folder="$(cd "$source" && ls -d "${name%-*}" "crates/${name%-*}" "$(echo "${name%-*}" | tr _ -)" "crates/$(echo "${name%-*}" | tr _ -)" 2>/dev/null | head -1)"
-    [ -n "$folder" ] || folder="crates/cli_interface" # pouncelot
+    folder="$(cd "$source" && ls -d crates/*/tests/"${name%-*}.rs" 2>/dev/null | head -1 | cut -d/ -f1,2)"
+    [ -n "$folder" ] || folder="$(cd "$source" && ls -d "crates/${name%-*}" "crates/$(echo "${name%-*}" | tr _ -)" 2>/dev/null | head -1)"
+    [ -n "$folder" ] || folder=crates/cli_interface # pouncelot
     mkdir -p "$homes/$name"
     cd "$source/$folder" || exit 1
     POUNCELOT_HOME="$homes/$name" CARGO_MANIFEST_DIR="$source/$folder" \
