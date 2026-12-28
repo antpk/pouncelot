@@ -107,7 +107,7 @@
   evidence: Found by reading. `restart_capture` (`core_pipeline/src/audio.rs`) leaves a capture alone that never had a stream, and nothing else starts one after `AudioPipeline::start`. The strict restart could be used for it.
 - source_plan: `_bmad-output/plan-t6-tidy-repository.md`
   summary: The test `vnc_input_a_b_a_keeps_each_source_clean` (`crates/cli_interface/src/vnc_e2e_tests.rs`) failed once in the Mac build on 28 December 2026 and passed on the second run of the same commit; the cause is unknown.
-  evidence: It checks that key presses do not reach the wrong source. It did not fail again on the same commit, so it looks like a flake; left to watch for a repeat before digging in.
+  evidence: It checks that key presses do not reach the wrong source. It did not fail again on the same commit, so it looks like a flake; left to watch for a repeat before digging in. T7 found and fixed a gap that can cause it: the VNC driver released nothing when it was stopped while sending a refresh request (`fix(vnc)`, shown on a Mac with the sibling test `vnc_input_switch_away_and_back_releases_everything`). That this test failed for the same reason is likely but not shown.
 - source_plan: `_bmad-output/plan-t6-tidy-repository.md`
   summary: The `telemetry` feature is enabled nowhere: its code in cli_interface and core_pipeline is never built in a release and its tests never run.
   evidence: `git grep` shows `telemetry` defined in both crates' `Cargo.toml` (line 10) but in no `default` and in no build or CI file, so the `#[cfg(feature = "telemetry")]` code and the `telemetry` module are dead. Only the unused library target was removed; the feature and its gated code remain.
@@ -150,3 +150,6 @@
 - source_plan: `_bmad-output/plan-t7-update-libraries.md`
   summary: `make ci-local` and GitHub do not run the tests behind the `telemetry` feature.
   evidence: They run `cargo test --all` without features; `cargo test -p core_pipeline --all-features` runs them.
+- source_plan: `_bmad-output/plan-t7-update-libraries.md`
+  summary: The VNC stop path gives up at the first release that fails, so later keys and buttons are not tried.
+  evidence: Found by the review of the refresh fix. `release_on_stop` in `crates/vnc_client/src/driver.rs` returns on the first `send_stop_input` error. Older than the fix.

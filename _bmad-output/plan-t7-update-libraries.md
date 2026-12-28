@@ -99,7 +99,7 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 
 ## Plan Change Log
 
-(empty)
+- 2026-12-28: scope added by the planning thread after the pull request was open. The Mac build failed on `vnc_input_switch_away_and_back_releases_everything`. Cause: the refresh request's stop arm in the VNC driver released nothing (older than T7). Fixed with a test. Measured on a throwaway branch (deleted), 150 runs per commit on GitHub's Mac: before the update 150 passed (2 runs took the faulty path, where no check followed), after it 149 passed and 1 failed on that path, with the fix 150 passed. Too rare to compare rates.
 
 ## Review Triage Log
 
@@ -124,6 +124,20 @@ Lenses: adversarial, verification gaps and intent alignment by Gemini Helium; ed
 | 15 | intent | dav1d and the actions share one commit | false | rejected | They are one item (3.6). |
 | 16 | intent | png's new `None` branch has no test | low | rejected | The embedded icon is fixed and `embedded_icon_decodes_to_128x128` covers decoding. |
 | 17 | intent | Pairing, real keyring, Windows and Mac runs were not tried | low | rejected | Listed as open for the owner under Verification. |
+
+### Review of the VNC release fix
+
+Added after the pull request was open, when the Mac build failed. Lenses: adversarial by Gemini Helium, edge cases by Qwen (medium), which returned `[]`.
+
+| # | Finding | Verdict | Route | Evidence |
+|---|---------|---------|-------|----------|
+| F1 | The test held only Ctrl, which is released anyway, and no button | medium | patch | It now holds Ctrl, `a` and a button, and fails without the fix. |
+| F2 | The test never fills the channel or times the 250 ms limit | low | rejected | The hook stands in for a full channel; the limit is in `release_on_stop`, which did not change. |
+| F3 | Test hook: thread-local state, `_stop` in the production signature | low | rejected | One test uses it; the doc comment now says what `_stop` is for. |
+| F4 | `stop_watcher` polls every 100 ms | low | rejected | Older; the whole stop stays well inside one second. |
+| F5 | No log line when the connection is already gone and keys are held | low | rejected | Nothing can be sent, and the next connection releases them. |
+| F6 | The stop path gives up at the first failed release | low | defer | Older than the fix. |
+| F7 | A button lift with no known position goes to (0,0) | low | rejected | A position is recorded whenever a button went down. |
 
 ## Design Notes
 
