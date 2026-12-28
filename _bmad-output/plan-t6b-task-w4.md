@@ -3,7 +3,7 @@ title: 'T6b task W4: src/platform folder for windowing'
 type: refactor
 ticket: ''
 created: '2026-12-28'
-status: in-progress
+status: built
 baseline_revision: 'f8109ec0ce93baa54e7d4420e532805134b5ed59'
 route: oneshot
 route_source: invocation
@@ -66,3 +66,23 @@ Investigation before the move (all confirmed against HEAD `f8109ec`):
 All three must pass before the commit.
 
 ## Auto Run Result
+
+Status: built
+
+Moved the 3 platform files of `crates/windowing` into `crates/windowing/src/platform/` with `git mv` (pure renames, similarity 100%), added `#[path = "platform/<file>.rs"]` above the 3 unchanged `mod` lines in `crates/windowing/src/lib.rs`, keeping the `#[cfg(target_os = "macos")]` attributes on `mac_gl` and `mac_quit`. No other code changes: no `use` lines, visibility, formatting or clean-ups; no `mod.rs`; no `cargo fmt`. `scripts/check-source-kinds.sh` needed no change: none of the 3 files appear in it.
+
+Files changed:
+- `crates/windowing/src/platform/` (3 files): mac_gl.rs, mac_quit.rs, shortcut_inhibit.rs — moved, contents unchanged
+- `crates/windowing/src/lib.rs`: 3 `#[path]` lines added above the existing `mod` lines
+- `_bmad-output/plan-t6b-task-w4.md`: this plan
+- `_bmad-output/plan-t6b-source-folders.md`: W4 ticked
+
+Review: none, no lenses launched.
+
+Verification performed (all in the project image, from the worktree root):
+- `cargo check --locked --all-targets --all-features` — exit 0 (only the known warning backlog)
+- `xvfb-run -a -s "-screen 0 1024x768x24" cargo test --locked -p windowing -- --test-threads=1` — exit 0; 923 tests: 921 passed, 0 failed, 2 ignored
+- `scripts/check-source-kinds.sh` — exit 0
+- `make check-macos` — exit 0; does not compile `windowing` (only checks `pouncelot-config`, `remote_input`, `input_forwarder`, `device_manager`). The macOS-only files are verified by eye: `#[path]` lines spell the folder correctly and the files exist at `crates/windowing/src/platform/`.
+
+Residual risks: none known. The moves are pure renames and the module paths are unchanged, so no other crate is affected.
