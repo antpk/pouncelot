@@ -109,12 +109,6 @@
   summary: The test `vnc_input_a_b_a_keeps_each_source_clean` (`crates/cli_interface/src/vnc_e2e_tests.rs`) failed once in the Mac build on 28 December 2026 and passed on the second run of the same commit; the cause is unknown.
   evidence: It checks that key presses do not reach the wrong source. It did not fail again on the same commit, so it looks like a flake; left to watch for a repeat before digging in. T7 found and fixed a gap that can cause it: the VNC driver released nothing when it was stopped while sending a refresh request (`fix(vnc)`, shown on a Mac with the sibling test `vnc_input_switch_away_and_back_releases_everything`). That this test failed for the same reason is likely but not shown.
 - source_plan: `_bmad-output/plan-t6-tidy-repository.md`
-  summary: The `telemetry` feature is enabled nowhere: its code in cli_interface and core_pipeline is never built in a release and its tests never run.
-  evidence: `git grep` shows `telemetry` defined in both crates' `Cargo.toml` (line 10) but in no `default` and in no build or CI file, so the `#[cfg(feature = "telemetry")]` code and the `telemetry` module are dead. Only the unused library target was removed; the feature and its gated code remain.
-- source_plan: `_bmad-output/plan-t6-tidy-repository.md`
-  summary: `core_pipeline::benchmark::run_benchmark` and `report_stats` have no caller since the unused library target was removed.
-  evidence: Both are defined in `crates/core_pipeline/src/benchmark.rs` (lines 380 and 366) and nothing calls them. The similar `run_benchmarks` in `cli_commands.rs` is a different function, and the only `core_pipeline::benchmark` caller is `run_real_benchmark`.
-- source_plan: `_bmad-output/plan-t6-tidy-repository.md`
   summary: scripts/draw-diagrams.py and assets/diagram-crates.svg say "13 crates"; there are 14.
   evidence: `git grep "13 crates"` finds the phrase in `scripts/draw-diagrams.py` (line 244) and `assets/diagram-crates.svg` (lines 2 and 13); `crates/` holds 14 crates.
 - source_plan: `_bmad-output/plan-t6-tidy-repository.md`
@@ -148,11 +142,17 @@
   summary: moonlight-common-c can now check the server's identity when pairing; we leave it off.
   evidence: `PAIRING_CONFIG.expectedServerId` in `crates/gamestream_client/src/pairing.rs`. Turning it on needs a stored server ID and a mapping for `LI_PS_SERVER_ID_MISMATCH`.
 - source_plan: `_bmad-output/plan-t7-update-libraries.md`
-  summary: `make ci-local` and GitHub do not run the tests behind the `telemetry` feature.
-  evidence: They run `cargo test --all` without features; `cargo test -p core_pipeline --all-features` runs them.
-- source_plan: `_bmad-output/plan-t7-update-libraries.md`
   summary: The VNC stop path gives up at the first release that fails, so later keys and buttons are not tried.
   evidence: Found by the review of the refresh fix. `release_on_stop` in `crates/vnc_client/src/driver.rs` returns on the first `send_stop_input` error. Older than the fix.
 - source_plan: `_bmad-output/plan-t8-update-wgpu-egui.md`
   summary: No automated test opens the real window and resizes, hides or loses its surface, or checks that egui's texture changes are applied there.
   evidence: The match on `CurrentSurfaceTexture` and the egui part of the render loop in `crates/windowing/src/window/window.rs` run only in the program. A scripted run under Xvfb showed no error for resizing and hiding; a lost surface was not forced.
+- source_plan: `_bmad-output/plan-t8b-remove-unused-code.md`
+  summary: `core_pipeline::benchmark::benchmark_mjpeg_decode` only writes advice to the log and nothing calls it.
+  evidence: `git grep benchmark_mjpeg_decode` finds the definition only. It had no caller before T8b either.
+- source_plan: `_bmad-output/plan-t8b-remove-unused-code.md`
+  summary: `VideoCapture::latency_target_ms` is always 0 and, like `fps()`, seems to be read only by tests.
+  evidence: `crates/core_pipeline/src/lib.rs`; every constructor sets `latency_target_ms: 0`, and the `fps` argument of `new_with_provider` only fills `fps`.
+- source_plan: `_bmad-output/plan-t8b-remove-unused-code.md`
+  summary: `--benchmark` with the mock source always misses its 15 ms target and exits 1.
+  evidence: The measured time includes the mock's frame pacing (about 33 ms at 30 fps). Seen on `main` before T8b.

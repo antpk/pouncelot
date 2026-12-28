@@ -24,7 +24,7 @@ cp assets/sample_config.yaml ~/.config/pouncelot/config.yaml
 | Item | Linux | Windows | macOS |
 |---|---|---|---|
 | `config.yaml`, `state.yaml` | `~/.config/pouncelot/` | `%LOCALAPPDATA%\Pouncelot\` | `~/Library/Application Support/pouncelot/` |
-| `gamestream/`, `secrets.yaml`, `telemetry.jsonl` | `$XDG_CONFIG_HOME/pouncelot/` (default `~/.config/pouncelot/`) | `%LOCALAPPDATA%\Pouncelot\` | `~/Library/Application Support/pouncelot/` |
+| `gamestream/`, `secrets.yaml` | `$XDG_CONFIG_HOME/pouncelot/` (default `~/.config/pouncelot/`) | `%LOCALAPPDATA%\Pouncelot\` | `~/Library/Application Support/pouncelot/` |
 | Cache | `$XDG_CACHE_HOME/pouncelot/` | `%LOCALAPPDATA%\Pouncelot\cache\` | `~/Library/Application Support/pouncelot/cache/` |
 | Device locks | `$XDG_RUNTIME_DIR/project-x/claims` (or `/tmp/project-x-<uid>/claims`) | `%TEMP%\pouncelot\claims\` | `~/Library/Application Support/pouncelot/claims/` |
 

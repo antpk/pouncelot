@@ -74,7 +74,6 @@ Helper scripts for other systems over SSH:
 |---|---|---|
 | `audio` | yes | Enables `cpal` audio capture/playback (`core_pipeline`, `gamestream_client`, `cli_interface`) |
 | `benchmark` | yes | Enables the `--benchmark` CLI flag |
-| `telemetry` | no | Enables latency logging in `core_pipeline` and `cli_interface` |
 | `ci-test` | no | Hardware-dependent V4L2 tests in `core_pipeline` |
 
 ## When a build fails

@@ -1,6 +1,3 @@
-#[cfg(feature = "telemetry")]
-use std::sync::Arc;
-
 use ffmpeg_next as ffmpeg;
 use ffmpeg::format::input;
 use ffmpeg::media::Type;
@@ -31,9 +28,6 @@ pub mod cli_discovery;
 
 #[cfg(not(target_os = "linux"))]
 const NO_CAPTURE_CARDS: &str = "capture cards do not work on this system yet";
-
-#[cfg(feature = "telemetry")]
-pub mod telemetry;
 
 pub use frame_converter::benchmark_yuv420_to_rgb24;
 pub use frame_converter::YuvPlanePool;
@@ -233,15 +227,10 @@ pub struct VideoCapture {
     converter: frame_converter::VideoConverter,
     /// Pre-allocated Y/UV buffer pool for YUYV plane splitting — eliminates per-frame heap alloc churn.
     yuv_plane_pool: frame_converter::YuvPlanePool,
-    /// Target frames per second (for telemetry/monitoring).
+    /// Target frames per second (informational).
     fps: u32,
-    /// Target latency in milliseconds (for telemetry/monitoring).
+    /// Target latency in milliseconds (informational).
     latency_target_ms: u32,
-    /// Shared telemetry logger — if Some(), used for all frame recording.
-    /// When None, a new logger is created locally. Main.rs can set this
-    /// to share one logger across capture and windowing threads.
-    #[cfg(feature = "telemetry")]
-    telemetry: std::sync::Arc<std::sync::Mutex<telemetry::LatencyLogger>>,
 }
 
 impl VideoCapture {
@@ -276,8 +265,6 @@ impl VideoCapture {
             yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
-            #[cfg(feature = "telemetry")]
-            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         })
     }
 
@@ -311,8 +298,6 @@ impl VideoCapture {
             yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
-            #[cfg(feature = "telemetry")]
-            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         })
     }
 
@@ -334,8 +319,6 @@ impl VideoCapture {
             yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
-            #[cfg(feature = "telemetry")]
-            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         })
     }
 
@@ -364,8 +347,6 @@ impl VideoCapture {
             yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
-            #[cfg(feature = "telemetry")]
-            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         })
     }
 
@@ -407,8 +388,6 @@ impl VideoCapture {
             yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
-            #[cfg(feature = "telemetry")]
-            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         }
     }
 
@@ -417,7 +396,7 @@ impl VideoCapture {
     /// The provider supplies frames itself (e.g. `GameStreamProvider` from
     /// `gamestream_client`, which decodes a live network session); pool and
     /// conversion setup are identical to [`VideoCapture::new_mock`], and the
-    /// given `fps` is stored for telemetry/monitoring only.
+    /// given `fps` is stored for information only.
     pub fn new_with_provider(
         provider: Box<dyn VideoCaptureProvider>,
         pool: FramePool,
@@ -430,8 +409,6 @@ impl VideoCapture {
             yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps,
             latency_target_ms: 0,
-            #[cfg(feature = "telemetry")]
-            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         }
     }
 
@@ -444,8 +421,6 @@ impl VideoCapture {
             yuv_plane_pool: frame_converter::YuvPlanePool::new(),
             fps: 0,
             latency_target_ms: 0,
-            #[cfg(feature = "telemetry")]
-            telemetry: std::sync::Arc::new(std::sync::Mutex::new(telemetry::LatencyLogger::new())),
         }
     }
 
@@ -457,23 +432,6 @@ impl VideoCapture {
     /// Get the target frame rate configured for this capture.
     pub fn fps(&self) -> u32 {
         self.fps
-    }
-
-    /// Set a shared telemetry logger for cross-thread correlation.
-    ///
-    /// Replaces the locally-created logger with one shared from main.rs.
-    /// Logs a warning if the provided Arc has only a single reference
-    /// (the caller dropped their clone before calling set_logger), which
-    /// means this capture instance would become isolated from cross-thread
-    /// frame correlation.
-    #[cfg(feature = "telemetry")]
-    pub fn set_logger(&mut self, logger: std::sync::Arc<std::sync::Mutex<telemetry::LatencyLogger>>) {
-        if Arc::strong_count(&logger) <= 1 {
-            log::warn!(
-                "set_logger: telemetry logger Arc has no additional references; this capture instance will operate with an isolated logger"
-            );
-        }
-        self.telemetry = logger;
     }
 
     /// Get the target latency in milliseconds configured for this capture.
@@ -502,39 +460,7 @@ impl VideoCapture {
     }
 
     pub fn next_frame(&mut self) -> Result<Option<PoolBuffer>, CaptureError> {
-        #[cfg(feature = "telemetry")]
-        let capture_start = std::time::Instant::now();
-
-        // Allocate a single frame ID for this video frame. It will be shared
-        // across all three stage recordings to ensure correct cross-thread
-        // correlation in compute_report().
-        #[cfg(feature = "telemetry")]
-        let frame_id = {
-            let mut logger = self.telemetry.lock()
-                .unwrap_or_else(|e| e.into_inner());
-            logger.allocate_frame_id()
-        };
-
-        #[cfg(feature = "telemetry")]
-        {
-            let mut logger = self.telemetry.lock()
-                .unwrap_or_else(|e| e.into_inner());
-            logger.record_with_frame_id(telemetry::Stage::CaptureStart, frame_id, capture_start);
-        }
-
-        let result = self.provider.next_frame();
-
-        #[cfg(feature = "telemetry")]
-        {
-            // CaptureEnd recorded immediately after frame data is available
-            // from V4L2/FFmpeg (before any conversion processing).
-            let capture_end = std::time::Instant::now();
-            let mut logger = self.telemetry.lock()
-                .unwrap_or_else(|e| e.into_inner());
-            logger.record_with_frame_id(telemetry::Stage::CaptureEnd, frame_id, capture_end);
-        }
-
-        result
+        self.provider.next_frame()
     }
 }
 

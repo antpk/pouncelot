@@ -32,7 +32,6 @@ use crate::overlay::{BarHits, ErrorState, HoldAction, HoldProgress, Overlay};
 use crate::renderer::Renderer;
 use crate::settings_panel::{self, ConfirmChoice, PanelAction, PanelKey, Section, SettingsPanel};
 use crate::shortcut_inhibit::ShortcutInhibit;
-use crate::telemetry::{Stage, TelemetryRecorder};
 use crate::trigger_latency::TriggerLatencyTracker;
 use crate::video_rect::video_draw_rect;
 use crate::window_surface::Acquired;
@@ -183,9 +182,6 @@ pub struct WindowManager {
     device_matrices: Vec<device_manager::YuvColorMatrix>,
     /// Per-device YUV color ranges — index matches device_names (for range detection comparison).
     device_ranges: Vec<device_manager::YuvColorRange>,
-    /// Optional telemetry recorder callback - set by main.rs when telemetry is enabled.
-    /// Called before surface_texture.present() to record PipelineEnd timestamps.
-    telemetry_recorder: Option<TelemetryRecorder>,
     /// Per-target KVM connection manager (Story F.1).
     /// Manages one CH9329 worker per configured target, keyed by feed index.
     kvm_manager: Option<KvmManager>,
@@ -423,7 +419,6 @@ impl WindowManager {
             cursor_dot: CursorDot::new(cursor_dot_enabled, cursor_dot_in_kvm),
             device_name: String::new(),
             device_names: Vec::new(),
-            telemetry_recorder: None,
             kvm_manager: None,
             kvm_last_mouse_pos: None,
             kvm_mouse_buttons: 0,
@@ -2598,16 +2593,6 @@ impl WindowManager {
         }
     }
 
-    /// Set the telemetry recorder callback for PipelineEnd timestamp recording.
-    ///
-    /// When set, this callback is called before each surface_texture.present()
-    /// to record the PipelineEnd stage timestamp. The same LatencyLogger instance
-    /// should be shared with capture threads via VideoCapture::set_logger()
-    /// so that frame-level correlation works across threads.
-    pub fn set_telemetry_recorder(&mut self, recorder: Option<TelemetryRecorder>) {
-        self.telemetry_recorder = recorder;
-    }
-
     /// Update overlay instability indicator based on recent frame drop rate.
     /// Shows a yellow border when drops exceed threshold within the last second.
     fn update_instability_indicator(&mut self) {
@@ -2977,7 +2962,7 @@ impl WindowAppHandler {
     }
 
     fn render(&mut self) {
-        // Module-level frame counter - incremented for metrics; actual logging done in callers.
+        // Counts rendered frames, for the debug log every 30 frames below.
         static FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
         let _ = FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
 
@@ -3444,16 +3429,6 @@ impl WindowAppHandler {
             if reconfigure_after_present {
                 renderer.resize(size.width, size.height);
                 window.request_redraw();
-            }
-
-            // Record PipelineEnd telemetry with frame correlation ID (FR14).
-            // The frame_id is shared from the capture thread via main.rs wiring;
-            // here we use a local monotonically-increasing counter as the
-            // cross-thread correlator. This matches the single-ID-per-frame
-            // pattern used in core_pipeline.
-            if let Some(ref recorder) = self.wm.telemetry_recorder {
-                let frame_id = FRAME_COUNTER.load(Ordering::Relaxed);
-                recorder(Stage::PipelineEnd, frame_id, std::time::Instant::now());
             }
         }
 

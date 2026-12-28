@@ -10,7 +10,7 @@
 //!
 //! The two base folders do not agree, and did not before the rename either:
 //! `config.yaml` and `state.yaml` are always under `$HOME/.config`, while the
-//! GameStream identity and the telemetry log follow `$XDG_CONFIG_HOME`.
+//! GameStream identity and the secrets file follow `$XDG_CONFIG_HOME`.
 
 #[cfg(any(unix, test))]
 use std::path::Path;
@@ -43,7 +43,6 @@ pub const DEFAULT_STATE_PATH: &str = "~/.config/pouncelot/state.yaml";
 pub(crate) const CONFIG_FILE: &str = "config.yaml";
 pub(crate) const STATE_FILE: &str = "state.yaml";
 pub(crate) const GAMESTREAM_DIR: &str = "gamestream";
-const TELEMETRY_FILE: &str = "telemetry.jsonl";
 const SECRETS_FILE: &str = "secrets.yaml";
 
 // ============================================================
@@ -143,14 +142,6 @@ pub fn gamestream_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|base| base.join(APP_DIR).join(GAMESTREAM_DIR))
 }
 
-/// The telemetry log. Follows `$XDG_CONFIG_HOME`.
-pub fn telemetry_path() -> Option<PathBuf> {
-    if let Some(folder) = one_folder() {
-        return Some(folder.join(TELEMETRY_FILE));
-    }
-    dirs::config_dir().map(|base| base.join(APP_DIR).join(TELEMETRY_FILE))
-}
-
 /// The app's cache folder. Follows `$XDG_CACHE_HOME`; `None` when there is
 /// no cache folder at all.
 pub fn cache_dir() -> Option<PathBuf> {
@@ -160,7 +151,7 @@ pub fn cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|base| base.join(APP_DIR))
 }
 
-/// Where screenshots and telemetry go when no folder is set. Linux keeps the
+/// Where screenshots go when no folder is set. Linux keeps the
 /// fixed `/tmp`, whatever `$TMPDIR` says.
 pub fn fallback_dir() -> PathBuf {
     if cfg!(target_os = "linux") {
