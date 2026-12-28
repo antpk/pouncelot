@@ -7,6 +7,7 @@
 pub mod app_paths;
 #[cfg(target_os = "linux")]
 mod carry_over;
+pub mod card_watch;
 pub mod claims;
 pub mod config;
 pub mod device;
@@ -43,6 +44,7 @@ pub use discovery::{enumerate_devices, enumerate_devices_in, parse_by_id_name};
 pub use pickers::{CaptureCandidate, capture_candidates, default_source_name, serial_port_candidates};
 pub use modes::{CardMode, mode_formats, mode_resolutions, mode_fps};
 pub use monitor::{DeviceMonitor, DeviceStateChangeEvent, MonitorHandle};
+pub use card_watch::{CardWatch, NodeId};
 pub use registry::DeviceRegistry;
 
 // Device claims (epic 8 ticket 10): one copy at a time per card / KVM port.

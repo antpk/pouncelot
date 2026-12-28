@@ -59,6 +59,14 @@ struct Script {
     pictures: usize,
     /// Opening a card fails with the error "scripted".
     card_fails: bool,
+    /// That many more card opens fail with the error "scripted", then
+    /// they succeed again.
+    card_fails_times: usize,
+    /// While such an open fails, remove this path: the card goes away
+    /// mid-try. `None` leaves the path where it is.
+    card_unplugs_on_fail: Option<String>,
+    /// The path to replug while the last of `card_fails_times` fails.
+    card_replugs_on_last_fail: Option<String>,
     /// What the card gives on its next reads; looked at before `video`.
     reads: VecDeque<Read>,
 }
@@ -75,6 +83,9 @@ impl Script {
             calls: Vec::new(),
             pictures: 0,
             card_fails: false,
+            card_fails_times: 0,
+            card_unplugs_on_fail: None,
+            card_replugs_on_last_fail: None,
             reads: VecDeque::new(),
         }
     }
@@ -873,27 +884,44 @@ mod cards {
 
     use super::*;
 
-    /// The message for a card whose device path is gone.
-    const NOT_CONNECTED: &str = "card is not connected — plug it in, then choose it again";
-    /// The message for a card whose path is still there but that stopped.
-    const STOPPED_WORKING: &str = "card stopped working — check its cable, then choose it again";
+    /// The message for a card whose device path is gone: plugged in, it
+    /// comes back by itself (plan T8c).
+    const NOT_CONNECTED: &str = "card is not connected — plug it in and it comes back by itself";
+    /// The message for a card whose path is still there but that stopped:
+    /// only a new plug-in or a new choice brings it back.
+    const STOPPED_WORKING: &str = "card stopped working — plug it in again, or choose it again";
     /// The message for a card that cannot be opened for another reason.
     const CANT_OPEN: &str = "Can't open card: scripted";
+    /// The message for a card that keeps disconnecting: too many automatic
+    /// returns within the window — a loose cable. Only a choice by hand
+    /// brings it back (plan T8c, row L).
+    const KEEPS_DISCONNECTING: &str =
+        "card keeps disconnecting — check its cable, then choose it again";
 
-    /// A capture card whose device path really exists: a file in the system's
-    /// temp folder. `unplug` deletes it, `plug` creates it again; the file
-    /// itself is deleted when this goes out of scope.
+    /// A capture card whose device path really exists: a file in a temp
+    /// folder. `unplug` renames it away — the old file, and its node, stays
+    /// alive until this goes out of scope — and `plug` writes a new file,
+    /// so a plug-in is always a new node, even while the old one is still
+    /// in use (devtmpfs never reuses inode numbers; a rename keeps this
+    /// test as strict).
     struct CardPath {
-        #[allow(dead_code)]
-        file: tempfile::NamedTempFile,
+        dir: tempfile::TempDir,
+        /// The name the next `unplug` renames the card to; every unplug
+        /// takes a fresh one, so no two unplugged files share a name.
+        next_gone: std::cell::Cell<usize>,
         path: String,
     }
 
     impl CardPath {
         fn new() -> Self {
-            let file = tempfile::NamedTempFile::new().expect("a temp file for the card path");
-            let path = file.path().to_string_lossy().into_owned();
-            Self { file, path }
+            let dir = tempfile::TempDir::new().expect("a temp folder for the card path");
+            let path = dir.path().join("card");
+            std::fs::write(&path, b"").expect("the card path can be written");
+            Self {
+                dir,
+                next_gone: std::cell::Cell::new(0),
+                path: path.to_string_lossy().into_owned(),
+            }
         }
 
         /// The card the tests choose: named "card", its by-id path is this file.
@@ -901,14 +929,27 @@ mod cards {
             ConfigDevice::with_defaults("card", &self.path)
         }
 
-        /// The card is unplugged: its path is gone.
+        /// The card is unplugged: its path is gone. The old file is renamed
+        /// away and kept until this goes out of scope, so its node cannot
+        /// come back.
         fn unplug(&self) {
-            std::fs::remove_file(&self.path).expect("the card path is there");
+            let n = self.next_gone.get();
+            self.next_gone.set(n + 1);
+            let gone = self.dir.path().join(format!("gone-{n}"));
+            std::fs::rename(&self.path, &gone).expect("the card path is there");
         }
 
-        /// The card is plugged back in: its path exists again.
+        /// The card is plugged back in: its path exists again, as a new
+        /// node.
         fn plug(&self) {
             std::fs::write(&self.path, b"").expect("the card path can be written");
+        }
+
+        /// Unplugged and plugged in again before anything looks: the path
+        /// holds a new node while the old one is still alive.
+        fn replug(&self) {
+            self.unplug();
+            self.plug();
         }
     }
 
@@ -961,6 +1002,23 @@ mod cards {
         if script.card_fails {
             return Err("scripted".to_string());
         }
+        if script.card_fails_times > 0 {
+            script.card_fails_times -= 1;
+            // The card may go away while the try fails: the path is removed
+            // with the open, as a loose cable would.
+            if let Some(path) = &script.card_unplugs_on_fail {
+                let _ = std::fs::remove_file(path);
+            }
+            // Or it is replugged during the last failing try: a new node,
+            // while the old one is kept so that it cannot be reused.
+            if script.card_fails_times == 0 {
+                if let Some(path) = script.card_replugs_on_last_fail.take() {
+                    let _ = std::fs::rename(&path, format!("{path}-old"));
+                    let _ = std::fs::write(&path, b"");
+                }
+            }
+            return Err("scripted".to_string());
+        }
         if script.video == Video::Ended {
             script.video = Video::Nothing;
         }
@@ -969,6 +1027,36 @@ mod cards {
             FramePool::new(DEFAULT_POOL_CAPACITY),
             60,
         ))
+    }
+
+    /// Starts the loop on the first of `devices` with a card-return setup
+    /// the test drives: `delay` before each try, and the test plays the
+    /// monitor by calling `check()` on the watch it gets back. Built like
+    /// [`start`].
+    fn start_returning(
+        devices: Vec<ConfigDevice>,
+        delay: Duration,
+        setup: impl FnOnce(&mut Script),
+    ) -> (TestLoop, device_manager::CardWatch) {
+        std::env::remove_var("POUNCELOT_MOCK");
+        let watch = device_manager::CardWatch::default();
+        {
+            let mut script = script();
+            *script = Script::new();
+            setup(&mut script);
+        }
+        let config = AppConfig { devices, ..Default::default() };
+        let running = TestLoop::start_with_return(
+            config,
+            0,
+            fake_for,
+            open_fake_card,
+            crate::capture_loop::CardReturn {
+                watch: watch.clone(),
+                delay,
+            },
+        );
+        (running, watch)
     }
 
     /// The number of times `what` was sent as a capture problem.
@@ -1004,6 +1092,48 @@ mod cards {
         wait_calls(running, "card closed, lock held", 1);
         // The lock is freed right after the capture.
         settle();
+    }
+
+    /// One loss-and-return cycle of the loose-cable tests: the card is
+    /// unplugged until it stops giving pictures, the loss message shows and
+    /// the path is watched, then it is plugged in and comes back by itself.
+    fn lose_and_return(running: &TestLoop, path: &CardPath, watch: &device_manager::CardWatch) {
+        let lost = problem_count(running, NOT_CONNECTED);
+        let closed = calls("card closed, lock held");
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait("the loss message", running, || problem_count(running, NOT_CONNECTED) > lost);
+        wait("the card to close", running, || calls("card closed, lock held") > closed);
+        settle();
+        wait("the path to be watched", running, || watch.is_watching());
+        path.plug();
+        script().video = Video::Pictures;
+        let before = script().pictures;
+        wait(
+            "the card to come back by itself",
+            running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+    }
+
+    /// The loose cable brought the card back three times within the window
+    /// and the fourth loss is the limit (plan T8c, row L): the "keeps
+    /// disconnecting" message shows, the card closes, and nothing is watched
+    /// any more.
+    fn reach_the_limit(running: &TestLoop, path: &CardPath, watch: &device_manager::CardWatch) {
+        for _ in 0..3 {
+            lose_and_return(running, path, watch);
+        }
+        let closed = calls("card closed, lock held");
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_problem(running, KEEPS_DISCONNECTING);
+        wait("the card to close", running, || calls("card closed, lock held") > closed);
+        settle();
+        assert!(!watch.is_watching(), "a card past its limit is not watched");
     }
 
     /// Row A: a card that stops giving pictures is closed with its lock
@@ -1317,6 +1447,611 @@ mod cards {
             problems(&running).iter().any(|problem| problem.as_deref() == Some(CANT_OPEN))
         });
         assert!(!running.thread.is_finished(), "the thread lives on");
+        running.stop();
+    }
+
+    /// Plan T8c, row A: a lost card comes back by itself once it is plugged
+    /// in: the monitor pass that sees the new node opens it again, the
+    /// pictures run and the message goes — and no command was sent.
+    #[test]
+    fn a_lost_card_comes_back_when_plugged_in() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        path.plug();
+        script().video = Video::Pictures;
+        let before = script().pictures;
+        wait(
+            "the card to come back by itself",
+            &running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+        assert_eq!(problems(&running).last(), Some(&None), "{:?}", problems(&running));
+        running.stop();
+    }
+
+    /// Plan T8c, row B: the path is replaced before the loss is noticed —
+    /// the monitor may have seen nothing — and the card still comes back:
+    /// the node at the path is not the one the card was opened on.
+    #[test]
+    fn a_card_replaced_before_the_loss_is_noticed_comes_back() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        // Unplugged and plugged in while the card still runs: the path
+        // holds a new node, the old one alive in `gone`.
+        path.replug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, STOPPED_WORKING);
+        wait("the path to be watched", &running, || watch.is_watching());
+        script().video = Video::Pictures;
+        let before = script().pictures;
+        wait(
+            "the card to come back",
+            &running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+        assert_eq!(problems(&running).last(), Some(&None), "{:?}", problems(&running));
+        running.stop();
+    }
+
+    /// Plan T8c, row C: the card stops working but its node stays: many
+    /// monitor passes and a settle later it is still not opened again, and
+    /// the message says the card itself stopped.
+    #[test]
+    fn a_card_that_stops_on_its_same_node_stays_lost() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        script().video = Video::Broken(11);
+        wait_lost(&running, STOPPED_WORKING);
+        wait("the path to be watched", &running, || watch.is_watching());
+        for _ in 0..5 {
+            watch.check();
+        }
+        settle();
+        assert_eq!(calls("card open"), 1, "{:?}", script().calls);
+        assert_eq!(problems(&running).last(), Some(&Some(STOPPED_WORKING.to_string())));
+        running.stop();
+    }
+
+    /// Plan T8c, row D: as row C, then the card is unplugged and plugged
+    /// in: the new node brings it back.
+    #[test]
+    fn a_stopped_card_comes_back_after_a_replug() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        script().video = Video::Broken(11);
+        wait_lost(&running, STOPPED_WORKING);
+        wait("the path to be watched", &running, || watch.is_watching());
+        for _ in 0..5 {
+            watch.check();
+        }
+        assert_eq!(calls("card open"), 1, "{:?}", script().calls);
+        path.replug();
+        script().video = Video::Pictures;
+        let before = script().pictures;
+        wait(
+            "the card to come back",
+            &running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+        assert_eq!(problems(&running).last(), Some(&None), "{:?}", problems(&running));
+        running.stop();
+    }
+
+    /// Plan T8c, row E: the card is missing at start-up: the loop says it
+    /// is not connected, and once it is plugged in the watch brings it back
+    /// without a command.
+    #[test]
+    fn a_card_missing_at_start_comes_back_when_plugged_in() {
+        let path = CardPath::new();
+        path.unplug();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.card_fails = true;
+        });
+        wait_problem(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        {
+            let mut script = script();
+            script.card_fails = false;
+            script.video = Video::Pictures;
+        }
+        path.plug();
+        let before = script().pictures;
+        wait(
+            "the card to come back",
+            &running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+        assert_eq!(problems(&running).last(), Some(&None), "{:?}", problems(&running));
+        running.stop();
+    }
+
+    /// Plan T8c, row F: another source is chosen while the card is away;
+    /// the card is plugged in later: nothing opens it, and the watch is
+    /// gone.
+    #[test]
+    fn a_card_plugged_in_while_another_source_runs_is_not_opened() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(
+            vec![path.device(), game()],
+            Duration::ZERO,
+            |script| script.video = Video::Pictures,
+        );
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        switch(&running, 1);
+        wait_calls(&running, "game open -", 1);
+        wait("Streaming", &running, || running.statuses().last() == Some(&Some(Streaming)));
+        path.plug();
+        let opens = calls("card open");
+        wait("the watch to be gone", &running, || !watch.is_watching());
+        for _ in 0..5 {
+            watch.check();
+        }
+        settle();
+        assert_eq!(calls("card open"), opens, "the card is not opened again");
+        running.stop();
+    }
+
+    /// Plan T8c, row G, with a long delay: the card is lost and plugged in
+    /// while a return waits out its delay — it is not opened; then another
+    /// source is chosen: the command wins, and the card is never opened.
+    #[test]
+    fn a_return_waits_its_delay_and_a_new_source_wins() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(
+            vec![path.device(), game()],
+            Duration::from_secs(3600),
+            |script| script.video = Video::Pictures,
+        );
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        path.plug();
+        script().video = Video::Pictures;
+        let opens = calls("card open");
+        // The return waits out its long delay before its first try.
+        watch.check();
+        settle();
+        assert_eq!(calls("card open"), opens, "the return waits before it tries");
+        switch(&running, 1);
+        wait_calls(&running, "game open -", 1);
+        settle();
+        assert_eq!(calls("card open"), opens, "the card is never opened");
+        assert!(!watch.is_watching(), "the command dropped the return");
+        running.stop();
+    }
+
+    /// Plan T8c, row H: the node is there but the first opens fail: the
+    /// card comes back on the third try, and between the loss and the
+    /// return the only problem line is the one from the loss.
+    #[test]
+    fn a_card_comes_back_on_the_third_try_with_the_message_unchanged() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        path.plug();
+        {
+            let mut script = script();
+            script.card_fails_times = 2;
+            script.video = Video::Pictures;
+        }
+        let before = script().pictures;
+        wait(
+            "the card to come back on the third try",
+            &running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+        assert_eq!(calls("card open"), 4, "three tries and the start: {:?}", script().calls);
+        // Between the loss and the return the message does not change: the
+        // only problem line is the loss one, and the return takes it away.
+        let probs = problems(&running);
+        assert!(
+            probs
+                .iter()
+                .all(|line| line.as_deref() == Some(NOT_CONNECTED) || line.is_none()),
+            "only the loss message until the return: {probs:?}"
+        );
+        assert_eq!(probs.last(), Some(&None), "{:?}", probs);
+        running.stop();
+    }
+
+    /// Plan T8c, row I: all tries fail while the node stays: one "can't
+    /// open" message, and a new plug-in tries again.
+    #[test]
+    fn a_card_whose_tries_all_fail_waits_for_a_new_plug_in() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        path.plug();
+        {
+            let mut script = script();
+            script.card_fails = true;
+        }
+        wait(
+            "the three tries and the message",
+            &running,
+            || {
+                watch.check();
+                calls("card open") >= 4 && problem_count(&running, CANT_OPEN) >= 1
+            },
+        );
+        assert_eq!(calls("card open"), 4, "three tries and the start: {:?}", script().calls);
+        assert_eq!(problem_count(&running, CANT_OPEN), 1, "{:?}", problems(&running));
+        // A new plug-in is a new node: it tries again.
+        path.replug();
+        wait(
+            "the next three tries",
+            &running,
+            || {
+                watch.check();
+                calls("card open") >= 7
+            },
+        );
+        assert_eq!(calls("card open"), 7, "three more tries: {:?}", script().calls);
+        running.stop();
+    }
+
+    /// Plan T8c, row J: the node goes away again during the tries: no new
+    /// message, the watch stays, and the next plug-in brings the card
+    /// back.
+    #[test]
+    fn a_card_that_goes_away_mid_try_waits_for_the_next_plug_in() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        path.plug();
+        {
+            let mut script = script();
+            script.card_fails_times = 1;
+            script.card_unplugs_on_fail = Some(path.path.clone());
+            script.video = Video::Pictures;
+        }
+        wait(
+            "the failed try",
+            &running,
+            || {
+                watch.check();
+                calls("card open") >= 2
+            },
+        );
+        settle();
+        assert_eq!(problem_count(&running, NOT_CONNECTED), 1, "no new message: {:?}", problems(&running));
+        assert!(watch.is_watching(), "the watch stays for the next plug-in");
+        path.plug();
+        script().video = Video::Pictures;
+        let before = script().pictures;
+        wait(
+            "the card to come back",
+            &running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+        assert_eq!(problems(&running).last(), Some(&None), "{:?}", problems(&running));
+        running.stop();
+    }
+
+    /// Plan T8c, row K: another copy holds the card: the "in use" message,
+    /// no open call at all, and the watch is gone — trying again is
+    /// pointless.
+    #[test]
+    fn a_card_held_by_another_copy_is_not_tried_again() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        let held = device_manager::claims::try_claim(&path.path).expect("hold the test claim");
+        path.plug();
+        let opens = calls("card open");
+        wait(
+            "the in-use message",
+            &running,
+            || {
+                watch.check();
+                problem_count(&running, "card is in use in another Pouncelot window") >= 1
+            },
+        );
+        settle();
+        assert_eq!(calls("card open"), opens, "the card was not opened: {:?}", script().calls);
+        assert!(!watch.is_watching(), "no more tries");
+        drop(held);
+        running.stop();
+    }
+
+    /// Plan T8c, row N: an apply with an empty list while the card is away
+    /// stops the watch; a later plug-in opens nothing.
+    #[test]
+    fn an_empty_apply_while_the_card_is_away_stops_the_watch() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        apply(&running, vec![]);
+        wait("the watch to be gone", &running, || !watch.is_watching());
+        path.plug();
+        script().video = Video::Pictures;
+        let opens = calls("card open");
+        for _ in 0..5 {
+            watch.check();
+        }
+        settle();
+        assert_eq!(calls("card open"), opens, "the card is not opened");
+        running.stop();
+    }
+
+    /// Plan T8c, row O: a switch to a missing card while the first source
+    /// runs fine is rejected — the old source goes on and nothing is
+    /// watched.
+    #[test]
+    fn a_failed_switch_to_a_missing_card_watches_nothing() {
+        let path = CardPath::new();
+        let missing = CardPath::new();
+        missing.unplug();
+        let mut missing_device = missing.device();
+        missing_device.name = "other".to_string();
+        let (running, watch) = start_returning(
+            vec![path.device(), missing_device],
+            Duration::ZERO,
+            |script| script.video = Video::Pictures,
+        );
+        wait("pictures", &running, || script().pictures > 0);
+        // The scripted card opens any path; a real one cannot open a
+        // missing one.
+        script().card_fails = true;
+        switch(&running, 1);
+        wait(
+            "the rejection",
+            &running,
+            || {
+                problems(&running).iter().any(|problem| {
+                    problem.as_deref() == Some("other is not connected — plug it in, then choose it again")
+                })
+            },
+        );
+        assert!(!watch.is_watching(), "nothing is watched");
+        running.stop();
+    }
+
+    /// Plan T8c, row A with sound: a card that comes back by plug and
+    /// check restarts its sound like a new choice does — the dead test
+    /// capture stream registered where its sound was is closed. No sound
+    /// device is touched.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_returning_card_restarts_its_sound() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        {
+            let mut script = script();
+            script.video = Video::Broken(11);
+        }
+        // wait_lost: the loop has finished with the lost card, so the dead
+        // stream registered now is only touched by the next open.
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        let audio = || running.audio.lock().expect("the audio pipeline is not poisoned");
+        audio().add_test_capture("card", false);
+        assert!(audio().has_capture_stream("card"), "the dead stream is there");
+        path.plug();
+        script().video = Video::Pictures;
+        let before = script().pictures;
+        wait(
+            "the card to come back",
+            &running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+        wait(
+            "the restart to close the dead stream",
+            &running,
+            || !audio().has_capture_stream("card"),
+        );
+        running.stop();
+    }
+
+    /// Plan T8c, row L: a card with a loose cable — three automatic returns
+    /// worked within the window, and the fourth loss is the limit. The card
+    /// stays lost with its "keeps disconnecting" message, and nothing is
+    /// watched: only a choice by hand brings it back.
+    #[test]
+    fn a_card_that_keeps_disconnecting_is_left_lost() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        reach_the_limit(&running, &path, &watch);
+        assert_eq!(problem_count(&running, KEEPS_DISCONNECTING), 1, "{:?}", problems(&running));
+        assert_eq!(
+            problems(&running).last(),
+            Some(&Some(KEEPS_DISCONNECTING.to_string())),
+            "{:?}",
+            problems(&running)
+        );
+        // Plugged in, it still stays lost: nothing watches the path any more.
+        path.plug();
+        script().video = Video::Pictures;
+        let opens = calls("card open");
+        for _ in 0..5 {
+            watch.check();
+        }
+        settle();
+        assert_eq!(calls("card open"), opens, "the card is not opened again: {:?}", script().calls);
+        assert!(!watch.is_watching(), "the path stays unwatched");
+        assert!(!running.thread.is_finished(), "the thread lives on");
+        running.stop();
+    }
+
+    /// Plan T8c, row M: after the limit (row L), the user chooses the card
+    /// by hand with it plugged in: the counting starts again — when the card
+    /// is lost again it says "comes back by itself", and its path is watched.
+    #[test]
+    fn a_card_chosen_by_hand_after_the_limit_comes_back_again() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        reach_the_limit(&running, &path, &watch);
+        // The choice by hand: the card is plugged in, and the switch opens it.
+        path.plug();
+        script().video = Video::Pictures;
+        switch(&running, 0);
+        let before = script().pictures;
+        wait("the card to run again", &running, || script().pictures > before);
+        // Lost again: the usual message, and the path is watched again.
+        let lost = problem_count(&running, NOT_CONNECTED);
+        let closed = calls("card closed, lock held");
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait("the loss message", &running, || problem_count(&running, NOT_CONNECTED) > lost);
+        wait("the card to close", &running, || calls("card closed, lock held") > closed);
+        settle();
+        assert_eq!(
+            problems(&running).last(),
+            Some(&Some(NOT_CONNECTED.to_string())),
+            "the usual message: {:?}",
+            problems(&running)
+        );
+        wait("the path to be watched", &running, || watch.is_watching());
+        running.stop();
+    }
+
+    /// The card that comes back is the one that was lost, also when it is
+    /// not the source the loop started on.
+    #[test]
+    fn a_card_chosen_after_the_start_is_the_one_that_comes_back() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![game(), path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        switch(&running, 1);
+        wait("the card to open", &running, || calls("card open") == 1);
+        let before = script().pictures;
+        wait("pictures of the card", &running, || script().pictures > before);
+        lose_and_return(&running, &path, &watch);
+        assert_eq!(calls("card open"), 2, "{:?}", script().calls);
+        running.stop();
+    }
+
+    /// Choosing the running card again, or a settings change that leaves it
+    /// running, does not start the loose-cable counting over.
+    #[test]
+    fn what_leaves_the_card_running_keeps_the_count() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        for _ in 0..3 {
+            lose_and_return(&running, &path, &watch);
+        }
+        // Both are read before the eleven read errors that lose the card.
+        switch(&running, 0);
+        apply(&running, vec![path.device(), game()]);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_problem(&running, KEEPS_DISCONNECTING);
+        running.stop();
+    }
+
+    /// A card replugged while the last try is failing is a new plug-in: it
+    /// gets its own tries.
+    #[test]
+    fn a_card_replugged_during_the_last_try_is_tried_again() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        path.plug();
+        {
+            let mut script = script();
+            script.video = Video::Pictures;
+            script.card_fails_times = 3;
+            script.card_replugs_on_last_fail = Some(path.path.clone());
+        }
+        let before = script().pictures;
+        wait("the card to come back", &running, || {
+            watch.check();
+            script().pictures > before
+        });
+        assert_eq!(calls("card open"), 5, "the start, three tries and one more: {:?}", script().calls);
         running.stop();
     }
 }

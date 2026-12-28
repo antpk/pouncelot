@@ -16,7 +16,8 @@ use windowing::NetworkFeedStatus;
 
 use crate::capture_loop::{
     create_capture_for_feed, forget_sent, open_card, open_network_source, sent_to,
-    spawn_capture_thread, CardOpener, LatestFrameSender, Opened, Sent, Shared, WindowProxy,
+    spawn_capture_thread, CardOpener, CardReturn, LatestFrameSender, Opened, Sent, Shared,
+    WindowProxy, CARD_RETURN_DELAY,
 };
 use crate::driver_feed::{DriverFeedAction, TEST_SETTINGS_FOLDER};
 use crate::source_driver::{DriverFactory, News, OpenContext, SourceDriver};
@@ -147,6 +148,25 @@ impl TestLoop {
         driver_for: DriverFactory,
         open_card: CardOpener,
     ) -> Self {
+        Self::start_with_return(
+            config,
+            feed,
+            driver_for,
+            open_card,
+            CardReturn { watch: Default::default(), delay: CARD_RETURN_DELAY },
+        )
+    }
+
+    /// The whole setup of the capture thread, including the card-return
+    /// setup (plan T8c). The tests that watch a card coming back pass their
+    /// own [`CardReturn`]; everything else uses the default watch.
+    pub(crate) fn start_with_return(
+        config: AppConfig,
+        feed: usize,
+        driver_for: DriverFactory,
+        open_card: CardOpener,
+        card_return: CardReturn,
+    ) -> Self {
         // RUST_LOG shows the thread's log while debugging a test.
         let _ = env_logger::Builder::from_default_env().try_init();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -171,6 +191,7 @@ impl TestLoop {
             input.clone(),
             driver_for,
             open_card,
+            card_return,
             #[cfg(feature = "audio")]
             Arc::clone(&audio_pipeline),
         );

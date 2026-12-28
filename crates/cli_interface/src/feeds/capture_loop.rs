@@ -63,6 +63,79 @@ pub(crate) struct Shared<'a> {
 /// Opens the capture card at a path. The tests put a scripted card here.
 pub(crate) type CardOpener = fn(&str, V4l2TargetSpec, V4l2Controls) -> Result<VideoCapture, String>;
 
+/// The wait before each automatic return try: the device node appears
+/// before the card is ready (plan T8c).
+pub(crate) const CARD_RETURN_DELAY: Duration = Duration::from_secs(1);
+
+/// How many times a lost card is opened again by itself before the loop
+/// gives up and waits for a new plug-in (plan T8c).
+pub(crate) const CARD_RETURN_TRIES: u32 = 3;
+
+/// What the capture loop needs to bring a lost capture card back: the
+/// monitor's watch on the card's path, and the delay before each try.
+pub(crate) struct CardReturn {
+    /// The monitor thread checks this on every pass.
+    pub(crate) watch: device_manager::CardWatch,
+    /// How long to wait before each try.
+    pub(crate) delay: Duration,
+}
+
+/// Plan T8c, row L: a loose cable makes a card disconnect again and again.
+/// After this many automatic returns that worked within the window, the
+/// card is left lost — the watch is cleared and only a choice by hand
+/// brings it back. Only Linux watches cards, so only Linux counts returns.
+#[cfg(target_os = "linux")]
+pub(crate) const CARD_RETURN_LIMIT: usize = 3;
+
+/// The window the return limit counts over: returns older than this do not
+/// count toward the limit.
+#[cfg(target_os = "linux")]
+pub(crate) const CARD_RETURN_WINDOW: Duration = Duration::from_secs(60);
+
+/// The times of the automatic returns that worked, for the loose-cable
+/// limit (plan T8c, row L). `now` is passed in — the type never reads the
+/// clock — so the tests drive it with made-up instants. Only the capture
+/// thread owns it.
+#[derive(Default)]
+pub(crate) struct ReturnHistory {
+    times: Vec<Instant>,
+}
+
+impl ReturnHistory {
+    /// A return that opened the card at `now`: it counts toward the limit.
+    /// Failed tries never call this, so they do not count.
+    pub(crate) fn record(&mut self, now: Instant) {
+        self.times.push(now);
+    }
+
+    /// Whether `CARD_RETURN_LIMIT` returns lie within the last
+    /// `CARD_RETURN_WINDOW`; the ones older than the window are dropped.
+    /// Only the Linux loss path asks, so the method is Linux only.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reached(&mut self, now: Instant) -> bool {
+        self.times
+            .retain(|then| now.saturating_duration_since(*then) <= CARD_RETURN_WINDOW);
+        self.times.len() >= CARD_RETURN_LIMIT
+    }
+
+    /// Forget every recorded return: a choice by hand starts the counting
+    /// over (plan T8c, row M).
+    pub(crate) fn clear(&mut self) {
+        self.times.clear();
+    }
+}
+
+/// Why a feed could not be opened: the text the overlay shows, and whether
+/// another Pouncelot copy holds the device.
+#[derive(Debug)]
+pub(crate) struct OpenError {
+    /// The line the overlay shows.
+    pub(crate) text: String,
+    /// True only for the claim `Busy` error: the card is in use in another
+    /// Pouncelot window, and trying again is pointless.
+    pub(crate) in_use: bool,
+}
+
 pub(crate) fn open_card(
     path: &str,
     target: V4l2TargetSpec,
@@ -109,6 +182,10 @@ pub(crate) struct Opened {
     pub(crate) streaming_shown: bool,
     /// Trying again by itself is pointless.
     pub(crate) parks: bool,
+    /// The node a capture card was opened on, so the card-return watch can
+    /// tell a new plug-in (a new node) from the same card still there.
+    /// `None` for every other source.
+    pub(crate) node: Option<device_manager::NodeId>,
 }
 
 /// Opens a session of `driver` and tells the window about it. Returns the
@@ -138,19 +215,20 @@ fn open_session(
 /// already be stopped. A capture card that cannot be opened is an error, and
 /// the running source (`current`) then goes on untouched. The error text is
 /// what the overlay shows.
+///
+/// Start-up and switch clear the capture-problem line before calling this.
+/// A return try does not, so it changes nothing on screen until it works
+/// and the start-up path then clears the line. The error says whether the
+/// card is in use in another Pouncelot window.
 pub(crate) fn create_capture_for_feed(
     app_config: &device_manager::AppConfig,
     feed_index: usize,
     current: &mut Option<Box<dyn SourceDriver>>,
     app_overrides: &std::collections::HashMap<String, String>,
     shared: &Shared<'_>,
-) -> Result<Opened, String> {
+) -> Result<Opened, OpenError> {
     debug!("create_capture_for_feed called for feed {}", feed_index);
     let proxy = shared.window;
-    // A new attempt clears the line about the last capture problem. The
-    // network status stays until the new source is open: when this fails, the
-    // old one goes on and its status must stay.
-    publish_capture_problem(proxy, None);
     let device = app_config.devices.get(feed_index);
     if use_mock_capture() {
         info!("Using mock capture (POUNCELOT_MOCK set)");
@@ -164,11 +242,14 @@ pub(crate) fn create_capture_for_feed(
             live: false,
             streaming_shown: false,
             parks: true,
+            node: None,
         });
     }
 
-    let device = device
-        .ok_or_else(|| format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()))?;
+    let device = device.ok_or_else(|| OpenError {
+        text: format!("Feed index {} out of range ({} devices configured)", feed_index, app_config.devices.len()),
+        in_use: false,
+    })?;
 
     if let Some(driver) = (shared.driver_for)(device) {
         publish_network_status(proxy, Some(NetworkFeedStatus::Connecting));
@@ -190,10 +271,13 @@ pub(crate) fn create_capture_for_feed(
     // is set there is no path to open, so fail with an actionable message
     // instead of handing an empty string down to the V4L2 open.
     let Some(device_path) = card_path(device) else {
-        return Err(format!(
-            "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
-            device.name
-        ));
+        return Err(OpenError {
+            text: format!(
+                "Device '{}' has no usable path: set by_id (the /dev/v4l/by-id symlink) or video_node in the config",
+                device.name
+            ),
+            in_use: false,
+        });
     };
     info!(
         "Creating capture from feed {} — device: {} ({})",
@@ -217,7 +301,10 @@ pub(crate) fn create_capture_for_feed(
                     "Capture '{}' is claimed by another Pouncelot copy (holder pid: {:?})",
                     device.name, pid
                 );
-                return Err(format!("{} is in use in another Pouncelot window", device.name));
+                return Err(OpenError {
+                    text: format!("{} is in use in another Pouncelot window", device.name),
+                    in_use: true,
+                });
             }
             Err(device_manager::claims::ClaimError::Io(e)) => {
                 warn!("Device claim for {} failed ({}); carrying on unclaimed", device_path, e);
@@ -250,6 +337,12 @@ pub(crate) fn create_capture_for_feed(
         Default::default()
     };
 
+    // The node the card is opened on: the card-return watch compares it
+    // with what the path points at later, to tell a new plug-in (a new
+    // node) from the same card still there (plan T8c). Read before the
+    // open: the path may change underneath while it runs.
+    let node = device_manager::NodeId::of(device_path);
+
     // Ticket 10: "Can't open <name>: <error>" is the overlay line
     // for any other open failure. A card whose path is gone is not an
     // open failure but a lost card: the overlay says what to do, and
@@ -258,9 +351,9 @@ pub(crate) fn create_capture_for_feed(
     let capture = (shared.open_card)(device_path, target, controls).map_err(|e| {
         if !std::path::Path::new(device_path).exists() {
             warn!("Open of {} ({}) failed: {}", device.name, device_path, e);
-            not_connected(&device.name)
+            OpenError { text: not_connected(&device.name), in_use: false }
         } else {
-            format!("Can't open {}: {}", device.name, e)
+            OpenError { text: format!("Can't open {}: {}", device.name, e), in_use: false }
         }
     })?;
 
@@ -274,6 +367,7 @@ pub(crate) fn create_capture_for_feed(
         live: false,
         streaming_shown: false,
         parks: false,
+        node,
     })
 }
 
@@ -299,6 +393,7 @@ pub(crate) fn open_network_source(
         live,
         streaming_shown,
         parks,
+        node: None,
     }
 }
 
@@ -509,6 +604,10 @@ pub(crate) struct SwitchRejection {
 pub(crate) struct Current {
     pub(crate) feed: usize,
     pub(crate) source: Opened,
+    /// The node a capture card was opened on, `None` for every other
+    /// source: the card-return watch arms with it (plan T8c).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) node: Option<device_manager::NodeId>,
     /// Automatic reconnecting gave up. Any (re)start by the user clears it.
     pub(crate) parked: bool,
     pub(crate) backoff: ReconnectBackoff,
@@ -522,6 +621,7 @@ impl Current {
     pub(crate) fn new(feed: usize, source: Opened) -> Self {
         Self {
             feed,
+            node: source.node,
             parked: source.parks,
             source,
             backoff: ReconnectBackoff::default(),
@@ -574,6 +674,10 @@ pub(crate) fn switch_capture_for_feed(
     #[cfg(feature = "audio")] audio_pipeline: &Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
 ) -> Result<(), SwitchRejection> {
     info!("Feed switch requested: {} → {}", current.feed, idx);
+    // A new attempt clears the line about the last capture problem. The
+    // network status stays until the new source is open: when this fails, the
+    // old one goes on and its status must stay.
+    publish_capture_problem(shared.window, None);
     match create_capture_for_feed(app_config, idx, &mut current.source.driver, app_overrides, shared) {
         Ok(source) => {
             *current = Current::new(idx, source);
@@ -588,7 +692,7 @@ pub(crate) fn switch_capture_for_feed(
             // The window has already moved to the requested feed: tell it
             // which one still runs, so that it can go back.
             publish_switch_rejected(shared.window, current.feed, switch_seq, capture_epoch);
-            Err(SwitchRejection { reason: e, active: current.feed, seq: switch_seq, epoch: capture_epoch })
+            Err(SwitchRejection { reason: e.text, active: current.feed, seq: switch_seq, epoch: capture_epoch })
         }
     }
 }
@@ -657,8 +761,32 @@ fn not_connected(name: &str) -> String {
     format!("{name} is not connected — plug it in, then choose it again")
 }
 
+/// The overlay line for a watched card that is not there at all: plugged
+/// in, it comes back by itself, so nothing else has to be chosen (plan
+/// T8c). Only Linux watches cards.
+#[cfg(target_os = "linux")]
+fn comes_back(name: &str) -> String {
+    format!("{name} is not connected — plug it in and it comes back by itself")
+}
+
+/// The overlay line for a card that keeps disconnecting (plan T8c, row L):
+/// too many automatic returns within the window — a loose cable. Only a
+/// choice by hand brings it back, so the card is not watched any more.
+#[cfg(target_os = "linux")]
+fn keeps_disconnecting(name: &str) -> String {
+    format!("{name} keeps disconnecting — check its cable, then choose it again")
+}
+
+/// Whether this device is a capture card on this computer with a path the
+/// card-return watch can keep an eye on (plan T8c).
+#[cfg(target_os = "linux")]
+fn watchable_card(device: &ConfigDevice) -> bool {
+    device.caps().local_device && card_path(device).is_some()
+}
+
 /// The overlay line for a card that was running and is lost: its path gone
-/// means unplugged, anything else means the card itself stopped.
+/// means unplugged, anything else means the card itself stopped. A watched
+/// card on Linux says it comes back by itself when its path is gone.
 fn lost_card_text(device: Option<&ConfigDevice>) -> String {
     let Some(device) = device else {
         return "The source stopped working — check its cable, then choose it again".to_string();
@@ -667,11 +795,41 @@ fn lost_card_text(device: Option<&ConfigDevice>) -> String {
         Some(path) => !std::path::Path::new(path).exists(),
         None => false,
     };
+    #[cfg(target_os = "linux")]
+    if watchable_card(device) {
+        return if gone {
+            comes_back(&device.name)
+        } else {
+            format!("{} stopped working — plug it in again, or choose it again", device.name)
+        };
+    }
     if gone {
         not_connected(&device.name)
     } else {
         format!("{} stopped working — check its cable, then choose it again", device.name)
     }
+}
+
+/// The overlay line for a source that could not start, and the watch state
+/// that goes with it (plan T8c). A card whose path is gone is watched with
+/// no node: the monitor sees a node appear and the return tries begin, and
+/// the line says the card comes back by itself. Any other failure — a card
+/// in use elsewhere, a card that is there but will not open, a network
+/// source — watches nothing: the user has to act before it can run.
+#[cfg(target_os = "linux")]
+fn startup_failure_text(e: &OpenError, device: Option<&ConfigDevice>, card_return: &CardReturn) -> String {
+    if let Some(device) = device {
+        if !e.in_use && watchable_card(device) {
+            if let Some(path) = card_path(device) {
+                if !std::path::Path::new(path).exists() {
+                    card_return.watch.watch(path, None);
+                    return comes_back(&device.name);
+                }
+            }
+        }
+    }
+    card_return.watch.clear();
+    e.text.clone()
 }
 
 /// Ends the session of the source that is running: the driver says whether
@@ -850,6 +1008,78 @@ pub(crate) fn wait_for_window<T>(proxy_holder: &Mutex<Option<T>>, shutdown: &Ato
     }
 }
 
+/// The outcome of one automatic return try of a lost card (plan T8c): the
+/// idle loop acts on it and then either leaves with the opened source, gives
+/// up, or schedules the next try.
+enum CardReturnTry {
+    /// The card is open: the watch is cleared and the loss line gone; the
+    /// idle loop leaves with this source and runs it like a normal start.
+    Opened(Opened),
+    /// No more tries: the watch is left in the state the try set (cleared,
+    /// or re-armed for a new plug-in) and the idle loop keeps waiting.
+    Done,
+    /// Another try is due at this instant, with this many tries left.
+    Again(u32, Instant),
+}
+
+/// One automatic return try of a lost card in the idle loop (plan T8c).
+///
+/// Opens the card at `feed` and reports what the idle loop does next. A
+/// failed try logs one line and, except for the two lines the design names,
+/// publishes nothing: the loss message stays until the card is back or the
+/// tries run out. `tries` is the number of tries left, including this one.
+fn card_return_try(
+    card_return: &CardReturn,
+    app_config: &device_manager::AppConfig,
+    feed: usize,
+    app_overrides: &std::collections::HashMap<String, String>,
+    shared: &Shared<'_>,
+    window: &WindowProxy,
+    tries: u32,
+) -> CardReturnTry {
+    // The node this try is about, read before the open: a plug-in while the
+    // open runs is then a new node for the watch.
+    let node = app_config.devices.get(feed).and_then(card_path).and_then(device_manager::NodeId::of);
+    match create_capture_for_feed(app_config, feed, &mut None, app_overrides, shared) {
+        Ok(source) => {
+            // The card is back: the watch is done. The start-up path, which
+            // runs this source next, clears the loss line.
+            card_return.watch.clear();
+            CardReturnTry::Opened(source)
+        }
+        Err(e) => {
+            // One line per failed try; nothing else repeats while waiting.
+            warn!("Card return try for feed {} failed: {}", feed, e.text);
+            if e.in_use {
+                // Another Pouncelot copy holds the card: trying again by
+                // itself is pointless, so the watch goes and the reason shows.
+                publish_capture_problem(window, Some(e.text));
+                card_return.watch.clear();
+                return CardReturnTry::Done;
+            }
+            let device = app_config.devices.get(feed);
+            let Some(path) = device.and_then(card_path) else {
+                // No path to watch: nothing to bring back by itself.
+                return CardReturnTry::Done;
+            };
+            if !std::path::Path::new(path).exists() {
+                // The card went away again mid-try: watch it and wait for the
+                // next plug-in, saying nothing new.
+                card_return.watch.watch(path, None);
+                return CardReturnTry::Done;
+            }
+            if tries <= 1 {
+                // No tries left: say why, and watch for a new plug-in (a new
+                // node) that starts the tries over.
+                publish_capture_problem(window, Some(e.text));
+                card_return.watch.watch(path, node);
+                return CardReturnTry::Done;
+            }
+            CardReturnTry::Again(tries - 1, Instant::now() + card_return.delay)
+        }
+    }
+}
+
 /// Spawn the capture thread that pulls frames, converts YUV→RGB, and sends
 /// them through the crossbeam channel to the main thread.
 ///
@@ -881,6 +1111,7 @@ pub(crate) fn spawn_capture_thread(
     input_registry: Arc<InputRegistry>,
     driver_for: DriverFactory,
     open_card: CardOpener,
+    card_return: CardReturn,
     #[cfg(feature = "audio")] audio_pipeline: Arc<std::sync::Mutex<core_pipeline::audio::AudioPipeline>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -907,6 +1138,17 @@ pub(crate) fn spawn_capture_thread(
         // live apply goes idle; the idle loop below then waits for a
         // command that brings sources back.
         let mut need_start = false;
+        // A lost card that came back by itself: the idle loop's return try
+        // opened it, and the startup path below runs it instead of opening
+        // again (plan T8c).
+        let mut returned: Option<Opened> = None;
+        // A card return in flight: the tries left and the instant the next
+        // try is due; `None` when no return is in flight (plan T8c).
+        let mut pending: Option<(u32, Instant)> = None;
+        // The times of the automatic returns that worked, for the loose-cable
+        // limit (plan T8c, row L): a card that keeps disconnecting is left
+        // lost until the user chooses it again.
+        let mut return_history = ReturnHistory::default();
         // Story 5.2: user app-menu picks, keyed by device name. Sticky per
         // feed until the user picks another; in memory only — never written
         // to config (R6-07).
@@ -937,6 +1179,10 @@ pub(crate) fn spawn_capture_thread(
                     // within range) picks the active feed. Leaving the idle
                     // loop requires a command that chose an index.
                     let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
+                    // An apply or an in-range switch ends a card return
+                    // in flight: the user chose a source. Retry signals
+                    // alone do not count (plan T8c).
+                    let mut chose = false;
                     if !cmds.is_empty() {
                         // Story 9.2 review P: a password-save retry signal
                         // while idle has no feed to restart (the window
@@ -944,6 +1190,7 @@ pub(crate) fn spawn_capture_thread(
                         let (switches, apply, _retries) = windowing::live_apply::latest_apply(cmds);
                         let mut chosen: Option<usize> = None;
                         if let Some((epoch, devices, active)) = apply {
+                            chose = true;
                             current_epoch = epoch;
                             app_config.devices = devices;
                             app_overrides.retain(|name, _| app_config.devices.iter().any(|d| &d.name == name));
@@ -957,11 +1204,53 @@ pub(crate) fn spawn_capture_thread(
                         if let Some((i, _seq)) =
                             switches.into_iter().filter(|(i, _)| *i < app_config.devices.len()).last()
                         {
+                            chose = true;
                             chosen = Some(i);
+                        }
+                        if chose {
+                            // The watch must never stay armed while a source
+                            // runs, and a chosen source ends any return.
+                            card_return.watch.clear();
+                            pending = None;
+                            // A choice by hand starts the loose-cable counting
+                            // over (plan T8c, row M).
+                            return_history.clear();
                         }
                         if let Some(i) = chosen {
                             next_feed = i;
                             break;
+                        }
+                    }
+                    if !chose && card_return.watch.take_returned() {
+                        // The watched card came back: the first try is due
+                        // after the delay (plan T8c).
+                        pending = Some((CARD_RETURN_TRIES, Instant::now() + card_return.delay));
+                    }
+                    // A due return try runs only when no command waits: a
+                    // command that just arrived must win — the loop reads it
+                    // first (plan T8c).
+                    if let Some((tries, due)) = pending {
+                        if Instant::now() >= due && feed_switch_rx.is_empty() {
+                            pending = None;
+                            match card_return_try(
+                                &card_return,
+                                &app_config,
+                                next_feed,
+                                &app_overrides,
+                                &shared,
+                                &redraw_proxy_holder,
+                                tries,
+                            ) {
+                                CardReturnTry::Opened(source) => {
+                                    // The return worked: it counts toward the
+                                    // loose-cable limit (plan T8c, row L).
+                                    return_history.record(Instant::now());
+                                    returned = Some(source);
+                                    break;
+                                }
+                                CardReturnTry::Done => {}
+                                CardReturnTry::Again(left, due) => pending = Some((left, due)),
+                            }
                         }
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -974,24 +1263,40 @@ pub(crate) fn spawn_capture_thread(
                 // index: the startup path below opens the capture.
                 need_start = false;
             }
-            let mut current = match create_capture_for_feed(&app_config, next_feed, &mut None, &app_overrides, &shared) {
-                Ok(source) => Current::new(next_feed, source),
-                Err(e) => {
-                    error!("Failed to create capture: {}", e);
-                    // The reason stays on screen until the next attempt. The
-                    // thread goes idle and waits for a command that can start
-                    // a source.
-                    publish_capture_problem(&redraw_proxy_holder, Some(e));
-                    publish_no_source(
-                        &redraw_proxy_holder,
-                        #[cfg(feature = "audio")]
-                        &mut network_audio,
-                        #[cfg(feature = "audio")]
-                        &audio_pipeline,
-                    );
-                    need_start = true;
-                    continue 'run;
-                }
+            // A new attempt clears the line about the last capture problem;
+            // `create_capture_for_feed` no longer does it, so a return try
+            // changes nothing on screen until it works.
+            publish_capture_problem(&redraw_proxy_holder, None);
+            let mut current = match returned.take() {
+                // The return try opened the card, cleared the line and the
+                // watch: run it exactly like a normal start.
+                Some(source) => Current::new(next_feed, source),
+                None => match create_capture_for_feed(&app_config, next_feed, &mut None, &app_overrides, &shared) {
+                    Ok(source) => Current::new(next_feed, source),
+                    Err(e) => {
+                        error!("Failed to create capture: {}", e.text);
+                        // A card whose path is gone is watched: plugged in,
+                        // it comes back by itself, and the line says so
+                        // (plan T8c). Any other failure watches nothing.
+                        #[cfg(target_os = "linux")]
+                        let text = startup_failure_text(&e, app_config.devices.get(next_feed), &card_return);
+                        #[cfg(not(target_os = "linux"))]
+                        let text = e.text;
+                        // The reason stays on screen until the next attempt. The
+                        // thread goes idle and waits for a command that can start
+                        // a source.
+                        publish_capture_problem(&redraw_proxy_holder, Some(text));
+                        publish_no_source(
+                            &redraw_proxy_holder,
+                            #[cfg(feature = "audio")]
+                            &mut network_audio,
+                            #[cfg(feature = "audio")]
+                            &audio_pipeline,
+                        );
+                        need_start = true;
+                        continue 'run;
+                    }
+                },
             };
 
             info!("Capture thread initialized for feed {}", next_feed);
@@ -1074,6 +1379,12 @@ pub(crate) fn spawn_capture_thread(
                             active,
                             step
                         );
+                        // A change that restarts or ends the source starts the
+                        // loose-cable counting over (plan T8c, row M); one
+                        // that leaves the running source alone does not.
+                        if !matches!(step, windowing::live_apply::CaptureApply::Retarget(_)) {
+                            return_history.clear();
+                        }
                         match step {
                             windowing::live_apply::CaptureApply::Retarget(i) => {
                                 // The running pipeline is still the right one —
@@ -1152,6 +1463,10 @@ pub(crate) fn spawn_capture_thread(
                             // shown only briefly.
                             publish_capture_problem(&redraw_proxy_holder, Some(rej.reason));
                             problem_clear_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                        } else {
+                            // Another source chosen by hand starts the
+                            // loose-cable counting over (plan T8c, row M).
+                            return_history.clear();
                         }
                     }
                     // A password was saved. That changes nothing in the source
@@ -1457,8 +1772,32 @@ pub(crate) fn spawn_capture_thread(
             // stopped, and the thread waits for a command that can start a
             // source. `continue 'run` drops `current`: the capture closes
             // before its claim is freed.
+            // A lost card: the overlay text and the watch action go together.
+            // A card past its return limit (a loose cable, plan T8c row L) is
+            // left lost — the watch is cleared and the line says the cable;
+            // only a choice by hand brings it back. Otherwise a local card
+            // with a path is watched: when it comes back, the idle loop opens
+            // it again by itself (plan T8c). `next_feed` may be an older index
+            // than the lost feed until this sets it.
+            #[cfg(target_os = "linux")]
+            let text = {
+                let mut text = lost_card_text(app_config.devices.get(current.feed));
+                if let Some(device) = app_config.devices.get(current.feed) {
+                    if watchable_card(device) {
+                        if return_history.reached(Instant::now()) {
+                            card_return.watch.clear();
+                            text = keeps_disconnecting(&device.name);
+                        } else if let Some(path) = card_path(device) {
+                            card_return.watch.watch(path, current.node);
+                        }
+                    }
+                }
+                text
+            };
+            #[cfg(not(target_os = "linux"))]
             let text = lost_card_text(app_config.devices.get(current.feed));
             warn!("Feed {}: {}", current.feed, text);
+            next_feed = current.feed;
             publish_capture_problem(&redraw_proxy_holder, Some(text));
             #[cfg(feature = "audio")]
             if let Some(device) = app_config.devices.get(current.feed) {
@@ -1841,7 +2180,10 @@ mod tests {
         // The startup Err path turns this into idle + the overlay problem line;
         // the exact text is the contract with the overlay.
         match result {
-            Err(msg) => assert_eq!(msg, "Claimed card is in use in another Pouncelot window"),
+            Err(err) => {
+                assert!(err.in_use, "the claim's Busy error says the card is in use");
+                assert_eq!(err.text, "Claimed card is in use in another Pouncelot window");
+            }
             Ok(_) => panic!("a claimed source must never open"),
         }
     }
@@ -1872,6 +2214,7 @@ mod tests {
                 live: false,
                 streaming_shown: false,
                 parks: false,
+                node: None,
             },
         );
         let window = test_support::no_window();
@@ -1912,5 +2255,63 @@ mod tests {
         assert_eq!(current.feed, 0);
         assert!(current.source.claimed.claim.is_none());
         assert!(matches!(current.source.claimed.capture.next_frame(), Ok(Some(_))));
+    }
+
+    // Plan T8c rows L and M: the loose-cable limit counts the automatic
+    // returns that worked. The instants are made up (`base + Duration`), so
+    // the type never reads the clock and the tests never wait for a second.
+
+    /// Two returns that worked are not the limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn return_limit_two_returns_are_not_enough() {
+        let base = Instant::now();
+        let mut history = ReturnHistory::default();
+        history.record(base);
+        history.record(base + Duration::from_secs(1));
+        assert!(!history.reached(base + Duration::from_secs(2)));
+    }
+
+    /// Three returns within the window are the limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn return_limit_three_returns_within_the_window_are_enough() {
+        let base = Instant::now();
+        let mut history = ReturnHistory::default();
+        history.record(base);
+        history.record(base + Duration::from_secs(1));
+        history.record(base + Duration::from_secs(2));
+        assert!(history.reached(base + Duration::from_secs(3)));
+    }
+
+    /// Once the returns are older than the window, the limit is not reached
+    /// any more — the counting starts over.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn return_limit_returns_older_than_the_window_do_not_count() {
+        let base = Instant::now();
+        let mut history = ReturnHistory::default();
+        history.record(base);
+        history.record(base + Duration::from_secs(1));
+        history.record(base + Duration::from_secs(2));
+        // Inside the window: the limit holds.
+        assert!(history.reached(base + Duration::from_secs(3)));
+        // Well past the window: all three are older than it, none counts.
+        let after = base + CARD_RETURN_WINDOW + Duration::from_secs(10);
+        assert!(!history.reached(after));
+    }
+
+    /// `clear()` resets the counting, so a choice by hand starts over.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn return_limit_clear_resets() {
+        let base = Instant::now();
+        let mut history = ReturnHistory::default();
+        history.record(base);
+        history.record(base + Duration::from_secs(1));
+        history.record(base + Duration::from_secs(2));
+        assert!(history.reached(base + Duration::from_secs(3)));
+        history.clear();
+        assert!(!history.reached(base + Duration::from_secs(3)));
     }
 }
