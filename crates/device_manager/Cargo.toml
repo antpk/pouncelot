@@ -27,10 +27,10 @@ rand = "0.10"
 # running at first use would stay unavailable until restart. The blocking
 # API only: no tokio runtime is pulled in (checked with
 # `cargo tree -p device_manager -i tokio`).
-zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
 # Named directly only so the error classification can downcast to
 # secret_service::Error; it is already in the tree via keyring, same version.
-secret-service = { version = "5.2", default-features = false }
+secret-service = { version = "6", default-features = false }
 
 # macOS keychain: "keychain" is the login keychain, the only one a program
 # without a paid Apple signature can use.
