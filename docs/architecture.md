@@ -60,9 +60,8 @@ pouncelot/
 ├── Cargo.lock
 ├── Dockerfile                  # Ubuntu 22.04 + Rust 1.95 + FFmpeg 9.1 + dav1d + spice-gtk
 ├── Makefile                    # Container, native, Windows, macOS and AppImage targets
-├── sample_config.yaml          # Sample YAML config
 ├── LICENSE                     # GPL-3.0-or-later
-├── assets/                     # Icons, cats and diagrams (drawn by scripts/draw-diagrams.py)
+├── assets/                     # Icons, cats, diagrams (drawn by scripts/draw-diagrams.py) and the sample YAML config
 ├── licenses/                   # Notices for bundled libraries
 ├── docs/                       # The guides this page belongs to
 ├── .github/workflows/          # ci.yml (clippy + tests), build.yml (AppImage, zip, macOS app)

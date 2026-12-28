@@ -16,7 +16,7 @@ pouncelot --generate-config
 
 # Or copy the template from the repo (Linux)
 mkdir -p ~/.config/pouncelot
-cp sample_config.yaml ~/.config/pouncelot/config.yaml
+cp assets/sample_config.yaml ~/.config/pouncelot/config.yaml
 ```
 
 ## File Locations
