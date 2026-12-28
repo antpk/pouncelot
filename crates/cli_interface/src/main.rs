@@ -60,6 +60,7 @@ mod config_start;
 mod window_start;
 mod monitor_start;
 mod log_setup;
+#[path = "feeds/capture_loop.rs"]
 mod capture_loop;
 mod capture_start;
 mod stdin_commands;
@@ -68,16 +69,27 @@ mod stop_signals;
 mod shutdown;
 #[cfg(feature = "telemetry")]
 mod telemetry_start;
+#[path = "feeds/source_driver.rs"]
 mod source_driver;
+#[path = "feeds/drivers.rs"]
 mod drivers;
+#[path = "feeds/gamestream_feed.rs"]
 mod gamestream_feed;
+#[path = "feeds/vnc_feed.rs"]
 mod vnc_feed;
+#[path = "feeds/spice_feed.rs"]
 mod spice_feed;
+#[path = "feeds/rdp_feed.rs"]
 mod rdp_feed;
+#[path = "feeds/network_feed.rs"]
 mod network_feed;
+#[path = "feeds/driver_feed.rs"]
 mod driver_feed;
+#[path = "feeds/incus_feed.rs"]
 mod incus_feed;
+#[path = "feeds/incus_wait.rs"]
 mod incus_wait;
+#[path = "feeds/spice_session.rs"]
 mod spice_session;
 #[cfg(test)]
 #[path = "tests/test_support.rs"]
