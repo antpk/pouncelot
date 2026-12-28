@@ -118,6 +118,8 @@ E, wording (2.6, 1.4).
 
 - After the review fixes, all checks again: `ci-local` 1847 passed, 0 failed, 57 ignored; `check-windows`, `check-macos`, source kinds, AppImage and Windows zip pass. The new tests are three of E2 and one panel test from the review.
 
+- First Mac build: `settings_card_editor_reaches_pixels` failed, because the pixel count of the control overview started right of the two columns that are left off Linux. The test now counts from the left edge of the page; reproduced and checked on Linux with the panel passing `false` for a moment.
+
 ## Plan Change Log
 
 ## Review Triage Log

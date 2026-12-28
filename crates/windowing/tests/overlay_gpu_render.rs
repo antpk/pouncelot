@@ -795,9 +795,11 @@ fn settings_card_editor_reaches_pixels() {
     });
     write_png(&dir.join("settings-kvm.png"), &kvm_data, W2, H2);
 
+    // From the page's left edge: off Linux the table is only its two narrow
+    // columns.
     let mut bright = 0;
     for y in 200..880 {
-        for x in 700..1520 {
+        for x in 560..1520 {
             let i = ((y * W2 + x) * 4) as usize;
             if kvm_data[i] > 180 && kvm_data[i + 1] > 180 && kvm_data[i + 2] > 180 {
                 bright += 1;
