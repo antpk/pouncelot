@@ -3,7 +3,7 @@ title: 'Update libraries (T7: items 3.1 to 3.7)'
 type: chore
 ticket: 'T7'
 created: '2026-12-28'
-status: ready-for-dev
+status: in-progress
 baseline_revision: '0d25529'
 route: 'full'
 route_source: 'pinned'
@@ -64,7 +64,7 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] `Cargo.lock` -- `cargo update` inside present limits (3.1) -- drops old quick-xml 0.39.4; keep IronRDP pins and vnc-rs patch; check bindgen builds with the new syn
+- [x] `Cargo.lock` -- `cargo update` inside present limits (3.1) -- drops old quick-xml 0.39.4; keep IronRDP pins and vnc-rs patch; check bindgen builds with the new syn
 - [ ] `crates/input_forwarder/Cargo.toml`, `crates/core_pipeline/Cargo.toml`, `crates/core_pipeline/src/telemetry.rs` -- remove chrono (3.4): delete the unused dep, replace :173 with a hand-written UTC formatter, unit-test against known epoch values
 - [ ] member `Cargo.toml`s -- dirs 7, signal-hook 0.4, png 0.18 (3.5 group A); expect no code change (Cursor satisfies the new Decoder bounds)
 - [ ] `crates/windowing/Cargo.toml` -- notify 9 (3.5 group B); config_watch.rs should compile as-is; run windowing tests
