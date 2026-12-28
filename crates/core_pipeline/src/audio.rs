@@ -672,49 +672,143 @@ fn get_card_name_for_index(idx: i32) -> Option<String> {
     None
 }
 
-/// Helper: Find device by name (shared between capture/playback).
-/// Handles ALSA device name formats like "plughw:CARD=X,DEV=0" or plain card names.
-fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
-    // First try exact substring match (works for CPAL-format names like plughw:CARD=X,DEV=0)
-    for device in host.input_devices().map_err(|e| {
-        AudioError::NoCaptureDevice(format!("Failed to enumerate input devices: {}", e))
-    })? {
-        if let Ok(desc) = device.description() {
-            let desc_str = desc.to_string();
-            if desc_str.contains(name) || name.contains(&desc_str) {
-                return Ok(device);
+/// One input device of the host as plain data, so the start search can
+/// be tested without a sound device (plan T9 row N3).
+struct StartDeviceInfo {
+    /// The ALSA id; empty when it cannot be read.
+    id: String,
+    /// The description as text; None when the description cannot be read.
+    description: Option<String>,
+    /// The description's name; None when the description cannot be read.
+    description_name: Option<String>,
+}
+
+/// The plain data of one cpal input device, for [`find_start_device`].
+fn start_device_info(device: &cpal::Device) -> StartDeviceInfo {
+    StartDeviceInfo {
+        id: device.id().map(|id| id.1).unwrap_or_default(),
+        description: device.description().map(|desc| desc.to_string()).ok(),
+        description_name: device
+            .description()
+            .map(|desc| desc.name().to_string())
+            .ok(),
+    }
+}
+
+/// The start search on plain data (plan T9 row N3): the index of the
+/// input device to open for `wanted`, or None — the card stays silent
+/// rather than open another input, which may be the user's microphone.
+///
+/// The looser search runs exactly as the old [`find_device_by_name`]
+/// did — both passes, same order — but for a DETECTED name (not set by
+/// hand) only devices of the same card count ([`alsa_ids_same_card`]);
+/// a name set by hand keeps today's search unchanged, because the user
+/// may name any device on purpose. A device whose description cannot be
+/// read is skipped by the looser search; it can still match by id in
+/// the exact search ([`alsa_device_matches`]). An empty or blank wanted
+/// name finds nothing — today `contains("")` would match the first
+/// device.
+///
+/// `card_name_for_index` maps a card index to its ALSA card name (in
+/// production [`get_card_name_for_index`]; tests pass a fake).
+fn find_start_device(
+    devices: &[StartDeviceInfo],
+    wanted: &str,
+    by_hand: bool,
+    card_name_for_index: impl Fn(i32) -> Option<String>,
+) -> Option<usize> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+
+    // The looser search, pass 1: a substring match on the description,
+    // as today. For a detected name only devices of the same card count.
+    for (index, device) in devices.iter().enumerate() {
+        let Some(description) = device.description.as_deref() else {
+            continue;
+        };
+        if !by_hand && !alsa_ids_same_card(&device.id, wanted, &card_name_for_index) {
+            continue;
+        }
+        if description.contains(wanted) || wanted.contains(description) {
+            return Some(index);
+        }
+    }
+
+    // The looser search, pass 2: the wanted name parsed as an ALSA name,
+    // matched by card index or card name in the description, as today.
+    if let Some((card_idx, card_name)) = parse_alsa_device_name(wanted) {
+        for (index, device) in devices.iter().enumerate() {
+            let Some(description) = device.description.as_deref() else {
+                continue;
+            };
+            if !by_hand && !alsa_ids_same_card(&device.id, wanted, &card_name_for_index) {
+                continue;
+            }
+            // Match by integer card index (e.g., plughw:3,0 -> match "CARD=X" where X is card 3's name)
+            if card_idx >= 0 {
+                if let Some(expected_name) = card_name_for_index(card_idx) {
+                    if description.contains(&expected_name)
+                        || description.contains(&card_idx.to_string())
+                    {
+                        return Some(index);
+                    }
+                }
+                // Also match the raw card number in the device name
+                if description.contains(&card_idx.to_string()) {
+                    return Some(index);
+                }
+            }
+            // Match by ALSA card name (e.g., CARD=X)
+            if !card_name.is_empty() && description.contains(&card_name) {
+                return Some(index);
             }
         }
     }
 
-    // Try parsing as ALSA device and matching by card index/name
-    if let Some((card_idx, card_name)) = parse_alsa_device_name(name) {
-        for device in host.input_devices().map_err(|e| {
+    // The exact search: the id (or the description's name) equals the
+    // wanted name exactly — no substring, no default input.
+    devices.iter().position(|device| {
+        alsa_device_matches(
+            &device.id,
+            device.description_name.as_deref().unwrap_or(""),
+            wanted,
+            &card_name_for_index,
+        )
+    })
+}
+
+/// Find the input device to open for `name` at start (plan T9 row N3):
+/// the thin part that reads the device list once and hands it to
+/// [`find_start_device`]. `by_hand` tells whether the name was set by
+/// hand — the capture knows this from its by-hand name.
+fn find_device_by_name(
+    host: &cpal::Host,
+    name: &str,
+    by_hand: bool,
+) -> Result<cpal::Device, AudioError> {
+    let devices: Vec<cpal::Device> = host
+        .input_devices()
+        .map_err(|e| {
             AudioError::NoCaptureDevice(format!("Failed to enumerate input devices: {}", e))
-        })? {
-            if let Ok(desc) = device.description() {
-                let desc_str = desc.to_string();
-                // Match by integer card index (e.g., plughw:3,0 -> match "CARD=X" where X is card 3's name)
-                if card_idx >= 0 {
-                    if let Some(expected_name) = get_card_name_for_index(card_idx) {
-                        if desc_str.contains(&expected_name) || desc_str.contains(&card_idx.to_string()) {
-                            return Ok(device);
-                        }
-                    }
-                    // Also match the raw card number in the device name
-                    if desc_str.contains(&format!("{}", card_idx)) {
-                        return Ok(device);
-                    }
-                }
-                // Match by ALSA card name (e.g., CARD=X)
-                if !card_name.is_empty() && desc_str.contains(&card_name) {
-                    return Ok(device);
-                }
-            }
-        }
-    }
+        })?
+        .collect();
 
-    Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
+    let infos: Vec<StartDeviceInfo> = devices.iter().map(start_device_info).collect();
+
+    let index = match find_start_device(&infos, name, by_hand, get_card_name_for_index) {
+        Some(index) => index,
+        None => {
+            return Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
+        }
+    };
+
+    // The index came from this same list, so the device is there.
+    devices
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
 }
 
 /// The card part of an ALSA device id: the text after `CARD=` up to `,`
@@ -1033,6 +1127,23 @@ impl std::fmt::Display for AudioError {
 
 impl std::error::Error for AudioError {}
 
+/// The one warning a card gets when its sound device was not found
+/// (plan T9 row N3): plain words, the card's name, and how to set the
+/// name by hand. Shared by the start of the pipeline and the capture
+/// loop's last retry, so the same miss reads the same everywhere.
+/// Other errors give None — each caller keeps its own line for them.
+pub fn card_sound_not_found_warning(card_name: &str, error: &AudioError) -> Option<String> {
+    match error {
+        AudioError::NoCaptureDevice(_) => Some(format!(
+            "[audio-capture {}] sound device not found: the card stays silent. \
+             Set its input name by hand (audio_input_device, or \"Input device\" \
+             in the settings of the source).",
+            card_name
+        )),
+        _ => None,
+    }
+}
+
 /// Minimal view of a running audio stream, so [`AudioCaptureStream::stop`]
 /// can be tested with a fake stream instead of a real sound device.
 /// Dropping the boxed stream closes it (for `cpal::Stream` this joins its
@@ -1179,8 +1290,8 @@ impl AudioCaptureStream {
     /// Builds, plays and installs the capture stream on an already-chosen
     /// device. Split out of [`Self::start`] so
     /// [`AudioPipeline::restart_capture`] can start on the device its strict
-    /// search found, instead of [`Self::select_input_device`], which falls
-    /// back to the default input when the named device is missing.
+    /// search found, instead of [`Self::select_input_device`], which opens
+    /// the capture's own name and never another device.
     fn start_on_device(&mut self, device: cpal::Device) -> Result<(), AudioError> {
         let sample_rate = self.config_sample_rate;
         let channels = self.detect_channels(&device)?;
@@ -1278,20 +1389,35 @@ impl AudioCaptureStream {
     }
 
     fn select_input_device(&self, host: &cpal::Host) -> Result<cpal::Device, AudioError> {
-        if let Some(ref device_name) = self.input_device_name {
-            if let Ok(device) = find_device_by_name(host, device_name) {
-                return Ok(device);
-            }
-            warn!(
-                "[audio-capture {}] specified device '{}' not found, using default",
-                self.card_name, device_name
+        // A card opens the name it has and nothing else (plan T9 row
+        // N3): no name, or a name that is not found, is an error — never
+        // the default input, which may be another device (the user's
+        // microphone). The one warning for this miss is written where
+        // the capture starts ([`AudioPipeline::start`]), so this is
+        // debug only.
+        let device_name = self
+            .input_device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let Some(device_name) = device_name else {
+            debug!(
+                "[audio-capture {}] no input device name set: the card stays silent",
+                self.card_name
             );
-        }
+            return Err(AudioError::NoCaptureDevice(format!(
+                "No input device name set for card '{}'",
+                self.card_name
+            )));
+        };
 
-        host.default_input_device()
-            .ok_or(AudioError::NoCaptureDevice(
-                "No input device available".to_string(),
-            ))
+        find_device_by_name(host, device_name, self.by_hand_name.is_some()).map_err(|e| {
+            debug!(
+                "[audio-capture {}] device '{}' not found: {}",
+                self.card_name, device_name, e
+            );
+            e
+        })
     }
 
     fn detect_channels(&self, device: &cpal::Device) -> Result<u16, AudioError> {
@@ -1662,10 +1788,19 @@ impl AudioPipeline {
         // the card is back.
         self.start_captures(|capture| {
             if let Err(e) = capture.start() {
-                warn!(
-                    "[audio-pipeline] failed to start capture '{}': {}",
-                    capture.card_name, e
-                );
+                // One warning per card at start (plan T9 row N3): when
+                // the sound device was not found, plain words that name
+                // the card and say how to set the name by hand; other
+                // errors keep the old line. select_input_device only
+                // debugs its miss, so this stays the card's one warning
+                // at start.
+                match card_sound_not_found_warning(&capture.card_name, &e) {
+                    Some(warning) => warn!("{}", warning),
+                    None => warn!(
+                        "[audio-pipeline] failed to start capture '{}': {}",
+                        capture.card_name, e
+                    ),
+                }
             }
         });
 
@@ -3303,5 +3438,331 @@ mod tests {
         assert!(!alsa_card_is_listed("", "plughw:0,0"));
         assert!(!alsa_card_is_listed("", "plughw:CARD=HID,DEV=0"));
         assert!(alsa_card_is_listed("", "UVC Capture"));
+    }
+
+    // ============================================================
+    // The start search on plain data (task A5, row N3):
+    // find_start_device runs on lists — no cpal host, no sound device.
+    // ============================================================
+
+    /// A fake card lookup for the start-search tests: card 0 is "HID",
+    /// card 1 is "UVC", card 3 is "Other"; every other number is unknown.
+    fn start_test_card_name_for_index(idx: i32) -> Option<String> {
+        match idx {
+            0 => Some("HID".to_string()),
+            1 => Some("UVC".to_string()),
+            3 => Some("Other".to_string()),
+            _ => None,
+        }
+    }
+
+    /// One device of the start-search lists: an ALSA id with a readable
+    /// description and description name.
+    fn start_device(id: &str, description: &str, description_name: &str) -> StartDeviceInfo {
+        StartDeviceInfo {
+            id: id.to_string(),
+            description: Some(description.to_string()),
+            description_name: Some(description_name.to_string()),
+        }
+    }
+
+    /// A device whose description cannot be read.
+    fn unreadable_start_device(id: &str) -> StartDeviceInfo {
+        StartDeviceInfo {
+            id: id.to_string(),
+            description: None,
+            description_name: None,
+        }
+    }
+
+    #[test]
+    fn a_detected_name_finds_its_own_card_by_the_looser_search() {
+        // The card's own device and a microphone on another card. The
+        // detected name is the card's ALSA id; its card id occurs in the
+        // card's own description, so the looser search (pass 2) finds
+        // the card's device — the microphone is on another card.
+        let devices = [
+            start_device(
+                "plughw:CARD=HID,DEV=0",
+                "USB Audio (HID)",
+                "USB Audio (HID)",
+            ),
+            start_device(
+                "plughw:CARD=UVC,DEV=0",
+                "USB PnP Sound Device (UVC)",
+                "USB PnP Sound Device (UVC)",
+            ),
+        ];
+
+        let found = find_start_device(
+            &devices,
+            "plughw:CARD=HID,DEV=0",
+            false,
+            start_test_card_name_for_index,
+        );
+        assert_eq!(found, Some(0));
+    }
+
+    #[test]
+    fn a_detected_name_does_not_take_another_card_that_mentions_the_id() {
+        // The case from the field: the detected card's id text ("Device")
+        // also occurs in ANOTHER card's description — the microphone
+        // called "USB PnP Sound Device". For a detected name only
+        // devices of the same card count, so the looser search must not
+        // take the microphone.
+        let devices = [
+            start_device(
+                "plughw:CARD=Sound,DEV=0",
+                "USB PnP Sound Device",
+                "USB PnP Sound Device",
+            ),
+            start_device(
+                "plughw:CARD=Device,DEV=0",
+                "USB Capture (Device)",
+                "USB Capture (Device)",
+            ),
+        ];
+
+        let found = find_start_device(
+            &devices,
+            "plughw:CARD=Device,DEV=0",
+            false,
+            start_test_card_name_for_index,
+        );
+        // The microphone (index 0) is not taken; the card's own device
+        // is found.
+        assert_eq!(found, Some(1));
+    }
+
+    #[test]
+    fn a_detected_card_whose_id_is_not_in_its_description_is_found_by_the_exact_search() {
+        // The card's description does not mention its ALSA id, so the
+        // looser search finds nothing; the exact search matches the id.
+        let devices = [start_device(
+            "plughw:CARD=HID,DEV=0",
+            "USB Audio Interface",
+            "USB Audio Interface",
+        )];
+
+        let found = find_start_device(
+            &devices,
+            "plughw:CARD=HID,DEV=0",
+            false,
+            start_test_card_name_for_index,
+        );
+        assert_eq!(found, Some(0));
+    }
+
+    #[test]
+    fn a_hand_set_name_only_the_looser_search_finds_is_found() {
+        // A name set by hand is searched exactly as today: the looser
+        // search runs unchanged for it (no same-card gate), even though
+        // the exact search would not match.
+        let devices = [
+            start_device(
+                "plughw:CARD=HID,DEV=0",
+                "USB Audio (HID)",
+                "USB Audio (HID)",
+            ),
+            start_device(
+                "plughw:CARD=UVC,DEV=0",
+                "USB PnP Sound Device (UVC)",
+                "USB PnP Sound Device (UVC)",
+            ),
+        ];
+
+        let found = find_start_device(&devices, "HID", true, start_test_card_name_for_index);
+        assert_eq!(found, Some(0));
+
+        // The numbered form of a hand-set name: pass 2 finds the card by
+        // its number, as today.
+        let found = find_start_device(
+            &devices,
+            "plughw:0,0",
+            true,
+            start_test_card_name_for_index,
+        );
+        assert_eq!(found, Some(0));
+    }
+
+    #[test]
+    fn a_hand_set_name_may_name_a_microphone() {
+        // The user may name any device on purpose — a microphone is not
+        // blocked for a hand-set name.
+        let devices = [
+            start_device(
+                "plughw:CARD=HID,DEV=0",
+                "USB Audio (HID)",
+                "USB Audio (HID)",
+            ),
+            start_device(
+                "plughw:CARD=UVC,DEV=0",
+                "USB PnP Sound Device",
+                "USB PnP Sound Device",
+            ),
+        ];
+
+        let found = find_start_device(
+            &devices,
+            "plughw:CARD=UVC,DEV=0",
+            true,
+            start_test_card_name_for_index,
+        );
+        assert_eq!(found, Some(1));
+
+        // And by its description text, as today.
+        let found = find_start_device(
+            &devices,
+            "USB PnP Sound Device",
+            true,
+            start_test_card_name_for_index,
+        );
+        assert_eq!(found, Some(1));
+    }
+
+    #[test]
+    fn a_hand_set_name_that_is_nowhere_gives_none() {
+        let devices = [
+            start_device(
+                "plughw:CARD=HID,DEV=0",
+                "USB Audio (HID)",
+                "USB Audio (HID)",
+            ),
+            start_device(
+                "plughw:CARD=UVC,DEV=0",
+                "USB PnP Sound Device",
+                "USB PnP Sound Device",
+            ),
+        ];
+
+        let found = find_start_device(
+            &devices,
+            "plughw:CARD=Gone,DEV=0",
+            true,
+            start_test_card_name_for_index,
+        );
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn an_empty_or_blank_wanted_name_finds_nothing() {
+        // Today `contains("")` would match the first device; the start
+        // search must not.
+        let devices = [start_device(
+            "plughw:CARD=HID,DEV=0",
+            "USB Audio (HID)",
+            "USB Audio (HID)",
+        )];
+
+        for wanted in ["", "   "] {
+            let found = find_start_device(
+                &devices,
+                wanted,
+                true,
+                start_test_card_name_for_index,
+            );
+            assert_eq!(found, None, "blank wanted name {:?} must find nothing", wanted);
+        }
+    }
+
+    #[test]
+    fn a_device_whose_description_cannot_be_read_is_skipped_by_the_looser_search()
+    {
+        // The first device has no readable description: the looser
+        // search skips it. The second device is found by the looser
+        // search.
+        let devices = [
+            unreadable_start_device("plughw:CARD=HID,DEV=0"),
+            start_device(
+                "plughw:CARD=UVC,DEV=0",
+                "USB Audio (UVC)",
+                "USB Audio (UVC)",
+            ),
+        ];
+
+        let found = find_start_device(
+            &devices,
+            "plughw:CARD=UVC,DEV=0",
+            false,
+            start_test_card_name_for_index,
+        );
+        assert_eq!(found, Some(1));
+
+        // An unreadable device can still match by id in the exact
+        // search: the wanted name is its id.
+        let found = find_start_device(
+            &devices,
+            "plughw:CARD=HID,DEV=0",
+            false,
+            start_test_card_name_for_index,
+        );
+        assert_eq!(found, Some(0));
+    }
+
+    #[test]
+    fn select_input_device_without_a_name_is_an_error() {
+        // No name, and a blank name: the card stays silent — an error,
+        // never the default input. The error comes before any device
+        // enumeration, so this test never lists a device (it may build
+        // the host, but nothing is searched or opened).
+        let host = cpal::default_host();
+
+        let capture = AudioCaptureStream::new(
+            "card-a".to_string(),
+            None,
+            48000,
+            2,
+            100,
+        );
+        // `.err()` and not `expect_err`: cpal::Device is not Debug.
+        let err = capture
+            .select_input_device(&host)
+            .err()
+            .expect("no name must be an error");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+
+        let blank = AudioCaptureStream::new(
+            "card-b".to_string(),
+            Some("   ".to_string()),
+            48000,
+            2,
+            100,
+        );
+        let err = blank
+            .select_input_device(&host)
+            .err()
+            .expect("a blank name must be an error");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+    }
+
+    #[test]
+    fn the_not_found_sentence_names_the_card_and_the_setting() {
+        // The one warning a card gets at start: plain words, the card's
+        // name, and how to set the name by hand.
+        let warning = card_sound_not_found_warning(
+            "card-a",
+            &AudioError::NoCaptureDevice("Device 'x' not found".to_string()),
+        )
+        .expect("NoCaptureDevice must give the warning");
+        assert!(warning.contains("card-a"), "the sentence must name the card");
+        assert!(
+            warning.contains("stays silent"),
+            "the sentence must say the card stays silent"
+        );
+        assert!(
+            warning.contains("audio_input_device"),
+            "the sentence must name the audio_input_device setting"
+        );
+        assert!(
+            warning.contains("Input device"),
+            "the sentence must name the Input device setting"
+        );
+
+        // Other errors keep the caller's own line: no shared warning.
+        assert!(card_sound_not_found_warning(
+            "card-a",
+            &AudioError::NoPlaybackDevice
+        )
+        .is_none());
     }
 }

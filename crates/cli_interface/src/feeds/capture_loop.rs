@@ -1491,8 +1491,17 @@ pub(crate) fn spawn_capture_thread(
                                     pending_sound = Some(next);
                                 }
                                 // Every wait is used: one warning, and no
-                                // further tries.
-                                None => warn!("No sound from '{}': {}", device.name, e),
+                                // further tries. When the sound device was
+                                // not found, the one shared sentence names
+                                // the card and says how to set the name by
+                                // hand (plan T9 row N3); other errors keep
+                                // this line.
+                                None => match core_pipeline::audio::card_sound_not_found_warning(
+                                    &device.name, &e,
+                                ) {
+                                    Some(warning) => warn!("{}", warning),
+                                    None => warn!("No sound from '{}': {}", device.name, e),
+                                },
                             },
                         }
                     }

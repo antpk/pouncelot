@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use core_pipeline::audio::AudioPipeline;
+use core_pipeline::sound_lookup::UsbSound;
 use device_manager::{AppConfig, DeviceRegistry};
 use log::{info, warn};
 use pouncelot_config::ConfigDevice;
@@ -45,6 +46,32 @@ fn is_missing(device: &ConfigDevice) -> bool {
     }
 }
 
+/// The detection for a card that is there and has no name set by hand
+/// (plan T9 row N3): the old detection first; when it finds nothing, the
+/// sound card on the same USB device as the video node. Both steps are
+/// closures, so the USB lookup runs only when the detection found
+/// nothing, and tests never touch a sound device or sysfs.
+fn detect_card_sound(
+    detect: impl Fn(&str) -> Option<String>,
+    usb_sound: impl Fn(&str) -> Option<String>,
+    path: &str,
+) -> Option<String> {
+    detect(path).or_else(|| usb_sound(path))
+}
+
+/// The sound card on the same USB device as the video node, when the USB
+/// lookup answers `Name` (plan T9 row N3). `NotOnUsb` and
+/// `NoSoundCardYet` give None — the old detection stays the answer.
+fn usb_sound_name(path: &str) -> Option<String> {
+    match core_pipeline::sound_lookup::usb_sound_card(
+        std::path::Path::new("/sys/class"),
+        std::path::Path::new(path),
+    ) {
+        UsbSound::Name(name) => Some(name),
+        UsbSound::NotOnUsb | UsbSound::NoSoundCardYet => None,
+    }
+}
+
 /// What to register for one card. `detect` looks the ALSA name up at a
 /// video path; it runs only for a card that is there and has no name set
 /// by hand, never for a missing card (rows N1, N2, N3).
@@ -64,11 +91,11 @@ fn card_entry(
             missing: true,
         };
     }
-    // Today's resolution, exactly (rows N2, N3): the name set by hand,
-    // else the auto-detected one, else none. The per-device config keeps
-    // the raw config value, even when it is blank.
-    let input = match device.audio_input_device.clone() {
-        Some(dev) => Some(dev),
+    // Today's resolution (rows N2, N3): the name set by hand, else the
+    // detected one, else none. A blank name counts as not set here too,
+    // so such a card is detected like one without a name.
+    let input = match by_hand_name(device) {
+        Some(name) => Some(name),
         None => registry.resolve(&device.name).and_then(|mapping| {
             let path = mapping
                 .video_node
@@ -154,7 +181,11 @@ pub(crate) fn start(config: &AppConfig, registry: &DeviceRegistry) -> Arc<Mutex<
     // Decide once per card, before either loop: a card plugged in between
     // the loops must not be missing in one and there in the other.
     let entries = card_entries(config, registry, |path| {
-        core_pipeline::audio::auto_detect_alsa_device(path)
+        detect_card_sound(
+            core_pipeline::audio::auto_detect_alsa_device,
+            usb_sound_name,
+            path,
+        )
     });
 
     for entry in &entries {
@@ -381,29 +412,41 @@ mod tests {
 
     #[test]
     fn blank_by_hand_name_is_not_set() {
-        // Empty or spaces-only: not a by-hand name. The per-device config
-        // of a card that is there keeps the raw config value.
+        // Empty or spaces-only: not a by-hand name — and the per-device
+        // config counts it as not set too, so a card that is there is
+        // detected like one without a name.
         let dir = TempDir::new().unwrap();
-        let mut blank = ConfigDevice::with_defaults("blank", &present_file(&dir, "card"));
+        let blank_path = present_file(&dir, "card");
+        let mut blank = ConfigDevice::with_defaults("blank", &blank_path);
         blank.audio_input_device = Some("   ".to_string());
-        let mut empty = ConfigDevice::with_defaults("empty", &present_file(&dir, "card2"));
+        let empty_path = present_file(&dir, "card2");
+        let mut empty = ConfigDevice::with_defaults("empty", &empty_path);
         empty.audio_input_device = Some(String::new());
         let mut missing_blank = ConfigDevice::with_defaults("mblank", &absent_file(&dir, "gone"));
         missing_blank.audio_input_device = Some("  ".to_string());
         let config = config_with(vec![blank, empty, missing_blank]);
-        let registry = DeviceRegistry::new();
+        let mut registry = DeviceRegistry::new();
+        registry
+            .register("blank".into(), blank_path.clone(), Some("/dev/video8".into()))
+            .unwrap();
+        registry
+            .register("empty".into(), empty_path.clone(), Some("/dev/video9".into()))
+            .unwrap();
         let detect = DetectCounter::new();
 
         let entries = card_entries(&config, &registry, |p| detect.run(p));
 
         assert_eq!(entries[0].by_hand, None);
-        assert_eq!(entries[0].input.as_deref(), Some("   "));
+        // Detected like a card without a name: the detection ran and its
+        // name is what the per-device config gets.
+        assert_eq!(entries[0].input.as_deref(), Some("detected-at-/dev/video8"));
         assert_eq!(entries[1].by_hand, None);
-        assert_eq!(entries[1].input.as_deref(), Some(""));
+        assert_eq!(entries[1].input.as_deref(), Some("detected-at-/dev/video9"));
         assert!(entries[2].missing);
         assert_eq!(entries[2].by_hand, None);
         assert_eq!(entries[2].input, None);
-        assert_eq!(detect.calls(), 0);
+        // The two cards that are there are detected; the missing one is not.
+        assert_eq!(detect.calls(), 2);
     }
 
     #[test]
@@ -423,6 +466,29 @@ mod tests {
 
         assert!(entries.is_empty());
         assert_eq!(detect.calls(), 0);
+    }
+
+    #[test]
+    fn the_usb_lookup_runs_only_when_the_detection_found_nothing() {
+        // Plan T9 row N3: the sound card on the same USB device is the
+        // fallback — it runs only when the old detection found nothing,
+        // and its answer is the name when it has one.
+        let usb_calls = std::cell::Cell::new(0usize);
+        let usb = |path: &str| {
+            usb_calls.set(usb_calls.get() + 1);
+            Some(format!("usb-at-{path}"))
+        };
+
+        // The detection found a name: the USB lookup never runs.
+        let name = detect_card_sound(|_| Some("detected".to_string()), usb, "/dev/video0");
+        assert_eq!(name.as_deref(), Some("detected"));
+        assert_eq!(usb_calls.get(), 0);
+
+        // The detection found nothing: the USB lookup runs and its name
+        // is the answer.
+        let name = detect_card_sound(|_| None, usb, "/dev/video0");
+        assert_eq!(name.as_deref(), Some("usb-at-/dev/video0"));
+        assert_eq!(usb_calls.get(), 1);
     }
 
     #[test]
