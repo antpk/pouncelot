@@ -87,8 +87,8 @@ the unit/e2e test files (all were `#[cfg(test)]` in `main.rs`).
 - [x] C1 `crates/cli_interface/src/tests/` -- move 8 files; `#[path]` in `main.rs`; one more `../` in the `#[path]` lines of `incus_start_tests.rs` and `spice_e2e_tests.rs`; script
 - [x] C2 `crates/cli_interface/src/feeds/` -- move 12 files; `#[path]` in `main.rs`; script
 - [x] C3 `crates/cli_interface/src/startup/` -- move 14 files; `#[path]` in `main.rs` (the two `app_start` lines become `startup/windows_start.rs` and `startup/mac_start.rs`); script
-- [ ] G `scripts/check-source-kinds.sh` -- fail when a listed folder or file does not exist (own commit)
-- [ ] D `AGENTS.md`, `docs/`, the comments above, item 2.7 ticked in the initiative plan
+- [x] G `scripts/check-source-kinds.sh` -- fail when a listed folder or file does not exist (own commit)
+- [x] D `AGENTS.md`, `docs/`, the comments above, item 2.7 ticked in the initiative plan
 
 **Acceptance Criteria:**
 - WHEN the tests are listed, the system shall show the same test names per test program as before (1904).
@@ -102,6 +102,7 @@ the unit/e2e test files (all were `#[cfg(test)]` in `main.rs`).
 - Checkpoint 1: no human was available. The planning thread told this row to run through to a pull request; the plan was approved on that basis.
 - Draft by Qwen (medium); changed by the row's agent from real nested modules in `cli_interface` to the flat tree.
 - `check-source-kinds.sh`: git pathspec `*` also matches `/`, so the search still reaches the folders.
+- W1 to C3 were built by Qwen (low) with `bmad-build-auto`, one task plan each (`plan-t6b-task-*.md`). G and D were small single-file edits, made by the row's agent.
 
 ## Plan Change Log
 

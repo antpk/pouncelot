@@ -27,7 +27,7 @@ The capture thread and the main thread are joined by a channel with room for one
 
 ![Input goes from the window to an input sink and from there, depending on the source, to the other computer.](../assets/diagram-control.svg)
 
-The window talks to every kind of target through one trait, `InputSink` (`crates/windowing/src/input_sink.rs`). None of its calls wait. VNC, SPICE and RDP share the queue in `remote_input`.
+The window talks to every kind of target through one trait, `InputSink` (`crates/windowing/src/input/input_sink.rs`). None of its calls wait. VNC, SPICE and RDP share the queue in `remote_input`.
 
 ## Crates
 
