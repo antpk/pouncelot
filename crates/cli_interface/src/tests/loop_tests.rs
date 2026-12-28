@@ -1802,7 +1802,7 @@ mod cards {
             &running,
             || {
                 problems(&running).iter().any(|problem| {
-                    problem.as_deref() == Some("other is not connected — plug it in and it comes back by itself")
+                    problem.as_deref() == Some("other is not connected — plug it in, then choose it again")
                 })
             },
         );
