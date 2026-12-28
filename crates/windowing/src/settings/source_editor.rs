@@ -1097,7 +1097,7 @@ pub fn render_capture_editor(
                     crate::egui_look::text_field(
                         egui::TextEdit::singleline(&mut text)
                             .id(egui::Id::unique("source-editor-audio-device"))
-                            .hint_text("default")
+                            .hint_text("found automatically")
                             .desired_width(280.0 * s),
                     ),
                 )
