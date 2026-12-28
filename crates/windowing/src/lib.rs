@@ -27,7 +27,9 @@ pub mod window_surface;
 mod mac_gl;
 #[cfg(target_os = "macos")]
 mod mac_quit;
+#[path = "menus/overlay.rs"]
 pub mod overlay;
+#[path = "menus/network_status.rs"]
 pub mod network_status;
 #[path = "render/cursor_dot.rs"]
 pub mod cursor_dot;
@@ -36,7 +38,9 @@ mod shortcut_inhibit;
 mod frame_rate;
 #[path = "render/video_rect.rs"]
 mod video_rect;
+#[path = "menus/app_menu.rs"]
 pub mod app_menu;
+#[path = "menus/feed_menu.rs"]
 pub mod feed_menu;
 pub mod settings_panel;
 pub mod source_editor;
