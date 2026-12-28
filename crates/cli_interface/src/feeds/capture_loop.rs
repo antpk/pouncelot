@@ -606,6 +606,7 @@ pub(crate) struct Current {
     pub(crate) source: Opened,
     /// The node a capture card was opened on, `None` for every other
     /// source: the card-return watch arms with it (plan T8c).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) node: Option<device_manager::NodeId>,
     /// Automatic reconnecting gave up. Any (re)start by the user clears it.
     pub(crate) parked: bool,

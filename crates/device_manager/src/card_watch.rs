@@ -101,12 +101,6 @@ impl CardWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
-    fn as_str(path: &Path) -> String {
-        path.to_string_lossy().into_owned()
-    }
-
     #[test]
     fn missing_path_has_no_node() {
         assert!(NodeId::of("/nonexistent/path/that/cannot/exist").is_none());
@@ -126,7 +120,12 @@ mod tests {
         use crate::monitor::{DeviceMonitor, MonitorConfig};
         use crate::registry::DeviceRegistry;
         use std::time::{Duration, Instant};
+        use std::path::Path;
         use tempfile::TempDir;
+
+        fn as_str(path: &Path) -> String {
+            path.to_string_lossy().into_owned()
+        }
 
         /// A file that exists, its watched path, and its node.
         fn node_file(dir: &TempDir, name: &str) -> (String, NodeId) {
