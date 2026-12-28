@@ -52,7 +52,7 @@ context:
 | L | Third automatic return within a minute is lost again | Stays lost, "keeps disconnecting" message, not watched |
 | M | After L: the user chooses the card, or the returns are older than a minute | Counting starts again |
 | N | Apply with an empty list, or removing the card, while it is away | Not watched any more |
-| O | Failed switch to a missing card while another source runs | Old source goes on; nothing watched |
+| O | Failed switch to a missing card while another source runs | Old source goes on; nothing watched; the old "then choose it again" line |
 
 ## Settled numbers and texts
 
@@ -85,8 +85,8 @@ context:
 ## Tasks & Acceptance
 
 **Execution:** one Qwen job each, tests first.
-- [ ] 1. `card_watch.rs`, `monitor.rs`, `lib.rs` -- `CardWatch` and `NodeId`, checked on each pass; unit tests.
-- [ ] 2. `capture_loop.rs`, `capture_start.rs`, `test_support.rs` -- preparation, no behaviour change: the setup value (watch, delay) into the loop, message clearing in the callers, "in use" told apart.
+- [x] 1. `card_watch.rs`, `monitor.rs`, `lib.rs` -- `CardWatch` and `NodeId`, checked on each pass; unit tests.
+- [x] 2. `capture_loop.rs`, `capture_start.rs`, `test_support.rs` -- preparation, no behaviour change: the setup value (watch, delay) into the loop, message clearing in the callers, "in use" told apart.
 - [ ] 3. `loop_tests.rs`, `capture_loop.rs` -- the return (A to K, N, O) and the two new texts.
 - [ ] 4. `capture_loop.rs`, `loop_tests.rs` -- the limit (L, M).
 - [ ] 5. Docs: tick 4.17, real-card list in 1.5, `deferred-work.md` if anything is left.
@@ -101,6 +101,8 @@ context:
 - Explored and first drafted by Qwen (medium); the mechanism was replaced after checking it against the code.
 
 ## Plan Change Log
+
+- 2026-12-28, building: the "comes back by itself" text is only for a card that is watched (the idle state). A rejected switch keeps the old "then choose it again" line, or it would promise a return that never happens (row O).
 
 ## Review Triage Log
 
