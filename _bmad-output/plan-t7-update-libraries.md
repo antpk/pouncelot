@@ -68,12 +68,12 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 - [x] `crates/input_forwarder/Cargo.toml`, `crates/core_pipeline/Cargo.toml`, `crates/core_pipeline/src/telemetry.rs` -- remove chrono (3.4): delete the unused dep, replace :173 with a hand-written UTC formatter, unit-test against known epoch values
 - [x] member `Cargo.toml`s -- dirs 7, signal-hook 0.4, png 0.18 (3.5 group A); expect no code change (Cursor satisfies the new Decoder bounds)
 - [x] `crates/windowing/Cargo.toml` -- notify 9 (3.5 group B); config_watch.rs should compile as-is; run windowing tests
-- [ ] member `Cargo.toml`s + rcgen/rand sites -- rcgen 0.14, tokio-tungstenite 0.30, rand 0.10, quick-xml 0.43 (3.5 group C): rename `key_pair` to `signing_key` at the three rcgen sites; `use rand::RngCore` to `use rand::Rng` (methods unchanged)
-- [ ] `crates/device_manager/Cargo.toml` -- secret-service 6 and zss store 2 (3.5 group D), keep `features = ["crypto-rust"]`; test SEC-1 in a container with a throwaway D-Bus session and keyring (old build saves, new build reads)
+- [x] member `Cargo.toml`s + rcgen/rand sites -- rcgen 0.14, tokio-tungstenite 0.30, rand 0.10, quick-xml 0.43 (3.5 group C): rename `key_pair` to `signing_key` at the three rcgen sites; `use rand::RngCore` to `use rand::Rng` (methods unchanged)
+- [x] `crates/device_manager/Cargo.toml` -- secret-service 6 and zss store 2 (3.5 group D), keep `features = ["crypto-rust"]`; test SEC-1 in a container with a throwaway D-Bus session and keyring (old build saves, new build reads)
 - [ ] `Dockerfile` , `.github/workflows/build.yml`, `docs/` -- toolchain 1.95 to 1.101.0 (3.2), in the image and in the Windows and Mac jobs; rustup itself stays unless the toolchain needs a newer one; fix new clippy errors. Built in `pouncelot-build-t7`, never over the shared images
 - [ ] `scripts/build-ffmpeg.sh`, `.github/workflows/build.yml` -- dav1d 1.6.0 and newer actions (3.6); keep major-tag pins (`@v7`), softprops by commit hash, `permissions` untouched; read the release notes of every major jumped
 - [ ] moonlight-common-c submodule, `crates/gamestream_client/src/pairing.rs` -- bump submodule (3.3); add expectedServerId/serverAddress/httpsPort to the PAIRING_CONFIG literal as null/null/0
-- [ ] none -- heapless research (3.7), read-only: can our RDP login reach IronRDP's smart-card path, and can that feature be left out; findings into this plan under `## Smart card research (3.7)`, with `bmad-deep-recon`, no code
+- [x] none -- heapless research (3.7), read-only: can our RDP login reach IronRDP's smart-card path, and can that feature be left out; findings into this plan under `## Smart card research (3.7)`, with `bmad-deep-recon`, no code
 
 **Acceptance Criteria:**
 - WHEN all tasks land, the system shall build and pass tests with `make ci-local`, `make check-windows`, `make check-macos` on Rust 1.101.
@@ -88,6 +88,8 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 - Images: `pouncelot-build-public` before task 7, `pouncelot-build-t7` from task 7 on. Take commands from `make -n`.
 - Tests at the start: 1847 passed, 57 ignored.
 - The two new timestamp tests (3.4) are behind the `telemetry` feature, so `cargo test --all` does not run them; `cargo test -p core_pipeline --all-features` does (120 passed).
+- SEC-1 done in a container with a throwaway D-Bus session and gnome-keyring: a password saved by the old build is found by the new one, and the other way round (so the update can be taken back). `zbus` 6 brings its own runtime (`zruntime`) in place of the async-io one.
+- rand 0.9 stays in the lock file beside 0.10 (IronRDP needs it), quick-xml 0.41 beside 0.43 (`wayland-scanner`).
 - png 0.18 made `output_buffer_size` optional: one small change in `welcome.rs`.
 - `cargo deny` and `cargo audit` are neither installed nor in the image, so there is no before/after comparison.
 - 3.3, read before planning: the library's new server identity check runs only when `expectedServerId` is set. With null the pairing state machine and the stored host certificate are as before (`Pairing.c` gains 461 lines and loses 2). So 3.3 stays in; using the check is an open question for the owner.
@@ -129,3 +131,22 @@ Changelog sources read for this plan (all fetched, none from memory):
 **Manual checks:**
 - Open for the owner: load a really saved password with the updated build (SEC-1 is only tried with a throwaway keyring).
 - Pairing: run the pairing flow against a real Sunshine computer after task 9 and confirm it behaves as before.
+## Smart card research (3.7)
+
+Read only, 2026-12-28, at the T7 branch, with `bmad-deep-recon` in a short form (codebase question, no run folder, no subagents). Library paths are the crate versions in `Cargo.lock`.
+
+**Can our RDP login reach `heapless`? No, as far as the code shows.**
+
+- `cargo tree -i heapless@0.7.17`: `heapless` 0.7.17 ← `iso7816` 0.1.4 ← `winscard` 0.5.0 ← `sspi` 0.24.0 ← `ironrdp-connector` 0.14.0 ← `rdp_client`. It is the only path.
+- `iso7816` uses it as the data buffer of card commands (`iso7816-0.1.4/src/lib.rs:9`); `winscard`, a smart card, reads those commands (`winscard-0.5.0/src/scard.rs:8`).
+- `sspi` makes a smart card only for smart card credentials (`sspi-0.24.0/src/kerberos/client/kdc/as_exchange.rs:207-213`, `smartcard.rs:164`), and `ironrdp-connector` passes such credentials on only for `Credentials::SmartCard` (`ironrdp-connector-0.14.0/src/credssp.rs:303-334`).
+- `rdp_client` only ever builds `Credentials::UsernamePassword` (`crates/rdp_client/src/driver.rs:154` and `:266`). Nothing a server sends can change the kind of credentials we hand over.
+
+Limit: this is a reading of the call paths, not a test with a hostile server.
+
+**Can the smart card part be left out? Not from our side.**
+
+- `ironrdp-connector` 0.14.0 asks for `sspi` with `features = ["scard"]`, not behind a feature of its own (`ironrdp-connector-0.14.0/Cargo.toml:113-115`). Cargo features only add up, so we cannot switch it off.
+- 0.14.0 is the newest release. Leaving it out would need a change in IronRDP, or our own patched copy of `ironrdp-connector` (like the `vnc-rs` patch).
+
+**Suggestion for the owner:** keep it as it is, and ask IronRDP to put `scard` behind a feature. A patched copy is not worth it for code we cannot reach.
