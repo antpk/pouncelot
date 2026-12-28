@@ -153,3 +153,6 @@
 - source_plan: `_bmad-output/plan-t7-update-libraries.md`
   summary: The VNC stop path gives up at the first release that fails, so later keys and buttons are not tried.
   evidence: Found by the review of the refresh fix. `release_on_stop` in `crates/vnc_client/src/driver.rs` returns on the first `send_stop_input` error. Older than the fix.
+- source_plan: `_bmad-output/plan-t8-update-wgpu-egui.md`
+  summary: No automated test opens the real window and resizes, hides or loses its surface, or checks that egui's texture changes are applied there.
+  evidence: The match on `CurrentSurfaceTexture` and the egui part of the render loop in `crates/windowing/src/window/window.rs` run only in the program. A scripted run under Xvfb showed no error for resizing and hiding; a lost surface was not forced.

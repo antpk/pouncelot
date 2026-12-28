@@ -3,14 +3,14 @@ title: 'Update wgpu and egui (T8: item 3.8)'
 type: chore
 ticket: 'T8'
 created: '2026-12-28'
-status: in-progress
+status: built
 baseline_revision: '97627aa'
 route: 'full'
 route_source: 'pinned'
 risk: 'high'
 review: 'thorough'
 review_source: 'pinned'
-lenses_ran: []
+lenses_ran: ['blind-hunter', 'edge-case-hunter', 'verification-gap', 'intent-alignment']
 review_loop_iteration: 0
 context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md']
 ---
@@ -65,12 +65,12 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 
 **Execution:**
 - [x] `tests/support/draw.rs` -- one shared drawing helper, on the old versions -- before and after come from the same code
-- [ ] new picture tests -- the screens no test covered: add-source tabs, all editors, password, certificate and prompt states, overlay states, welcome kinds, focus, hover, selection, scale 1.5 and 2 -- on the old versions
-- [ ] pictures and a release build with the old versions, kept outside the repository
-- [ ] versions, surface, device and texture code; `egui_look.rs`
-- [ ] tests: the removed `Context::run`, and texture updates that a test throws away
-- [ ] `Id::new` is deprecated: `Id::unique` (same hash)
-- [ ] pictures again, compared by numbers and by eye; the real program under Xvfb
+- [x] new picture tests -- the screens no test covered: add-source tabs, all editors, password, certificate and prompt states, overlay states, welcome kinds, focus, hover, selection, scale 1.5 and 2 -- on the old versions
+- [x] pictures and a release build with the old versions, kept outside the repository
+- [x] versions, surface, device and texture code; `egui_look.rs`
+- [x] tests: the removed `Context::run`, and texture updates that a test throws away
+- [x] `Id::new` is deprecated: `Id::unique` (same hash)
+- [x] pictures again, compared by numbers and by eye; the real program under Xvfb
 
 **Acceptance Criteria:**
 - WHEN the pictures of both versions are compared, each difference shall be explained in this plan.
@@ -80,11 +80,56 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 ## Implementation Notes
 
 - Approval: the planning thread's brief stands for checkpoint 1.
-- Written by the thread's own agent, not drafted by Qwen: the first compile gave only nine errors, all in code this agent had to read anyway. Qwen listed the missing pictures.
+- Written by the thread's own agent, not drafted by Qwen: the first compile gave only nine errors, all in code this agent had to read anyway. Qwen listed the missing pictures. Its task to write them was stopped after 35 minutes of reading without a line of code; the thread's agent wrote them, and the small test repairs, itself.
+- Input boxes: `egui_look::text_field` wraps every `TextEdit`. egui 0.38 gives them the buttons' padding and at least a button's height, with the text at the top.
+
+### Pictures, before and after
+
+103 pictures, each set drawn twice (llvmpipe, in the build image). Within one version they are the same byte for byte, except five that show a running clock (spinner, countdown). Between the versions:
+
+- **Text edges, nearly everywhere.** egui now places letters with a real text shaper (`harfrust`) and the kerning of the font. Texts become up to 0.3 % wider or narrower; a few words move by 1 to 3 pixels sideways.
+- **One line break.** In the VNC form at scale 1, "or" goes to the second line of "VNC connections are not encrypted ...". The number of lines stays the same.
+- **Scale 1.25, 1.5 and very small windows:** rows sit 1 or 2 pixels higher or lower, because egui rounds to whole pixels in another place. Nothing adds up down the page.
+- **Very small windows:** a form that is cut off at the right no longer fades out there.
+- **Scroll fade:** its shades differ by 1 of 255.
+- Sizes, colours, spacing and the video picture are the same. No text is smaller than before.
+
+The real program, driven by a script under Xvfb against a test VNC server (typing, marking, copy, paste, drop-down, scrolling, five sizes): same result, no wgpu error, the video picture byte for byte the same.
+
+### Speed
+
+- Radeon graphics chip, 1920x1080, a large menu: 0.29 ms before, 0.28 ms after. egui's own layout: 39 to 48 microseconds.
+- Without a graphics card (llvmpipe) the menus need twice the time (5.4 to 11.5 ms), because egui's shader grew. The video alone is not slower.
+
+### Program size
+
+Linux release: 28,267,384 to 29,512,952 bytes (+4.4 %), mostly the text shaper.
 
 ## Plan Change Log
 
 ## Review Triage Log
+
+Helium: adversarial (A), edge cases (E), verification gaps (V). Qwen, medium thinking: intent alignment (I). No finding asked for a change of the intent or the plan.
+
+| # | Finding | Verdict | Route | Evidence |
+|---|---|---|---|---|
+| A1 | The always-visible scroll bar (`ScrollStyle::solid()`) put egui 0.38's rubber-band scrolling back in the forms | medium | patch | Read in egui 0.38.1: `solid()` uses the default of `kinetic`, with `rubber_band: true`. A trackpad could pull a page past its end. Fixed: the form keeps the value of `egui_look`. |
+| A2 | Margin of the input box and one line width do not grow with the scale | false | - | Same values as with egui 0.34; the pictures at every scale match. |
+| A3 | Only the dark theme gets our style | false | - | The program passes no system theme, and egui then uses the dark one. |
+| A4 | `text_field` is also used for boxes with several lines | false | - | Intended: egui changed those too, and the pictures match. |
+| A5 | A failed read of a screenshot does not unmap the buffer | false | - | The buffer is dropped with the error; nothing uses it again. |
+| A6 | Texture changes are cleared even without an egui renderer | low | reject | Both are made together at the start. Without the call a debug build would panic. |
+| A7, E2 | The drawing helper of the tests does not free egui's textures | low | reject | Its renderer lives for one picture. |
+| A8 | The helper does not check that the width is a multiple of 64 | low | patch | One `assert_eq!`. |
+| A9, V3 | The "saving" picture leaves a parked thread behind | low | reject | Ends with the test program. |
+| A10 | Hover and focus pictures click at fixed places without checking the result | low | reject | The pictures were looked at; the old version draws the same states. |
+| A11 | The YUV test uses only the default brightness and contrast | low | reject | The shader did not change; the test covers both ranges and both colour formulas. |
+| A12, I1 | The new picture tests skip silently without a graphics card | low | patch | The shared helper now prints it. The build image always has llvmpipe. |
+| E1 | `caps.formats[0]` panics when the list is empty; wgpu 30 leaves HDR-only formats out | false | - | The adapter is chosen for this window, and wgpu guarantees `Bgra8Unorm` for it. Same line as before. |
+| V1 | Only the heights and `item_spacing` of the fixed style have a test | low | reject | The picture comparison covers the rest; a test that repeats the constants proves nothing. |
+| V2, I2 | No automated test for texture changes, resize, hiding and surface loss in the real window | medium | defer | Tried by hand instead: a debug build, which panics on a forgotten texture change, ran the whole script and five times hidden and shown, without an error. The recovery code itself did not change. |
+| I3 | The explanations of the picture differences were not committed | low | patch | Committed with this log. |
+| I4 | The screenshot error instead of a panic shares a commit with the update | false | - | wgpu 30 changed the return type, so the code cannot compile without a decision there. |
 
 ## Design Notes
 
