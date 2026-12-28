@@ -44,6 +44,8 @@ pub use benchmark::{run_real_benchmark, validate_target};
 
 #[cfg(feature = "audio")]
 pub mod audio;
+#[cfg(feature = "audio")]
+pub mod sound_lookup;
 
 pub use config::PipelineConfig;
 
