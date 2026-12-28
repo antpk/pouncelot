@@ -238,6 +238,17 @@ async fn stop_watcher(stop: &AtomicBool) {
     }
 }
 
+/// Ask the server for the next picture. The caller watches the stop flag;
+/// `_stop` is only for the test hook.
+async fn request_refresh(
+    client: &vnc::VncClient,
+    _stop: &AtomicBool,
+) -> Result<(), VncLibraryError> {
+    #[cfg(test)]
+    stop_tests::stall_refresh(_stop).await;
+    client.input(X11Event::Refresh).await
+}
+
 /// How long the event loop blocks for the next batch's first event (story
 /// 9.5 review C): the plain event wait, capped by the soonest deadline that
 /// needs a wakeup — while no request is outstanding, the time until the
@@ -760,6 +771,10 @@ fn is_library_internal_error(reason: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "driver_stop_tests.rs"]
+mod stop_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1014,9 +1029,10 @@ async fn stream_session(
             // watch the stop flag so the thread still ends on a provider
             // drop.
             let sent = tokio::select! {
-                result = client.input(X11Event::Refresh) => result,
+                result = request_refresh(&client, &stop) => result,
                 _ = stop_watcher(&stop) => {
                     debug!("VNC driver stopping while the server was not reading: provider dropped");
+                    release_on_stop(&client, slot.as_deref(), gen).await;
                     return Ok(());
                 }
                 _ = tokio::time::sleep(REFRESH_TIMEOUT) => {

@@ -37,9 +37,9 @@ pouncelot-types = { path = "../pouncelot-types" }
 
 [dev-dependencies]
 # The fake TLS server's certificates; same version as the other crates' tests.
-rcgen = "0.13"
+rcgen = "0.14"
 # The real-machine test saves the picture it received.
-png = "0.17"
+png = "0.18"
 # Sends the libraries' own log lines to `log`, as in the whole app, so that
 # the test can look for the password in them.
 tracing = { version = "0.1", features = ["log"] }

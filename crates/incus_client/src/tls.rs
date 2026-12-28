@@ -183,7 +183,7 @@ mod tests {
         let made = rcgen::generate_simple_self_signed(vec![NAME.to_owned()]).expect("rcgen");
         Cert {
             cert_pem: made.cert.pem().into_bytes(),
-            key_pem: made.key_pair.serialize_pem().into_bytes(),
+            key_pem: made.signing_key.serialize_pem().into_bytes(),
         }
     }
 

@@ -10,4 +10,3 @@ serialport = "4"
 crossbeam-channel = "0.5"
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }

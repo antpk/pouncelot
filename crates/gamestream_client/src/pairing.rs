@@ -136,6 +136,11 @@ pub fn pair(
             uniqueId: unique_id.as_ptr(),
             clientDeviceName: device_name.as_ptr(),
             appVersion: ptr::null(),
+            // The library's optional server identity check stays off: with no
+            // expected ID, pairing and the pinned certificate are as before.
+            expectedServerId: ptr::null(),
+            serverAddress: ptr::null(),
+            httpsPort: 0,
         };
         // SAFETY: `config` borrows the CStrings above, all alive here; the
         // returned context is freed by `ContextGuard`.

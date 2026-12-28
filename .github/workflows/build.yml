@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -42,7 +42,7 @@ jobs:
       - name: Build AppImage
         run: make appimage
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pouncelot-linux
           path: pouncelot-*-x86_64.AppImage
@@ -60,17 +60,17 @@ jobs:
       - name: Install the compilers
         run: pacman -Syu --noconfirm --needed git clang lld llvm cmake nasm perl python rustup zstd
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
       - name: Install Rust
         run: |
-          rustup toolchain install 1.95 --profile minimal --target x86_64-pc-windows-gnullvm
-          rustup default 1.95
+          rustup toolchain install 1.101.0 --profile minimal --target x86_64-pc-windows-gnullvm
+          rustup default 1.101.0
 
       - name: Keep the downloaded Windows libraries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/.windows-libs/packages
           key: windows-libs-${{ hashFiles('scripts/windows-libs.lock') }}
@@ -88,7 +88,7 @@ jobs:
           WINDOWS_LIBS_DIR: ${{ github.workspace }}/.windows-libs
         run: make windows-zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pouncelot-windows
           path: pouncelot-*-windows-x86_64.zip
@@ -106,16 +106,16 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_INCREMENTAL: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
       - name: Install Rust
-        run: rustup toolchain install 1.95 --profile minimal && rustup default 1.95
+        run: rustup toolchain install 1.101.0 --profile minimal && rustup default 1.101.0
 
       - name: Fetch the libraries of an earlier build
         id: libs
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ github.workspace }}/.mac/libs
           key: mac-libs-${{ runner.arch }}-${{ hashFiles('scripts/macos-libs.lock', 'scripts/build-macos-libs.sh', 'scripts/macos-spice.lock', 'scripts/build-macos-spice.sh') }}
@@ -132,7 +132,7 @@ jobs:
       # Before the tests: a failure there must not cost the libraries.
       - name: Keep the libraries
         if: steps.libs.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.mac/libs
           key: ${{ steps.libs.outputs.cache-primary-key }}
@@ -155,7 +155,7 @@ jobs:
           codesign --verify --strict "$RUNNER_TEMP/unpacked/Pouncelot.app"
           "$RUNNER_TEMP/unpacked/Pouncelot.app/Contents/MacOS/pouncelot" --help | head -1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pouncelot-macos
           path: pouncelot-*-macos-arm64.zip
@@ -169,14 +169,14 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
 
       - name: Checksums
         run: sha256sum pouncelot-* > pouncelot-checksums.sha256
 
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           files: pouncelot-*
           # Published by hand, once the files have been tried.

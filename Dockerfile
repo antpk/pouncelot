@@ -53,7 +53,7 @@ ARG RUSTUP_SHA256=20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd4
 RUN curl -fsSL --retry 3 -o /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/${RUSTUP}/x86_64-unknown-linux-gnu/rustup-init" \
     && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \
     && chmod +x /tmp/rustup-init \
-    && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.95 --component clippy --component rustfmt \
+    && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.101.0 --component clippy --component rustfmt \
     && rm /tmp/rustup-init
 
 WORKDIR /app

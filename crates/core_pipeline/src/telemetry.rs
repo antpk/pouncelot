@@ -170,7 +170,7 @@ impl LatencyLogger {
             total_ms /= sample_count as f64;
         }
 
-        let timestamp_iso8601 = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let timestamp_iso8601 = format_utc_timestamp_millis(std::time::SystemTime::now());
 
         let mut stages = HashMap::new();
         stages.insert("capture_start".to_string(), 0.0);
@@ -288,6 +288,44 @@ impl Default for LatencyLogger {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Formats `time` as UTC text with the same shape chrono's
+/// `%Y-%m-%dT%H:%M:%S%.3fZ` produced, e.g. `2026-12-28T06:03:10.961Z`.
+/// Milliseconds are cut off, never rounded. Times before the Unix epoch
+/// format as the calendar date and time they fall on and never panic.
+fn format_utc_timestamp_millis(time: std::time::SystemTime) -> String {
+    let (secs, millis) = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_millis() as i64),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64), -(d.subsec_millis() as i64))
+        }
+    };
+    let total_millis = secs.saturating_mul(1000).saturating_add(millis);
+    let days = total_millis.div_euclid(86_400_000);
+    let day_millis = total_millis.rem_euclid(86_400_000);
+    let (year, month, day) = civil_from_days(days);
+    let hour = day_millis / 3_600_000;
+    let minute = (day_millis / 60_000) % 60;
+    let second = (day_millis / 1000) % 60;
+    let milli = day_millis % 1000;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
+}
+
+/// Calendar date (year, month, day) `days` days after 1970-01-01 in the
+/// proleptic Gregorian calendar; correct for negative days too.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u32; // [0, 146096]
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (year + i64::from(month <= 2), month, day)
 }
 
 /// Re-export LatencyStats from benchmark module (deduplication).
@@ -447,6 +485,56 @@ mod tests {
 
         // Clean up
         let _ = fs::remove_file(test_path);
+    }
+
+    #[test]
+    fn test_format_utc_timestamp_known_values() {
+        fn at(millis: i64) -> std::time::SystemTime {
+            if millis >= 0 {
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis as u64)
+            } else {
+                std::time::UNIX_EPOCH - std::time::Duration::from_millis(-millis as u64)
+            }
+        }
+        // Epoch itself.
+        assert_eq!(format_utc_timestamp_millis(at(0)), "1970-01-01T00:00:00.000Z");
+        // A leap day.
+        assert_eq!(
+            format_utc_timestamp_millis(at(1_835_440_496_789)),
+            "2028-02-29T12:34:56.789Z"
+        );
+        // 2100 is not a leap year: 28 Feb is followed by 1 Mar.
+        assert_eq!(
+            format_utc_timestamp_millis(at(4_107_542_399_999)),
+            "2100-02-28T23:59:59.999Z"
+        );
+        assert_eq!(
+            format_utc_timestamp_millis(at(4_107_542_400_000)),
+            "2100-03-01T00:00:00.000Z"
+        );
+        // The last millisecond of a year.
+        assert_eq!(
+            format_utc_timestamp_millis(at(1_830_297_599_999)),
+            "2027-12-31T23:59:59.999Z"
+        );
+    }
+
+    #[test]
+    fn test_format_utc_timestamp_before_epoch_does_not_panic() {
+        // 500 ms before the epoch: the date rolls back, no panic.
+        assert_eq!(
+            format_utc_timestamp_millis(
+                std::time::UNIX_EPOCH - std::time::Duration::from_millis(500)
+            ),
+            "1969-12-31T23:59:59.500Z"
+        );
+        // Two full days before the epoch.
+        assert_eq!(
+            format_utc_timestamp_millis(
+                std::time::UNIX_EPOCH - std::time::Duration::from_millis(172_800_000)
+            ),
+            "1969-12-30T00:00:00.000Z"
+        );
     }
 
     #[test]

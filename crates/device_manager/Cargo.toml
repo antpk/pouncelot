@@ -9,7 +9,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_yaml_ng = "0.10"
 log = "0.4"
 libc = "0.2"
-dirs = "6"
+dirs = "7"
 pouncelot-config = { path = "../pouncelot-config" }
 # The labelled entry (Entry::new_in_store_with_modifiers) and the error
 # variants; already in the tree via zbus-secret-service-keyring-store.
@@ -18,7 +18,7 @@ keyring-core = "1.0"
 # Zeroizing strings (review G).
 zeroize = { version = "1.9", features = ["serde"] }
 thiserror = "2.0"
-rand = "0.9"
+rand = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Secret Service store for the password store (story 9.4). Built and
@@ -27,10 +27,10 @@ rand = "0.9"
 # running at first use would stay unavailable until restart. The blocking
 # API only: no tokio runtime is pulled in (checked with
 # `cargo tree -p device_manager -i tokio`).
-zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
 # Named directly only so the error classification can downcast to
 # secret_service::Error; it is already in the tree via keyring, same version.
-secret-service = { version = "5.2", default-features = false }
+secret-service = { version = "6", default-features = false }
 
 # macOS keychain: "keychain" is the login keychain, the only one a program
 # without a paid Apple signature can use.

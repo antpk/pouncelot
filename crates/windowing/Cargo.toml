@@ -25,14 +25,14 @@ incus_client = { path = "../incus_client" }
 # Reads a Windows machine's certificate for the RDP editor.
 rdp_client = { path = "../rdp_client" }
 remote_input = { path = "../remote_input" }
-png = "0.17"
+png = "0.18"
 serde_yaml_ng = "0.10"
 # Story 9.2 review I: the VNC password field's buffer is zeroized on drop.
 zeroize = "1.9"
 # OS file notifications for the config watcher (ticket 12): inotify on Linux,
 # FSEvents on macOS. Watching the config directory (saves are tmp + rename),
 # no polling timer.
-notify = "8"
+notify = "9"
 # Plan 4 (clipboard): the settings panel and welcome page paste/copy/cut via
 # the system clipboard. `wayland-data-control` is the native Wayland path;
 # default features (image clipboard) are off because only text is used.
