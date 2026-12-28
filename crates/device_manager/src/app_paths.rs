@@ -10,7 +10,7 @@
 //!
 //! The two base folders do not agree, and did not before the rename either:
 //! `config.yaml` and `state.yaml` are always under `$HOME/.config`, while the
-//! GameStream identity follows `$XDG_CONFIG_HOME`.
+//! GameStream identity and the secrets file follow `$XDG_CONFIG_HOME`.
 
 #[cfg(any(unix, test))]
 use std::path::Path;

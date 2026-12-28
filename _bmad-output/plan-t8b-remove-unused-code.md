@@ -3,14 +3,14 @@ title: 'Remove unused telemetry feature and dead benchmark functions'
 type: chore
 ticket: 'T8b'
 created: '2026-12-28'
-status: ready-for-dev
+status: built
 baseline_revision: 'dd6922d'
 route: full
 route_source: pinned
 risk: medium
-review: ''
-review_source: ''
-lenses_ran: []
+review: thorough
+review_source: pinned
+lenses_ran: ['blind-hunter', 'edge-case-hunter', 'verification-gap', 'intent-alignment']
 review_loop_iteration: 0
 context:
   - crates/core_pipeline/src/benchmark.rs
@@ -105,6 +105,13 @@ Plan approved by the brief from the planning thread (scope agreed by the owner);
 
 Part B (two functions in one file) was made by the thread's own agent, without a Qwen task.
 
+Results, 2026-12-28, in the build image unless noted:
+- `ci-local`: passes; 1,859 tests passed, 57 ignored, the same as on `main`. The 15 removed tests sat behind the `telemetry` feature, which `cargo test --all` never switched on, so they were not part of that number.
+- `check-windows`, `check-macos`, `scripts/check-source-kinds.sh`: pass.
+- `cargo check -p cli_interface --no-default-features`: passes. `--features telemetry` now fails, as it should.
+- `--benchmark --duration 3` with the mock source: the same table and JSON before and after, both exit 1 (see `deferred-work.md`).
+- The "Show frame rate" strip was checked by its existing tests, not by eye.
+
 `--benchmark --duration 3` with the mock source on the unchanged code prints the table and JSON and exits 1, because the mock paces frames and misses the 15 ms target.
 
 ## Plan Change Log
@@ -113,7 +120,20 @@ Part B (two functions in one file) was made by the thread's own agent, without a
 
 ## Review Triage Log
 
-(empty)
+Lenses: blind-hunter, edge-case-hunter and intent-alignment on Gemini Helium; verification-gap on Qwen (medium). No loopback. Verdicts: low 2 (patched), false or rejected 8, no verification gaps.
+
+| Finding (lens) | Verdict | Route and evidence |
+|---|---|---|
+| Comment on `FRAME_COUNTER` in `render` says "for metrics" (adversarial) | low | patch: its only reader left is the debug log; comment reworded. |
+| Module comment in `app_paths.rs` leaves out the secrets file (adversarial) | low | patch: omission is older, but the sentence was rewritten here. |
+| `serde_json` is only used with the `benchmark` feature (adversarial) | false | Not made unused by this change: `telemetry` was off in every build, so a normal build used it for `benchmark.rs` alone before too. |
+| `fps` and `latency_target_ms` have no production reader (adversarial) | false for this change | Older than T8b and in `deferred-work.md`; the entry now names the `new_with_provider` argument. |
+| `telemetry.jsonl` still named in `configuration.md` and `carry_over.rs` (adversarial) | false | Both say the old file is not copied, which is still true. |
+| `benchmark_mjpeg_decode` comment calls it a manual benchmark (adversarial) | false for this change | Older dead code, in `deferred-work.md`. |
+| Comment "Device event telemetry" in `windowing/src/lib.rs` (all three Helium lenses) | false | It describes `DeviceEvent`, not the removed feature. The acceptance wording was too strict. |
+| Plan counts 6 initialisers, there were 7; old line numbers (adversarial, edge case) | rejected | About the plan file only; no defect in the code. |
+| Plan did not record the check results (adversarial) | rejected | About the plan file only; results are under Implementation Notes. |
+| Intent alignment: the diff is the intended reading | false (no defect) | Descriptive report. |
 
 ## Verification
 

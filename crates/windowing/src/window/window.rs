@@ -2962,7 +2962,7 @@ impl WindowAppHandler {
     }
 
     fn render(&mut self) {
-        // Module-level frame counter - incremented for metrics; actual logging done in callers.
+        // Counts rendered frames, for the debug log every 30 frames below.
         static FRAME_COUNTER: AtomicU64 = AtomicU64::new(0);
         let _ = FRAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
 

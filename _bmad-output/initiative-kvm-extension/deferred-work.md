@@ -152,7 +152,7 @@
   evidence: `git grep benchmark_mjpeg_decode` finds the definition only. It had no caller before T8b either.
 - source_plan: `_bmad-output/plan-t8b-remove-unused-code.md`
   summary: `VideoCapture::latency_target_ms` is always 0 and, like `fps()`, seems to be read only by tests.
-  evidence: `crates/core_pipeline/src/lib.rs`; every constructor sets `latency_target_ms: 0`.
+  evidence: `crates/core_pipeline/src/lib.rs`; every constructor sets `latency_target_ms: 0`, and the `fps` argument of `new_with_provider` only fills `fps`.
 - source_plan: `_bmad-output/plan-t8b-remove-unused-code.md`
   summary: `--benchmark` with the mock source always misses its 15 ms target and exits 1.
   evidence: The measured time includes the mock's frame pacing (about 33 ms at 30 fps). Seen on `main` before T8b.
