@@ -15,7 +15,7 @@
 //! table.
 
 #[cfg(test)]
-#[path = "../../spice_client/tests/support/server.rs"]
+#[path = "../../../spice_client/tests/support/server.rs"]
 mod server;
 
 #[cfg(test)]

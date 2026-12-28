@@ -80,20 +80,28 @@ mod incus_feed;
 mod incus_wait;
 mod spice_session;
 #[cfg(test)]
+#[path = "tests/test_support.rs"]
 mod test_support;
 #[cfg(test)]
+#[path = "tests/loop_tests.rs"]
 mod loop_tests;
 #[cfg(test)]
+#[path = "tests/vnc_e2e_tests.rs"]
 mod vnc_e2e_tests;
 #[cfg(test)]
+#[path = "tests/rdp_e2e_tests.rs"]
 mod rdp_e2e_tests;
 #[cfg(test)]
+#[path = "tests/spice_start_tests.rs"]
 mod spice_start_tests;
 #[cfg(test)]
+#[path = "tests/spice_e2e_tests.rs"]
 mod spice_e2e_tests;
 #[cfg(all(test, unix))]
+#[path = "tests/incus_start_tests.rs"]
 mod incus_start_tests;
 #[cfg(all(test, unix))]
+#[path = "tests/incus_e2e_tests.rs"]
 mod incus_e2e_tests;
 
 /// Calls the start-up steps in order, runs the window, then shuts down.
