@@ -58,7 +58,7 @@ The fourteen crates live in `crates/`.
 pouncelot/
 ├── Cargo.toml                  # Workspace root (14 crates)
 ├── Cargo.lock
-├── Dockerfile                  # Ubuntu 22.04 + Rust 1.95 + FFmpeg 9.1 + dav1d + spice-gtk
+├── Dockerfile                  # Ubuntu 22.04 + Rust 1.101 + FFmpeg 9.1 + dav1d + spice-gtk
 ├── Makefile                    # Container, native, Windows, macOS and AppImage targets
 ├── LICENSE                     # GPL-3.0-or-later
 ├── assets/                     # Icons, cats, diagrams (drawn by scripts/draw-diagrams.py) and the sample YAML config
