@@ -3,7 +3,7 @@ title: 'T9: the sound player'
 type: feature
 ticket: ''
 created: '2026-12-28'
-status: ready-for-dev
+status: in-progress
 baseline_revision: 'd956379cef32fd8aa56c404ed4a08a3972e52f3e'
 route: full
 route_source: pinned
