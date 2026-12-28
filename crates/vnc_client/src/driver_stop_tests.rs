@@ -4,7 +4,7 @@
 use super::*;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::mpsc::{channel, Receiver as KeyEvents};
+use std::sync::mpsc::{channel, Receiver as Releases};
 
 thread_local! {
     /// Set by a test: the next refresh request waits for ever, as it does on
@@ -19,9 +19,16 @@ pub(super) async fn stall_refresh(stop: &AtomicBool) {
     }
 }
 
-/// A server without authentication that reports every key event and never
-/// sends a picture.
-fn silent_server() -> (u16, KeyEvents<(u32, bool)>) {
+/// What the server saw let go.
+#[derive(Debug, PartialEq)]
+enum Release {
+    Key(u32),
+    Buttons,
+}
+
+/// A server without authentication that reports releases and never sends a
+/// picture.
+fn silent_server() -> (u16, Releases<Release>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().expect("local address").port();
     let (send, events) = channel();
@@ -53,9 +60,17 @@ fn silent_server() -> (u16, KeyEvents<(u32, bool)>) {
                     let mut body = [0; 7];
                     stream.read_exact(&mut body)?;
                     let key = u32::from_be_bytes([body[3], body[4], body[5], body[6]]);
-                    let _ = send.send((key, body[0] == 1));
+                    if body[0] == 0 {
+                        let _ = send.send(Release::Key(key));
+                    }
                 }
-                5 => stream.read_exact(&mut [0; 5])?,
+                5 => {
+                    let mut body = [0; 5];
+                    stream.read_exact(&mut body)?;
+                    if body[0] == 0 {
+                        let _ = send.send(Release::Buttons);
+                    }
+                }
                 _ => return Ok(()),
             }
         }
@@ -64,12 +79,15 @@ fn silent_server() -> (u16, KeyEvents<(u32, bool)>) {
 }
 
 #[test]
-fn a_stop_during_the_refresh_request_releases_held_keys() {
+fn a_stop_during_the_refresh_request_releases_keys_and_buttons() {
     const CTRL_L: u32 = 0xffe3;
+    const KEY_A: u32 = 0x61;
     let (port, events) = silent_server();
     let slot = Arc::new(InputSlot::new());
     let gen = slot.begin_connection();
     slot.record_key_held(gen, CTRL_L);
+    slot.record_key_held(gen, KEY_A);
+    slot.record_mask(gen, 1);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -91,12 +109,11 @@ fn a_stop_during_the_refresh_request_releases_held_keys() {
     });
     outcome.expect("a stop is a clean end");
     assert!(!STALL_REFRESH.get(), "the refresh request was never reached");
-    loop {
-        let event = events
+    let mut wanted = vec![Release::Key(CTRL_L), Release::Key(KEY_A), Release::Buttons];
+    while !wanted.is_empty() {
+        let release = events
             .recv_timeout(Duration::from_secs(2))
-            .expect("the server never saw Ctrl released");
-        if event == (CTRL_L, false) {
-            break;
-        }
+            .unwrap_or_else(|_| panic!("the server never saw {wanted:?}"));
+        wanted.retain(|w| *w != release);
     }
 }

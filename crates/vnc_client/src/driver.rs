@@ -238,7 +238,8 @@ async fn stop_watcher(stop: &AtomicBool) {
     }
 }
 
-/// Ask the server for the next picture. `stop` is only used by the test hook.
+/// Ask the server for the next picture. The caller watches the stop flag;
+/// `_stop` is only for the test hook.
 async fn request_refresh(
     client: &vnc::VncClient,
     _stop: &AtomicBool,
