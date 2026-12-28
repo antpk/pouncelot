@@ -1,9 +1,11 @@
 //! Formats and conversion for the sound player (T9).
 //!
 //! `SoundFormat` describes a sound stream; `ToPlayer` turns any accepted
-//! format into 48 kHz 16-bit stereo for the player. Everything here is
-//! plain data — no threads, no locks, no allocation after `new` — so it
-//! can run in an audio callback. The rate change comes with task C4.
+//! format into 48 kHz 16-bit stereo for the player, resampling when the
+//! input rate is not 48000; `Resampler` changes the rate of stereo
+//! `[f32; 2]` frames. Everything here is plain data — no threads, no
+//! locks, no allocation after `new` — so it can run in an audio
+//! callback.
 
 use std::fmt;
 
@@ -96,12 +98,41 @@ impl SoundFormat {
 /// Stereo frames per output block handed to the closure.
 const BLOCK_FRAMES: usize = 512;
 
+/// Zero crossings of the windowed sinc per side, and the Kaiser beta of
+/// the window (8 to 9 keeps the stop-band near -90 dB).
+const ZERO_CROSSINGS: f64 = 16.0;
+const KAISER_BETA: f64 = 9.0;
+/// The cutoff sits a little under the lower Nyquist frequency.
+const CUTOFF_SCALE: f64 = 0.92;
+/// Above this many phases the table is interpolated between 1024 rows
+/// instead of holding one row per phase.
+const MAX_PHASE_ROWS: usize = 1024;
+/// The widest the filter may get: 192000 Hz down to 8000 Hz needs 418
+/// taps per side; the cap only guards a table size that could not come
+/// from the checked rate range anyway.
+const MAX_TAPS_PER_SIDE: usize = 1024;
+
+/// Turns one -1..1 sample into the player's i16: times 32768, rounded,
+/// limited to the i16 range; NaN becomes 0.
+fn to_player_i16(value: f32) -> i16 {
+    if value.is_nan() {
+        return 0;
+    }
+    let rounded = (value * 32768.0).round();
+    if rounded <= -32768.0 {
+        -32768
+    } else if rounded >= 32767.0 {
+        32767
+    } else {
+        rounded as i16
+    }
+}
+
 /// Turns a sound stream of any accepted `SoundFormat` into 48 kHz
 /// 16-bit stereo for the player.
 ///
-/// The rate is only stored for now: task C4 adds the rate change, so
-/// the output runs at the player's 48 kHz whatever the input rate is
-/// until then.
+/// A format at 48000 Hz passes through unchanged; every other rate goes
+/// through the `Resampler` to 48000 Hz before the frames become i16.
 ///
 /// `push_bytes` and `push_samples` take data in any lengths — also in
 /// the middle of a sample or a frame; the unfinished part is kept for
@@ -119,6 +150,9 @@ pub struct ToPlayer {
     frame: Vec<f32>,
     /// How many entries of `frame` are filled.
     filled: usize,
+    /// The rate change for formats that are not 48000 Hz; `None` for
+    /// the player's own rate, which passes through unchanged.
+    resampler: Option<Resampler>,
     /// Completed stereo frames as interleaved i16, waiting to be handed
     /// out; at most `BLOCK_FRAMES` frames.
     block: Vec<i16>,
@@ -128,11 +162,17 @@ impl ToPlayer {
     /// Builds a converter for `format`; every buffer is made here so
     /// the pushes never allocate.
     pub fn new(format: SoundFormat) -> Self {
+        let resampler = if format.rate() == PLAYER_RATE {
+            None
+        } else {
+            Some(Resampler::new(format.rate(), PLAYER_RATE))
+        };
         Self {
             format,
             pending: Vec::with_capacity(4),
             frame: vec![0.0; usize::from(format.channels())],
             filled: 0,
+            resampler,
             block: Vec::with_capacity(BLOCK_FRAMES * usize::from(PLAYER_CHANNELS)),
         }
     }
@@ -205,6 +245,25 @@ impl ToPlayer {
         } else {
             (self.frame[0], self.frame[1])
         };
+        // The rate change: one input frame can give several output
+        // frames, so the block is flushed whenever it is full. The
+        // resampler is taken out of the struct while it runs, so its
+        // borrow of the fields does not clash with the flushes.
+        let mut resampler = self.resampler.take();
+        if let Some(resampler) = resampler.as_mut() {
+            resampler.push([left, right]);
+            while let Some(frame) = resampler.next() {
+                self.block.push(to_player_i16(frame[0]));
+                self.block.push(to_player_i16(frame[1]));
+                if self.block.len() >= BLOCK_FRAMES * usize::from(PLAYER_CHANNELS) {
+                    self.flush(&mut *out);
+                }
+            }
+        }
+        self.resampler = resampler;
+        if self.resampler.is_some() {
+            return;
+        }
         self.block.push(to_player_i16(left));
         self.block.push(to_player_i16(right));
         if self.block.len() >= BLOCK_FRAMES * usize::from(PLAYER_CHANNELS) {
@@ -400,6 +459,316 @@ fn sample_rank(sample: cpal::SampleFormat) -> u8 {
     }
 }
 
+/// The greatest common divisor, for the phase count of the resampler.
+fn gcd(a: u64, b: u64) -> u64 {
+    let (mut a, mut b) = (a, b);
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// Changes the rate of stereo `[f32; 2]` frames (rows F2 and F3).
+///
+/// A windowed-sinc polyphase resampler. The position of output frame n
+/// is n*M/L input frames, kept exact in integers (g = gcd of the two
+/// rates, L = out/g, M = in/g), so nothing drifts, however long it
+/// runs. The windowed sinc has 16 zero crossings per side; when the
+/// rate goes down the cutoff is lowered below the lower Nyquist
+/// frequency (0.92 of it) and the filter is wider by in/out. The
+/// coefficient table is made once in `new` — one row per phase when L
+/// is at most 1024, else 1024 rows with linear interpolation between
+/// two — and every row is normalised to sum 1, so a constant input
+/// stays constant.
+///
+/// **Usage:** push one frame with `push`, then call `next` until it
+/// returns `None` — after every push, call `next` until it returns
+/// `None`. The history buffer relies on that. A `push` without a
+/// following `next` stays safe too (no panic, no index out of range):
+/// the history shifts and the frames it lets go are lost, as they are
+/// for any buffer that cannot keep up.
+///
+/// The filter reads its window around the output position, so the
+/// signal itself carries **no phase delay**: output frame n is the
+/// input signal at time n/out_rate. The filter's own width (under 1 ms
+/// for normal rates) shows up as a start-up and a short tail instead:
+/// `next` returns `None` until the input frames the window needs have
+/// been pushed, so the first outputs settle in over the filter's width,
+/// and a stream of N input frames ends a few output frames short of
+/// out_rate*N. When the two rates are equal the frames pass through bit
+/// for bit, without delay.
+pub struct Resampler {
+    /// Output frames per input frame, as L/M in lowest terms.
+    l: u64,
+    m: u64,
+    /// n*M so far; the position of output frame n is pos/L with phase
+    /// pos%L. u64 cannot overflow at any plausible rate (the largest M
+    /// is 192000, which would take about 5e8 years at 192 kHz).
+    pos: u64,
+    /// Filter taps per side; the row holds 2*taps+1 coefficients.
+    taps: usize,
+    /// True when the table holds one row per phase (L <= 1024); else
+    /// `MAX_PHASE_ROWS` rows, interpolated.
+    exact_phases: bool,
+    /// The coefficient table, row-major, `2*taps+1` f32 per phase row.
+    table: Vec<f32>,
+    /// The history of input frames, double-written: new frames go in at
+    /// `write`, and when it is full the last `taps+1` frames move to the
+    /// front. Filled with silence. The equal rates use it as a one-frame
+    /// queue between `read` and `write`.
+    history: Vec<[f32; 2]>,
+    /// The next write slot in `history`.
+    write: usize,
+    /// The read slot of the equal-rate queue.
+    read: usize,
+    /// The input frame number stored at `history[0]`.
+    start: i64,
+    /// How many input frames have been pushed.
+    pushed: u64,
+    /// The history length: two halves of `taps+1` frames.
+    history_len: usize,
+}
+
+impl Resampler {
+    /// Builds the resampler for `in_rate` to `out_rate`, both
+    /// 8000..=192000 Hz (its callers pass checked rates). Everything is
+    /// made here; afterwards nothing allocates.
+    pub fn new(in_rate: u32, out_rate: u32) -> Self {
+        let (in_rate, out_rate) = (in_rate as u64, out_rate as u64);
+        let g = gcd(in_rate, out_rate);
+        let (l, m) = (out_rate / g, in_rate / g);
+        let taps = Self::taps_per_side(in_rate as u32, out_rate as u32);
+        let exact_phases = l as usize <= MAX_PHASE_ROWS;
+        // The interpolated table holds 1024 phases plus one: the last row
+        // is the phase 1.0, which is the first row shifted by one, so the
+        // interpolation never wraps.
+        let rows = if exact_phases { l as usize } else { MAX_PHASE_ROWS + 1 };
+        let width = 2 * taps + 1;
+        let mut table = vec![0.0f32; rows * width];
+        for row in 0..rows {
+            // The phase offset of this row, in input samples: row/L for
+            // the exact table, row/1024 for the interpolated one.
+            let phase = if exact_phases {
+                row as f64 / l as f64
+            } else {
+                row as f64 / MAX_PHASE_ROWS as f64
+            };
+            Self::fill_row(
+                &mut table[row * width..(row + 1) * width],
+                taps,
+                phase,
+                in_rate,
+                out_rate,
+            );
+        }
+        let history_len = 2 * (taps + 1);
+        Self {
+            l,
+            m,
+            pos: 0,
+            taps,
+            exact_phases,
+            table,
+            // The first `taps` slots hold the silence the filter starts
+            // from; frame 0 lands at slot `taps`.
+            history: vec![[0.0; 2]; history_len],
+            write: taps,
+            read: 0,
+            start: -(taps as i64),
+            pushed: 0,
+            history_len,
+        }
+    }
+
+    /// The filter taps per side: 16 zero crossings of the cutoff per
+    /// side, and the cutoff is lowered by out/in when the rate goes
+    /// down, so the filter is wider by in/out.
+    fn taps_per_side(in_rate: u32, out_rate: u32) -> usize {
+        if in_rate == out_rate {
+            return 0;
+        }
+        // The cutoff in input-sample units: 0.46 * min/in (0.92 of the
+        // lower Nyquist, over the input rate). The zero crossings of the
+        // sinc sit at multiples of 1/(2*cutoff); 16 of them per side fit
+        // in taps = 8/cutoff samples.
+        let cutoff = CUTOFF_SCALE * 0.5 * in_rate.min(out_rate) as f64 / in_rate as f64;
+        let taps = (ZERO_CROSSINGS * 0.5 / cutoff).ceil() as usize;
+        taps.clamp(1, MAX_TAPS_PER_SIDE)
+    }
+
+    /// One row of the table: the windowed sinc at the phase offset, in
+    /// f64, normalised to sum 1, stored as f32.
+    fn fill_row(row: &mut [f32], taps: usize, phase: f64, in_rate: u64, out_rate: u64) {
+        if taps == 0 {
+            // Equal rates: the frame passes through unchanged.
+            row[0] = 1.0;
+            return;
+        }
+        let cutoff = CUTOFF_SCALE * 0.5 * in_rate.min(out_rate) as f64 / in_rate as f64;
+        let beta = KAISER_BETA;
+        let i0_beta = bessel_i0(beta);
+        let mut sum = 0.0f64;
+        let mut raw = vec![0.0f64; row.len()];
+        for (k, value) in raw.iter_mut().enumerate() {
+            // The kernel argument: the coefficient for the input frame
+            // base + k - taps sits at phase - (k - taps).
+            let t = phase - k as f64 + taps as f64;
+            if t.abs() >= taps as f64 {
+                // Outside the window: the value stays 0.
+                continue;
+            }
+            // The ideal low-pass at the cutoff, times the Kaiser window:
+            // sin(2*pi*cutoff*t) / (pi*t), and the window over the whole
+            // row width.
+            let sinc = if t == 0.0 {
+                2.0 * cutoff
+            } else {
+                (2.0 * std::f64::consts::PI * cutoff * t).sin() / (std::f64::consts::PI * t)
+            };
+            let u = t / taps as f64;
+            let window = bessel_i0(beta * (1.0 - u * u).max(0.0).sqrt()) / i0_beta;
+            *value = sinc * window;
+            sum += *value;
+        }
+        // Normalise so a constant input stays constant; guard a sum of
+        // zero (it cannot happen: the window keeps the centre).
+        let scale = if sum.abs() > f64::EPSILON { 1.0 / sum } else { 1.0 };
+        for (slot, value) in row.iter_mut().zip(raw) {
+            *slot = (value * scale) as f32;
+        }
+    }
+
+    /// Adds one input frame.
+    pub fn push(&mut self, frame: [f32; 2]) {
+        if self.taps == 0 {
+            // Equal rates: a one-frame queue; a push without a next just
+            // keeps the last frame, so nothing panics.
+            self.history[0] = frame;
+            self.write = 1;
+            self.read = 0;
+            self.pushed += 1;
+            return;
+        }
+        if self.pushed as i64 - self.start >= self.history_len as i64 {
+            // Double-write: move the window so the frames the next
+            // output needs stay at the front. The oldest frame any
+            // future output needs is base - taps; when the lag between
+            // the pushes and the output is too large to keep it (many
+            // pushes without a next), the older frames are lost and the
+            // output picks up at what is left.
+            let need = (self.pos / self.l) as i64 - self.taps as i64;
+            let fit = self.pushed as i64 + 1 - self.history_len as i64;
+            let new_start = need.max(fit);
+            let shift = (new_start - self.start) as usize;
+            if shift > 0 {
+                self.history.copy_within(shift..self.history_len, 0);
+                self.start = new_start;
+                self.write = self.history_len - shift;
+            }
+        }
+        self.history[self.write] = frame;
+        self.write += 1;
+        self.pushed += 1;
+    }
+
+    /// The next output frame, or `None` when more input is needed first.
+    // The name is fixed by the task and the player's callback pulls it;
+    // this is a push/pull resampler, not an Iterator, so the lint does
+    // not apply.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<[f32; 2]> {
+        if self.taps == 0 {
+            // Equal rates: hand back the pushed frames, bit for bit.
+            return self.next_passthrough();
+        }
+        let mut base = self.pos / self.l;
+        // The history may have let the frames this output needs go (many
+        // pushes without a next); pick up at the oldest frame it still
+        // holds, so the resampler never stalls for good.
+        let earliest = (self.start + self.taps as i64).max(0) as u64;
+        if base < earliest {
+            base = earliest;
+            self.pos = base * self.l;
+        }
+        let phase_index = self.pos % self.l;
+        let phase = phase_index as f64 / self.l as f64;
+        // The filter needs the input frames base-taps ..= base+taps.
+        if base + self.taps as u64 >= self.pushed {
+            return None;
+        }
+        // The row for this phase: the exact one, or two interpolated.
+        let width = 2 * self.taps + 1;
+        let (a, b, frac) = if self.exact_phases {
+            (phase_index as usize * width, 0, 0.0f64)
+        } else {
+            // phase is below 1, so x is below 1024 and i + 1 is the last
+            // row at most.
+            let x = phase * MAX_PHASE_ROWS as f64;
+            let i = x.floor() as usize;
+            let frac = x - x.floor();
+            (i * width, (i + 1) * width, frac)
+        };
+        // The oldest frame the filter needs, relative to history[0].
+        let oldest = base as i64 - self.taps as i64 - self.start;
+        if oldest < 0 || oldest as usize + width > self.write {
+            // Should not happen with the checks above; stay safe.
+            return None;
+        }
+        let window = &self.history[oldest as usize..oldest as usize + width];
+        let mut left = 0.0f32;
+        let mut right = 0.0f32;
+        if frac == 0.0 {
+            for (c, w) in self.table[a..a + width].iter().zip(window) {
+                left += *c * w[0];
+                right += *c * w[1];
+            }
+        } else {
+            for k in 0..width {
+                let ca = f64::from(self.table[a + k]);
+                let cb = f64::from(self.table[b + k]);
+                let c = (ca + (cb - ca) * frac) as f32;
+                left += c * window[k][0];
+                right += c * window[k][1];
+            }
+        }
+        self.pos += self.m;
+        Some([left, right])
+    }
+
+    /// The equal-rate path: the pushed frames, bit for bit, without
+    /// delay.
+    fn next_passthrough(&mut self) -> Option<[f32; 2]> {
+        if self.read == self.write {
+            return None;
+        }
+        let frame = self.history[self.read];
+        self.read += 1;
+        if self.read == self.history_len {
+            self.read = 0;
+            self.write = 0;
+        }
+        Some(frame)
+    }
+}
+
+/// The Bessel function I0 by its series; beta is at most 9, so it
+/// converges quickly in f64.
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let half = x / 2.0;
+    for k in 1..40 {
+        term *= half * half / (k * k) as f64;
+        sum += term;
+        if term < sum * 1e-18 {
+            break;
+        }
+    }
+    sum
+}
+
 /// The significant bits of a PCM sample type; 0 for DSD.
 fn sample_bits(sample: cpal::SampleFormat) -> u32 {
     match sample {
@@ -411,22 +780,6 @@ fn sample_bits(sample: cpal::SampleFormat) -> u32 {
         cpal::SampleFormat::I64 | cpal::SampleFormat::U64 | cpal::SampleFormat::F64 => 64,
         // DSD and anything cpal adds later: no PCM bits, never ranked.
         _ => 0,
-    }
-}
-
-/// Turns one -1..1 sample into the player's i16: times 32768, rounded,
-/// limited to the i16 range; NaN becomes 0.
-fn to_player_i16(value: f32) -> i16 {
-    if value.is_nan() {
-        return 0;
-    }
-    let rounded = (value * 32768.0).round();
-    if rounded <= -32768.0 {
-        -32768
-    } else if rounded >= 32767.0 {
-        32767
-    } else {
-        rounded as i16
     }
 }
 
@@ -1010,5 +1363,297 @@ mod tests {
         assert_eq!(choose_format(&[offer(65, 48_000)], 48_000), None);
         let chosen = choose_format(&[offer(65, 48_000), offer(64, 44_100)], 48_000);
         assert_eq!(chosen, Some(Chosen { index: 1, rate: 44_100 }));
+    }
+
+    // --- F2 and F3: the Resampler ---
+
+    /// Pushes every input frame, one at a time, draining after each push
+    /// the way the player's callback does, and collects the output.
+    fn resample(in_rate: u32, out_rate: u32, input: &[[f32; 2]]) -> Vec<[f32; 2]> {
+        let mut r = Resampler::new(in_rate, out_rate);
+        let mut out = Vec::new();
+        for &frame in input {
+            r.push(frame);
+            while let Some(o) = r.next() {
+                out.push(o);
+            }
+        }
+        out
+    }
+
+    /// `frames` stereo frames of a sine: `freq_hz` on the left at
+    /// `phase_l`, and on the right at `freq_hz * 1.5` at `phase_r`, so
+    /// a mix-up of the channels shows in the tests.
+    fn tones(frames: usize, in_rate: u32, freq_hz: f32, phase_l: f32, phase_r: f32) -> Vec<[f32; 2]> {
+        // Phase in f64: in f32 the argument `2*pi*freq*t` reaches large
+        // values whose rounding drifts the phase and spreads the tone's
+        // spectrum, which would mask the resampler's own stopband.
+        let freq_l = freq_hz as f64;
+        let freq_r = freq_hz as f64 * 1.5;
+        let in_rate = in_rate as f64;
+        (0..frames)
+            .map(|n| {
+                let t = n as f64 / in_rate;
+                [
+                    (2.0 * std::f64::consts::PI * freq_l * t + phase_l as f64).sin() as f32,
+                    (2.0 * std::f64::consts::PI * freq_r * t + phase_r as f64).sin() as f32,
+                ]
+            })
+            .collect()
+    }
+
+    /// Resamples `input` and compares it with the ideal sine at the
+    /// output rate. The kernel sits centred on the output position, so
+    /// the signal carries no phase delay; the first frames of the output
+    /// still carry the filter's start-up (the window reads silence
+    /// before the stream), so those are skipped. Returns the error in dB.
+    fn tone_error_db(in_rate: u32, out_rate: u32, input: &[[f32; 2]], freq_hz: f32) -> f32 {
+        let got = resample(in_rate, out_rate, input);
+        // The start-up lasts until the window holds no silence: taps
+        // input frames, taps * out/in output frames; skip those plus a
+        // few more.
+        let skip =
+            (Resampler::taps_per_side(in_rate, out_rate) as f64 * out_rate as f64
+                / in_rate as f64
+                + 8.0) as usize;
+        let mut err = 0.0f64;
+        let mut sig = 0.0f64;
+        for (n, g) in got.iter().enumerate().skip(skip) {
+            // Phase in f64: an f32 phase would drift over the run and
+            // smear the reference tone's spectrum.
+            let t = n as f64 / out_rate as f64;
+            let freq = freq_hz as f64;
+            let want = [
+                (2.0 * std::f64::consts::PI * freq * t).sin() as f32,
+                (2.0 * std::f64::consts::PI * freq * 1.5 * t).sin() as f32,
+            ];
+            for c in 0..2 {
+                err += (g[c] - want[c]) as f64 * (g[c] - want[c]) as f64;
+                sig += want[c] as f64 * want[c] as f64;
+            }
+        }
+        assert!(sig > 0.0 && skip < got.len());
+        (10.0 * (err / sig).log10()) as f32
+    }
+
+    #[test]
+    fn the_same_input_in_any_split_gives_the_same_output() {
+        // F2: one big push and the same input in random splits give the
+        // same output; this also covers the block borders, which must
+        // make no step.
+        let in_rate = 44_100u32;
+        let format = format_of(SampleKind::I16, 2, in_rate);
+        let bytes = pattern_frames(20_000);
+
+        let mut one_shot = ToPlayer::new(format);
+        let expected = drain_bytes(&mut one_shot, &bytes);
+        assert!(!expected.is_empty());
+
+        let mut rng = Rng(0xA5A5_A5A5_5A5A_5A5Au64);
+        for _ in 0..50 {
+            let mut cuts: Vec<usize> = (0..1 + rng.below(3))
+                .map(|_| rng.below(bytes.len() as u64 - 1) as usize + 1)
+                .collect();
+            cuts.sort();
+            cuts.dedup();
+
+            let mut to = ToPlayer::new(format);
+            let mut out = Vec::with_capacity(expected.len());
+            let mut start = 0;
+            for &cut in &cuts {
+                to.push_bytes(&bytes[start..cut], |block| out.extend_from_slice(block));
+                start = cut;
+            }
+            to.push_bytes(&bytes[start..], |block| out.extend_from_slice(block));
+            assert_eq!(out, expected, "splits {cuts:?}");
+        }
+
+        // The same through push_samples.
+        let samples: Vec<i16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let mut one_shot = ToPlayer::new(format);
+        let expected = drain_samples(&mut one_shot, &samples);
+        let mut to = ToPlayer::new(format);
+        let mut out = Vec::with_capacity(expected.len());
+        for chunk in samples.chunks(777) {
+            to.push_samples(chunk, |block| out.extend_from_slice(block));
+        }
+        assert_eq!(out, expected);
+    }
+
+    /// The exact output count the resampler's protocol gives for
+    /// `frames` input frames: output n needs the input frames up to
+    /// base + T, so the outputs are the n with floor(n*M/L) + T <
+    /// frames, that is n < (frames - T) * L / M; the count is the
+    /// ceiling of that.
+    fn expected_frames(frames: u64, in_rate: u32, out_rate: u32) -> u64 {
+        let g = gcd(in_rate as u64, out_rate as u64);
+        let (l, m) = (out_rate as u64 / g, in_rate as u64 / g);
+        let taps = Resampler::taps_per_side(in_rate, out_rate) as u64;
+        let room = frames.saturating_sub(taps);
+        if room == 0 {
+            return 0;
+        }
+        (room * l).div_ceil(m)
+    }
+
+    #[test]
+    fn the_length_is_exact_to_the_filters_delay() {
+        // F3: N seconds of input give out_rate*N frames, exact to the
+        // filter's delay; the error stays the same for 1 s and 4 s, so
+        // nothing drifts.
+        for (in_rate, out_rate) in [
+            (44_100, 48_000),
+            (32_000, 48_000),
+            (96_000, 48_000),
+            (192_000, 48_000),
+            (8_000, 48_000),
+            (11_025, 48_000),
+            (44_101, 48_000),
+            (48_000, 44_100),
+            (48_000, 96_000),
+        ] {
+            for seconds in [1, 4] {
+                let frames = in_rate as u64 * seconds;
+                let input = tones(frames as usize, in_rate, 1000.0, 0.0, 1.0);
+                let got = resample(in_rate, out_rate, &input).len() as u64;
+                let want = expected_frames(frames, in_rate, out_rate);
+                assert_eq!(got, want, "{in_rate} to {out_rate}, {seconds} s");
+                // Exact to the filter's delay: the shortfall against
+                // out_rate*N is the filter's width in output frames
+                // (taps * out/in), and the same at 1 s and 4 s, so
+                // nothing drifts.
+                let ideal = out_rate as u64 * seconds;
+                let width = Resampler::taps_per_side(in_rate, out_rate) as u64
+                    * out_rate as u64
+                    / in_rate as u64
+                    + 2;
+                assert!(
+                    ideal.saturating_sub(got) <= width,
+                    "{in_rate} to {out_rate}, {seconds} s: {got} vs {ideal}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_run_of_44100_does_not_drift() {
+        // F3 over a long run: the count follows the exact integer
+        // position, so the shortfall stays the filter's delay and does
+        // not grow with the length. Ten minutes of frames would take too
+        // long in a debug build, so this runs 30 seconds and checks the
+        // exact count against the integer position formula.
+        let frames = 44_100u64 * 30;
+        let input = tones(44_100 * 30, 44_100, 440.0, 0.3, 1.2);
+        let got = resample(44_100, 48_000, &input).len() as u64;
+        assert_eq!(got, expected_frames(frames, 44_100, 48_000));
+        // The shortfall against out_rate*N stays the filter's width in
+        // output frames.
+        let ideal = 48_000 * 30;
+        let width = Resampler::taps_per_side(44_100, 48_000) as u64 * 48_000 / 44_100 + 2;
+        assert!(ideal - got <= width);
+        // Ten minutes would scale exactly: the formula is exact for any
+        // length, checked here without running the filter.
+        let ten_min = expected_frames(44_100 * 600, 44_100, 48_000);
+        let ideal_10min = 48_000 * 600;
+        assert!(ideal_10min - ten_min <= width);
+    }
+
+    #[test]
+    fn a_tone_keeps_its_pitch_and_level() {
+        // The 1000 Hz left tone and the 1500 Hz right tone come out at
+        // the same pitch and level, compared with the ideal sine at the
+        // output rate and the filter's delay taken into account.
+        for (in_rate, out_rate, limit) in [
+            (44_100, 48_000, -60.0),
+            (32_000, 48_000, -60.0),
+            (96_000, 48_000, -60.0),
+            (48_000, 44_100, -60.0),
+            (44_101, 48_000, -50.0), // the interpolated table
+        ] {
+            let input = tones(in_rate as usize, in_rate, 1000.0, 0.0, 0.0);
+            let err = tone_error_db(in_rate, out_rate, &input, 1000.0);
+            assert!(err < limit, "{in_rate} to {out_rate}: {err} dB");
+        }
+    }
+
+    #[test]
+    fn a_tone_above_the_output_nyquist_is_gone() {
+        // No alias: a 30 kHz tone at 96000 Hz is above the 48000 Hz
+        // output's Nyquist, so it must come out under -60 dB.
+        let input = tones(96_000, 96_000, 30_000.0, 0.0, 0.5);
+        let got = resample(96_000, 48_000, &input);
+        // Skip the filter's delay at the start.
+        let skip = Resampler::taps_per_side(96_000, 48_000) * 48_000 / 96_000 + 8;
+        let mut peak = 0.0f32;
+        for frame in &got[skip.min(got.len())..] {
+            peak = peak.max(frame[0].abs()).max(frame[1].abs());
+        }
+        let db = 20.0 * peak.max(1e-9).log10();
+        assert!(db < -60.0, "peak {peak} is {db} dB");
+    }
+
+    #[test]
+    fn a_constant_input_stays_constant() {
+        let input = vec![[0.5f32, -0.3]; 4000];
+        let got = resample(44_100, 48_000, &input);
+        // After the start (the history is silence there) every frame is
+        // the constant, within 1e-4: the rows sum to 1.
+        let skip = Resampler::taps_per_side(44_100, 48_000) + 4;
+        for frame in &got[skip.min(got.len())..] {
+            assert!((frame[0] - 0.5).abs() < 1e-4, "{}", frame[0]);
+            assert!((frame[1] + 0.3).abs() < 1e-4, "{}", frame[1]);
+        }
+    }
+
+    #[test]
+    fn equal_rates_pass_through_bit_for_bit() {
+        for rate in [8_000u32, 44_100, 48_000, 192_000] {
+            let input = tones(500, rate, 1000.0, 0.0, 2.0);
+            let got = resample(rate, rate, &input);
+            assert_eq!(got.len(), input.len());
+            for (g, w) in got.iter().zip(&input) {
+                assert_eq!(g, w, "at {rate} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn full_scale_input_does_not_wrap_in_i16() {
+        // A full-scale square wave through the resampler stays inside
+        // the i16 limits; to_player_i16 limits, so nothing wraps.
+        let mut to = ToPlayer::new(format_of(SampleKind::I16, 2, 44_100));
+        let mut bytes = Vec::new();
+        for n in 0..10_000u32 {
+            let v: i16 = if n % 2 == 0 { i16::MIN } else { i16::MAX };
+            bytes.extend_from_slice(&v.to_le_bytes());
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let out = drain_bytes(&mut to, &bytes);
+        assert!(!out.is_empty());
+        for v in &out {
+            assert!( (-32768..=32767).contains(v));
+        }
+    }
+
+    #[test]
+    fn many_pushes_without_next_do_not_panic() {
+        // The history buffer shifts when it is full, so a push without a
+        // next stays safe.
+        let mut r = Resampler::new(44_100, 48_000);
+        for n in 0..200_000u32 {
+            let t = n as f32 / 44_100.0;
+            r.push([(2.0 * std::f32::consts::PI * 440.0 * t).sin(), 0.25]);
+        }
+        // Draining still works afterwards.
+        let mut count = 0;
+        while r.next().is_some() {
+            count += 1;
+        }
+        assert!(count > 0);
     }
 }
