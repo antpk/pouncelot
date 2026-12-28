@@ -1,7 +1,7 @@
 //! Draws egui content into an offscreen texture and reads the pixels back.
 //!
 //! Shared by `tests/overlay_gpu_render.rs` and the picture tests inside the
-//! crate (`snapshot_tests.rs`), so that all pictures are made the same way and
+//! crate (`settings_snapshot_tests.rs`, `yuv_shader_tests.rs`), so that all pictures are made the same way and
 //! can be compared before and after an update of the drawing libraries.
 #![allow(dead_code)] // each of the two uses its own part
 
@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 /// The colour behind everything, in place of a video picture.
 pub const BG: [u8; 4] = [40, 60, 90, 255];
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// What to draw, and the input for it.
 pub struct Shot<'a> {
@@ -57,23 +59,10 @@ pub fn click(pos: egui::Pos2, pass: usize) -> Vec<egui::Event> {
 /// Runs `ui` for every pass of `shot` and returns tightly packed RGBA rows.
 pub fn draw(device: &wgpu::Device, queue: &wgpu::Queue, shot: &Shot, ui: &mut dyn FnMut(&egui::Context)) -> Vec<u8> {
     let [w, h] = shot.size;
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("overlay-test-target"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
     let ctx = egui::Context::default();
     let screen_rect =
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32 / shot.scale, h as f32 / shot.scale));
-    let mut renderer = egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
+    let mut renderer = egui_wgpu::Renderer::new(device, FORMAT, egui_wgpu::RendererOptions::default());
     let mut last = None;
     for pass in 0..shot.passes {
         let mut raw = egui::RawInput {
@@ -96,6 +85,33 @@ pub fn draw(device: &wgpu::Device, queue: &wgpu::Queue, shot: &Shot, ui: &mut dy
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     let mut cmds = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
+    cmds.push(encoder.finish());
+    render_and_read(device, queue, shot.size, cmds, &mut |pass| renderer.render(pass, &jobs, &screen))
+}
+
+/// Submits `before`, lets `render` draw over the background colour and returns
+/// tightly packed RGBA rows.
+pub fn render_and_read(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    size: [u32; 2],
+    before: Vec<wgpu::CommandBuffer>,
+    render: &mut dyn FnMut(&mut wgpu::RenderPass<'static>),
+) -> Vec<u8> {
+    let [w, h] = size;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("overlay-test-target"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("overlay-test-pass"),
@@ -119,7 +135,7 @@ pub fn draw(device: &wgpu::Device, queue: &wgpu::Queue, shot: &Shot, ui: &mut dy
             multiview_mask: None,
         });
         let mut pass = pass.forget_lifetime();
-        renderer.render(&mut pass, &jobs, &screen);
+        render(&mut pass);
     }
     let bytes_per_row = w * 4; // a multiple of 256, see `Shot::size`
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -141,8 +157,7 @@ pub fn draw(device: &wgpu::Device, queue: &wgpu::Queue, shot: &Shot, ui: &mut dy
         },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
-    cmds.push(encoder.finish());
-    queue.submit(cmds);
+    queue.submit(before.into_iter().chain([encoder.finish()]));
     let slice = staging.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     let _ = device.poll(wgpu::PollType::wait_indefinitely());

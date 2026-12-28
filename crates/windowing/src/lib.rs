@@ -2,6 +2,9 @@
 ///
 /// Provides a decorationless window system backed by winit with wgpu GPU rendering.
 
+#[cfg(test)]
+#[path = "../tests/support/draw.rs"]
+mod draw_support;
 #[path = "settings/config.rs"]
 pub mod config;
 #[path = "window/window.rs"]

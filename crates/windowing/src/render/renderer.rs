@@ -1486,6 +1486,10 @@ impl Renderer {
 }
 
 #[cfg(test)]
+#[path = "yuv_shader_tests.rs"]
+mod yuv_shader_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

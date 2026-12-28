@@ -56,7 +56,7 @@ impl CertificateCheck {
         });
     }
 
-    fn ask_with(
+    pub(crate) fn ask_with(
         &mut self,
         source: usize,
         host: &str,

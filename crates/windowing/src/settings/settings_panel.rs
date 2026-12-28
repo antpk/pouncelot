@@ -2341,6 +2341,10 @@ pub fn egui_key(code: KeyCode) -> Option<egui::Key> {
 }
 
 #[cfg(test)]
+#[path = "settings_snapshot_tests.rs"]
+mod snapshot_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::input::{parse_key_name, Modifier};
@@ -2497,7 +2501,7 @@ mod tests {
 
     // ---- save flow ----
 
-    fn config_abc() -> AppConfig {
+    pub(super) fn config_abc() -> AppConfig {
         let mut cfg = AppConfig::default();
         cfg.devices = vec![
             pouncelot_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
@@ -2507,7 +2511,7 @@ mod tests {
         cfg
     }
 
-    fn opened_abc() -> SettingsPanel {
+    pub(super) fn opened_abc() -> SettingsPanel {
         let mut panel = SettingsPanel::default();
         panel.open(&config_abc(), Section::Sources);
         panel
@@ -3286,7 +3290,7 @@ mod tests {
     }
 
     /// The Incus tab over one VM, `app` on `lab`, already listed.
-    fn incus_tab(panel: &mut SettingsPanel) {
+    pub(super) fn incus_tab(panel: &mut SettingsPanel) {
         use incus_client::api::{Vm, VmState};
         use incus_client::files::{Access, Remote};
         panel.incus = IncusPicker::with_lister(std::sync::Arc::new(|| {
@@ -3313,7 +3317,7 @@ mod tests {
         }
     }
 
-    fn select_app() -> AddChooserAction {
+    pub(super) fn select_app() -> AddChooserAction {
         AddChooserAction::SelectVm("lab".into(), "default".into(), "app".into())
     }
 
