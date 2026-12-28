@@ -48,6 +48,8 @@ pub mod audio;
 pub mod sound_lookup;
 #[cfg(feature = "audio")]
 pub mod sound_convert;
+#[cfg(feature = "audio")]
+pub mod sound_feed;
 
 pub use config::PipelineConfig;
 

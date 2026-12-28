@@ -21,6 +21,7 @@
 
 use core_pipeline::audio::RingBuffer;
 use core_pipeline::sound_convert::{FromPlayer, SampleKind, SoundFormat, ToPlayer};
+use core_pipeline::sound_feed::SoundFeed;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -247,6 +248,47 @@ fn fill_from_the_ring_allocates_nothing() {
         allocations(),
         0,
         "FromPlayer::fill out of the ring must allocate nothing"
+    );
+}
+
+/// Task D1 (row W3): the feed's `write` allocates nothing — the source's
+/// thread converts there, and after the converter is made in `start`
+/// neither a whole push nor one that ends in the middle of a sample
+/// allocates.
+#[test]
+fn sound_feed_write_allocates_nothing() {
+    let feed = SoundFeed::new();
+    feed.start(
+        SoundFormat::new(SampleKind::I16, 2, 48_000).expect("the format is valid"),
+    );
+
+    // Warm-up, unmeasured: the first pushes walk the converter's paths.
+    let warm = vec![0u8; 512];
+    feed.write(&warm);
+    feed.write(&warm[..3]); // ends in the middle of a sample
+    feed.write(&warm[3..]);
+    feed.ring_buffer().clear();
+
+    // Blocks of many lengths, including ones that end mid-frame.
+    let stream: Vec<u8> = (0..4_096i32)
+        .flat_map(|i| ((i * 37 + 11) as i16).to_le_bytes())
+        .collect();
+    let lengths = [1usize, 2, 3, 7, 16, 63, 256, 511, 512, 513, 1_024, 4_096];
+
+    reset_allocations();
+    let mut offset = 0;
+    for &len in &lengths {
+        feed.write(&stream[offset..(offset + len).min(stream.len())]);
+        offset += len;
+        if offset >= stream.len() {
+            break;
+        }
+    }
+    assert_eq!(
+        allocations(),
+        0,
+        "SoundFeed::write must allocate nothing, got {}",
+        allocations()
     );
 }
 
