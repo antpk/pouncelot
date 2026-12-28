@@ -1,0 +1,130 @@
+//! Pictures of the overlay's and the welcome screen's rarer states, for a
+//! comparison before and after an update of the drawing libraries. See
+//! `overlay_gpu_render.rs` for the common ones. Every picture must come out
+//! the same twice.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use pouncelot_config::Edge;
+use windowing::network_status::StatusTone;
+use windowing::overlay::ErrorState;
+use windowing::welcome::{WelcomeRemote, WelcomeRemoteKind, WelcomeScreen};
+use windowing::{NetworkFeedStatus as Status, Overlay};
+
+#[path = "support/draw.rs"]
+mod support;
+use support::{gpu, snapshot, Shot};
+
+const SMALL: [u32; 2] = [1280, 720];
+
+fn overlay() -> Overlay {
+    let mut overlay = Overlay::default();
+    overlay.set_feed("Office", Some("VNC"));
+    overlay.set_settings_key_hint("F12");
+    overlay
+}
+
+#[test]
+fn overlay_states() {
+    let Some(gpu) = gpu() else { return };
+    let states: [(&str, fn(&mut Overlay)); 9] = [
+        ("error-disconnected", |o| o.set_error_state(ErrorState::Disconnected)),
+        ("error-reconnecting", |o| o.set_error_state(ErrorState::Reconnecting)),
+        ("instability", |o| o.set_instability(true)),
+        ("notice", |o| o.show_notice("Screenshot saved")),
+        ("no-sources", |o| o.set_no_sources(true)),
+        ("quit-hint", |o| o.show_quit_hint("Q")),
+        ("picture-stopped", |o| o.set_picture_stopped(true)),
+        ("bar-pinned", |o| o.set_bar_pinned(true)),
+        ("osd", |o| {
+            o.update_osd_info("Office", 1920, 1080, false);
+            o.show_osd();
+        }),
+    ];
+    for (name, set) in states {
+        let mut overlay = overlay();
+        set(&mut overlay);
+        let edges = HashSet::new();
+        picture(&gpu, name, &overlay, &edges);
+    }
+    let edges = HashSet::from([Edge::Left, Edge::Top]);
+    picture(&gpu, "active-edges", &overlay(), &edges);
+}
+
+fn picture(gpu: &(wgpu::Device, wgpu::Queue), name: &str, overlay: &Overlay, edges: &HashSet<Edge>) {
+    let shot = Shot { size: SMALL, ..Default::default() };
+    let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(SMALL[0] as f32, SMALL[1] as f32));
+    snapshot(gpu, name, &shot, &mut |ctx| {
+        let _ = overlay.render(ctx);
+        overlay.render_active_edges(ctx, whole, edges);
+    });
+}
+
+#[test]
+fn network_states() {
+    let Some(gpu) = gpu() else { return };
+    let message = |tone, request: Option<&str>| Status::Message {
+        text: "The machine is locked".to_string(),
+        tone,
+        request: request.map(str::to_string),
+    };
+    let states = [
+        ("not-paired", Status::NotPaired { host: "game.example".to_string() }),
+        ("unreachable", Status::HostUnreachable),
+        ("login-refused", Status::LoginRefused),
+        ("no-password-login", Status::PasswordLoginUnavailable { apple: false }),
+        ("apple-login", Status::PasswordLoginUnavailable { apple: true }),
+        ("certificate", Status::CertificateNotTrusted),
+        ("encryption", Status::EncryptionRequired),
+        ("screen-busy", Status::ScreenBusy),
+        ("no-picture", Status::NoPicture),
+        ("vm-stopped", Status::VmStopped),
+        ("vm-paused", Status::VmPaused),
+        ("console-in-use", Status::ConsoleInUse),
+        ("console-closing", Status::ConsoleKeepsClosing),
+        ("vm-not-found", Status::VmNotFound),
+        ("incus-refused", Status::IncusRefused),
+        ("message-failed", message(StatusTone::Failed, None)),
+        ("message-request", message(StatusTone::NeedsUser, Some("Unlock the machine, then press F2"))),
+    ];
+    for (name, status) in states {
+        let mut overlay = overlay();
+        overlay.set_network_status(Some(status));
+        // Past the fading in.
+        overlay.backdate_network_animations(Duration::from_secs(10));
+        picture(&gpu, &format!("status-{name}"), &overlay, &HashSet::new());
+    }
+}
+
+#[test]
+fn welcome_states() {
+    let Some(gpu) = gpu() else { return };
+    let remote = |kind, port| WelcomeRemote { kind, host: "office.example".to_string(), port };
+    let states: [(&str, Option<WelcomeRemote>, bool); 4] = [
+        ("empty", None, false),
+        ("spice", Some(remote(WelcomeRemoteKind::Spice, 5900)), false),
+        ("rdp", Some(remote(WelcomeRemoteKind::Rdp, 3389)), false),
+        ("saving", Some(remote(WelcomeRemoteKind::Vnc, 5900)), true),
+    ];
+    for (name, remote, saving) in states {
+        let mut welcome = WelcomeScreen::default();
+        welcome.open();
+        // The search for capture cards ends with this computer's own cards.
+        while welcome.is_loading() {
+            welcome.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        welcome.rows.clear();
+        if let Some(remote) = remote {
+            welcome.set_remote_kind(remote.kind);
+            welcome.remotes = vec![remote];
+        }
+        if saving {
+            welcome.set_saving();
+        }
+        snapshot(&gpu, &format!("welcome-{name}"), &Shot::default(), &mut |ctx| {
+            let _ = welcome.render(ctx);
+        });
+    }
+}

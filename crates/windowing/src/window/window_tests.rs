@@ -3165,7 +3165,7 @@ fn masked_password_field_copies_nothing() {
     // route_panel_key does for Ctrl+C) — egui's copy_if_not_password
     // guard. The plain field next to it does copy, proving the event
     // reaches the widget.
-    let ctx = egui::Context::default();
+    let ctx = crate::egui_look::new_context();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(400.0, 160.0));
     let mut plain = "plain-text".to_string();
     let mut masked = "hunter2".to_string();
@@ -3183,13 +3183,13 @@ fn masked_password_field_copies_nothing() {
                 events: $events,
                 ..Default::default()
             };
-            ctx.run_ui(raw, |ui| {
-                egui::CentralPanel::default().show(ui.ctx(), |ui| {
+            crate::egui_look::run_frame(&ctx, raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let r1 = egui::TextEdit::singleline(&mut plain)
-                        .id(egui::Id::new("plain"))
+                        .id(egui::Id::unique("plain"))
                         .show(ui);
                     let r2 = egui::TextEdit::singleline(&mut masked)
-                        .id(egui::Id::new("masked"))
+                        .id(egui::Id::unique("masked"))
                         .password(true)
                         .show(ui);
                     rects = (r1.response.rect, r2.response.rect);
@@ -4575,7 +4575,7 @@ fn fullscreen_key_works_only_with_nothing_in_the_way() {
     let mut app = app_with_bar();
     let mut text = String::new();
     for _ in 0..2 {
-        let _ = app.egui_ctx.clone().run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::egui_look::run_frame(&app.egui_ctx.clone(), egui::RawInput::default(), |ui| {
             ui.text_edit_singleline(&mut text).request_focus();
         });
     }
@@ -4709,7 +4709,7 @@ fn clicks(wm: &mut WindowManager, ctx: &egui::Context, time: f64) -> (bool, bool
         ..Default::default()
     };
     let mut seen = (false, false);
-    let _ = ctx.run_ui(raw, |ui| {
+    let _ = crate::egui_look::run_frame(&ctx, raw, |ui| {
         seen = ui.ctx().input(|i| {
             (i.pointer.primary_clicked(), i.pointer.button_double_clicked(egui::PointerButton::Primary))
         });
@@ -4725,7 +4725,7 @@ fn button(wm: &mut WindowManager, pressed: bool, pos: egui::Pos2) {
 #[test]
 fn releases_after_stopping_control_with_both_buttons_are_no_click() {
     let quit = egui::pos2(950.0, 30.0);
-    let ctx = egui::Context::default();
+    let ctx = crate::egui_look::new_context();
     let mut wm = app_with_bar().wm;
     // A click before control, so egui knows the place.
     button(&mut wm, true, quit);
@@ -4770,7 +4770,7 @@ fn no_drag_with_the_right_button_down_and_a_drag_ends_the_mouse_hold() {
 
 #[test]
 fn losing_focus_forgets_a_press_on_the_bar() {
-    let ctx = egui::Context::default();
+    let ctx = crate::egui_look::new_context();
     let mut wm = app_with_bar().wm;
     wm.set_focused(true);
     button(&mut wm, true, EMPTY);
@@ -4827,7 +4827,7 @@ fn only_a_second_click_on_control_is_swallowed() {
 
 #[test]
 fn losing_focus_forgets_a_press_anywhere() {
-    let ctx = egui::Context::default();
+    let ctx = crate::egui_look::new_context();
     let mut wm = app_with_bar().wm;
     wm.set_focused(true);
     let quit = egui::pos2(950.0, 30.0);
@@ -4841,7 +4841,7 @@ fn losing_focus_forgets_a_press_anywhere() {
 
 #[test]
 fn a_drag_is_no_click_and_the_next_clicks_work() {
-    let ctx = egui::Context::default();
+    let ctx = crate::egui_look::new_context();
     for late_release in [false, true] {
         let mut wm = app_with_bar().wm;
         let start = if late_release { 100.0 } else { 0.0 };

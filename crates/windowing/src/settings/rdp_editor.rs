@@ -95,10 +95,10 @@ fn render_connection(ui: &mut egui::Ui, s: f32, rdp: &mut RdpConfig) -> bool {
     let label = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).size(20.0 * s));
     let text_field = |ui: &mut egui::Ui, id: &str, value: &mut String, hint: &str| {
         let field = egui::TextEdit::singleline(value)
-            .id(egui::Id::new(id))
+            .id(egui::Id::unique(id))
             .hint_text(hint)
             .desired_width(380.0 * s);
-        ui.add(field).changed()
+        ui.add(crate::egui_look::text_field(field)).changed()
     };
     egui::Grid::new("rdp-editor-host").num_columns(2).spacing([12.0 * s, 6.0 * s]).show(ui, |ui| {
         label(ui, "Host");

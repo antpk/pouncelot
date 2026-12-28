@@ -371,7 +371,7 @@ pub(crate) fn host_problem_row(ui: &mut egui::Ui, s: f32, host: &str, field: &st
     if pouncelot_config::host_check::host_problem(host).is_none() {
         return;
     }
-    let typing = ui.memory(|m| m.has_focus(egui::Id::new(field)));
+    let typing = ui.memory(|m| m.has_focus(egui::Id::unique(field)));
     ui.label("");
     host_problem_line(ui, s, host, typing);
     ui.end_row();
@@ -388,7 +388,7 @@ pub(crate) fn apply_form_style(ui: &mut egui::Ui, s: f32) {
 /// A drop-down list whose opened list is as large as the form around it.
 /// egui draws that list in a layer of its own with its small default style,
 /// so every drop-down must be made here.
-pub(crate) fn combo_box(id: &str, s: f32) -> egui::ComboBox {
+pub(crate) fn combo_box(id: &str, s: f32) -> egui::ComboBox<'_> {
     egui::ComboBox::from_id_salt(id).height(420.0 * s).popup_style(egui::style::StyleModifier::new(
         move |style: &mut egui::Style| {
             form_style(style, s);
@@ -449,7 +449,9 @@ fn section(
             ui.style_mut().override_font_id = Some(FontId::proportional(21.0 * s));
             apply_form_style(ui, s);
             // Always-visible scrollbar: long sections must not look clipped.
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            // `solid()` alone would let a trackpad pull the page past its end.
+            let kinetic = ui.spacing().scroll.kinetic;
+            ui.spacing_mut().scroll = egui::style::ScrollStyle { kinetic, ..egui::style::ScrollStyle::solid() };
             for e in errors {
                 error_line(ui, s, &format!("{}: {}", e.path, e.message));
             }
@@ -507,10 +509,12 @@ fn drag<N: egui::emath::Numeric>(
 fn optional_text_edit(ui: &mut egui::Ui, s: f32, slot: &mut Option<String>, hint: &str) -> bool {
     let mut buf = slot.clone().unwrap_or_default();
     let response = ui.add(
-        egui::TextEdit::singleline(&mut buf)
-            .hint_text(hint)
-            .font(FontId::proportional(21.0 * s))
-            .desired_width(380.0 * s),
+        crate::egui_look::text_field(
+            egui::TextEdit::singleline(&mut buf)
+                .hint_text(hint)
+                .font(FontId::proportional(21.0 * s))
+                .desired_width(380.0 * s),
+        ),
     );
     response.changed() && set_optional_text(slot, &buf)
 }
@@ -574,11 +578,13 @@ pub fn render_display(
             ui.end_row();
             ui.label(text(s, "Screenshot directory"));
             let response = ui.add(
-                egui::TextEdit::singleline(screenshot_buf)
-                    .id(egui::Id::new("settings-screenshot-dir"))
-                    .hint_text(if cfg!(target_os = "linux") { "empty = /tmp" } else { "empty = temp folder" })
-                    .font(FontId::proportional(21.0 * s))
-                    .desired_width(380.0 * s),
+                crate::egui_look::text_field(
+                    egui::TextEdit::singleline(screenshot_buf)
+                        .id(egui::Id::unique("settings-screenshot-dir"))
+                        .hint_text(if cfg!(target_os = "linux") { "empty = /tmp" } else { "empty = temp folder" })
+                        .font(FontId::proportional(21.0 * s))
+                        .desired_width(380.0 * s),
+                ),
             );
             if response.changed() {
                 c |= set_optional_text(&mut w.screenshot_directory, screenshot_buf.trim());
@@ -758,10 +764,12 @@ pub fn render_input(
                 c |= drag(ui, &mut p.duration_ms, 50..=5000, " ms");
                 c |= ui
                     .add(
-                        egui::TextEdit::singleline(&mut p.color)
-                            .hint_text("colour")
-                            .font(FontId::proportional(21.0 * s))
-                            .desired_width(110.0 * s),
+                        crate::egui_look::text_field(
+                            egui::TextEdit::singleline(&mut p.color)
+                                .hint_text("colour")
+                                .font(FontId::proportional(21.0 * s))
+                                .desired_width(110.0 * s),
+                        ),
                     )
                     .changed();
             });
@@ -1022,9 +1030,9 @@ mod tests {
 
     #[test]
     fn apply_form_style_scales_widget_chrome() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let ctx = crate::egui_look::new_context();
+        let _ = crate::egui_look::run_frame(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 apply_form_style(ui, 2.0);
                 assert_eq!(ui.spacing().icon_width, 44.0);
                 assert_eq!(ui.spacing().interact_size.y, 64.0);
@@ -1039,11 +1047,11 @@ mod tests {
     /// Run `f` for one frame inside a bare egui Ui; no input, so any change
     /// reported would be a false positive.
     fn run_ui(f: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let mut changed = true;
         let mut f = Some(f);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = crate::egui_look::run_frame(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 if let Some(f) = f.take() {
                     changed = f(ui);
                 }

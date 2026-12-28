@@ -2828,10 +2828,7 @@ struct WindowAppHandler {
 
 impl WindowAppHandler {
     fn new(wm: WindowManager) -> Self {
-        let egui_ctx = egui::Context::default();
-        // CRITICAL FIX (research 2026-07-04): Context::default() has zero fonts.
-        // Registering system fonts enables all egui text rendering (overlay.rs).
-        egui_ctx.set_fonts(egui::FontDefinitions::default());
+        let egui_ctx = crate::egui_look::new_context();
 
         Self {
             wm,
@@ -2942,6 +2939,8 @@ impl WindowAppHandler {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
+            // Plain sRGB for our 8-bit formats; never a wide or HDR space.
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
             present_mode,
@@ -3052,7 +3051,7 @@ impl WindowAppHandler {
             // Acquire surface texture ONCE per frame - must present before next acquire.
             // Every failure mode gets an explicit recovery path: a swallowed
             // Outdated/Lost used to freeze video until the user manually resized.
-            // (wgpu 29 has no OutOfMemory variant; the closest recovery for a
+            // (wgpu 30 has no OutOfMemory variant; the closest recovery for a
             // surface in trouble is reconfigure + redraw below.)
             let mut reconfigure_after_present = false;
             let surface_texture = match renderer.surface.acquire() {
@@ -3121,8 +3120,7 @@ impl WindowAppHandler {
                     egui_wgpu::RendererOptions::default(),
                 ));
                 self.egui_renderer_format = Some(surface_format);
-                self.egui_ctx = egui::Context::default();
-                self.egui_ctx.set_fonts(egui::FontDefinitions::default());
+                self.egui_ctx = crate::egui_look::new_context();
             }
 
             {
@@ -3168,7 +3166,7 @@ impl WindowAppHandler {
                     .map_or(self.last_overlay_generation, |o| o.state_generation());
 
                 let mut bar_hits = BarHits::default();
-                let full_output = self.egui_ctx.run_ui(raw_input, |ctx| {
+                let mut full_output = self.egui_ctx.run_ui(raw_input, |ctx| {
                     if let Some(ref overlay) = self.wm.overlay {
                         bar_hits = overlay.render(ctx);
                         // Edge zone indicators (cyan lines) are drawn in the same
@@ -3202,7 +3200,7 @@ impl WindowAppHandler {
                         if let Some((mx, my)) = self.wm.last_mouse_pos {
                             let painter = ctx.layer_painter(egui::LayerId::new(
                                 egui::Order::Tooltip,
-                                egui::Id::new("cursor-dot"),
+                                egui::Id::unique("cursor-dot"),
                             ));
                             self.wm.cursor_dot.paint(
                                 &painter,
@@ -3337,8 +3335,10 @@ impl WindowAppHandler {
                     let jobs = self.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
                     if let Some(ref mut egui_renderer) = self.egui_renderer {
                         // Upload any new/changed font or image textures.
-                        for (id, delta) in &full_output.textures_delta.set {
-                            egui_renderer.update_texture(&renderer.device, &renderer.queue, *id, delta);
+                        for (id, deltas) in &full_output.textures_delta.set {
+                            for delta in deltas {
+                                egui_renderer.update_texture(&renderer.device, &renderer.queue, *id, delta);
+                            }
                         }
                         // Buffer/uniform updates produce command buffers that must be
                         // submitted BEFORE the main encoder (whose render pass below
@@ -3398,8 +3398,11 @@ impl WindowAppHandler {
                         egui_renderer.free_texture(id);
                     }
                 }
+                // All of it is applied. egui's debug builds panic when texture
+                // changes are dropped without this.
+                full_output.textures_delta.clear();
 
-                renderer.surface.present(surface_texture);
+                renderer.surface.present(&renderer.queue, surface_texture);
                 let submit_elapsed = t_submit.elapsed();
 
                 // One place owns the overlay liveness/generation bookkeeping
@@ -4461,6 +4464,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     unit,
                     delta,
                     phase: egui::TouchPhase::Move,
+                    // winit does not say whether it was a wheel or a trackpad.
+                    source: egui::MouseWheelSource::Unknown,
                     modifiers: egui::Modifiers::default(),
                 });
                 self.frame_dirty = true;

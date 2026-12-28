@@ -414,7 +414,7 @@ impl WelcomeScreen {
         let viewport = ctx.content_rect();
 
         // Dim everything behind the modal; click_and_drag swallows input.
-        let backdrop = egui::Area::new(egui::Id::new("welcome-backdrop"))
+        let backdrop = egui::Area::new(egui::Id::unique("welcome-backdrop"))
             .order(Order::Foreground)
             .fixed_pos(viewport.min)
             .show(ctx, |ui| {
@@ -426,14 +426,14 @@ impl WelcomeScreen {
         // dim. Put the panel back on top.
         let backdrop_layer = backdrop.response.layer_id;
         if ctx.memory(|m| m.areas().top_layer_id(Order::Foreground)) == Some(backdrop_layer) {
-            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("welcome-panel")));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::unique("welcome-panel")));
         }
 
         if std::mem::take(&mut self.raise_pending) {
-            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("welcome-backdrop")));
-            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("welcome-panel")));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::unique("welcome-backdrop")));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::unique("welcome-panel")));
         }
-        egui::Area::new(egui::Id::new("welcome-panel"))
+        egui::Area::new(egui::Id::unique("welcome-panel"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -530,9 +530,11 @@ impl WelcomeScreen {
                             ui.painter().circle_filled(rect.center(), 5.0, dot);
                             ui.add_space(4.0);
                             ui.add(
-                                egui::TextEdit::singleline(&mut row.name)
-                                    .hint_text("source name")
-                                    .desired_width(260.0),
+                                crate::egui_look::text_field(
+                                    egui::TextEdit::singleline(&mut row.name)
+                                        .hint_text("source name")
+                                        .desired_width(260.0),
+                                ),
                             );
                             let tail = row.by_id.rsplit('/').next().unwrap_or(row.by_id.as_str());
                             ui.label(RichText::new(tail).weak().monospace());
@@ -562,10 +564,12 @@ impl WelcomeScreen {
                     }
                 });
             ui.add(
-                egui::TextEdit::singleline(&mut self.host_buf)
-                    .id(egui::Id::new(HOST_FIELD))
-                    .hint_text("host or IP")
-                    .desired_width(300.0),
+                crate::egui_look::text_field(
+                    egui::TextEdit::singleline(&mut self.host_buf)
+                        .id(egui::Id::unique(HOST_FIELD))
+                        .hint_text("host or IP")
+                        .desired_width(300.0),
+                ),
             );
             let (min, max) = port_range_for(self.remote_kind);
             ui.add(egui::DragValue::new(&mut self.port_buf).range(min..=max));
@@ -573,7 +577,7 @@ impl WelcomeScreen {
                 self.add_remote();
             }
         });
-        let typing = ui.memory(|m| m.has_focus(egui::Id::new(HOST_FIELD)));
+        let typing = ui.memory(|m| m.has_focus(egui::Id::unique(HOST_FIELD)));
         crate::settings_sections::host_problem_line(ui, 1.0, &self.host_buf, typing);
         let mut remove_index = None;
         for (index, remote) in self.remotes.iter().enumerate() {
@@ -894,13 +898,13 @@ mod tests {
     #[test]
     fn embedded_icon_decodes_to_128x128() {
         let image = decode_icon().expect("the embedded icon must decode");
-        assert_eq!(image.size, [128, 128]);
-        assert_eq!(image.pixels.len(), 128 * 128);
+        assert_eq!(image.resolution(), [128, 128]);
+        assert_eq!(image.pixels().len(), 128 * 128);
     }
 
     #[test]
     fn render_open_screen_does_not_panic() {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let mut screen = WelcomeScreen::default();
         screen.open();
         screen.sync_rows(&[candidate("/dev/v4l/by-id/aaaa", "Card A", true)]);
@@ -917,10 +921,10 @@ mod tests {
         screen.host_buf = "192..168.1.20".to_string();
         assert!(!screen.add_remote(), "a mistyped address is not added");
         // The first frame only measures the screen and paints nothing.
-        let _ = ctx.run_ui(input.clone(), |ui| {
+        let _ = crate::egui_look::run_frame(&ctx, input.clone(), |ui| {
             let _ = screen.render(ui.ctx());
         });
-        let output = ctx.run_ui(input, |ui| {
+        let output = crate::egui_look::run_frame(&ctx, input, |ui| {
             action = screen.render(ui.ctx());
         });
         let texts = crate::settings_sections::painted_texts(&output);
@@ -933,7 +937,7 @@ mod tests {
         // Closed screen renders nothing and stays None.
         screen.close();
         let mut action = WelcomeAction::Start;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::egui_look::run_frame(&ctx, egui::RawInput::default(), |ui| {
             action = screen.render(ui.ctx());
         });
         assert_eq!(action, WelcomeAction::None);

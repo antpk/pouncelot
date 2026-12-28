@@ -841,7 +841,7 @@ pub fn render_list(
     };
 
     let mut clicked = None;
-    egui::Area::new(egui::Id::new(id))
+    egui::Area::new(egui::Id::unique(id))
         .order(Order::Foreground)
         .pivot(pivot)
         .fixed_pos(Pos2::new(x, top))
@@ -1636,7 +1636,7 @@ mod tests {
     /// Runs the list headlessly, with `events` delivered on the last pass, and
     /// returns what was clicked.
     fn click_at(menu: &mut ListMenu, sections: &[ListSection], pos: Pos2) -> Option<ListClick> {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let button = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -1656,7 +1656,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ui| {
+            let _ = crate::egui_look::run_frame(&ctx, raw, |ui| {
                 if let Some(row) = menu.render(ui.ctx(), sections) {
                     clicked = Some(row);
                 }
@@ -1720,7 +1720,7 @@ mod tests {
                 _ => {}
             }
         }
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let mut texts = Vec::new();
         for pass in 0..3 {
             let raw = egui::RawInput {
@@ -1728,7 +1728,7 @@ mod tests {
                 time: Some(pass as f64 * 0.1),
                 ..Default::default()
             };
-            let output = ctx.run_ui(raw, |ui| {
+            let output = crate::egui_look::run_frame(&ctx, raw, |ui| {
                 let _ = render_list(ui.ctx(), kind, sections, 0, false, None);
             });
             texts.clear();

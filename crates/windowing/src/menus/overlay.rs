@@ -1255,7 +1255,7 @@ impl Overlay {
         // (settings panel, welcome page, lists) in `Order::Foreground`;
         // egui paints non-Area layers after every Area of the same Order, so
         // a `Foreground` layer would cover an open panel.
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("overlay")));
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("overlay")));
         self.render_not_live_dim(&p, viewport);
         // One text at a time in the middle: the countdown, then the
         // transient notice, then everything that stays.
@@ -1475,7 +1475,7 @@ impl Overlay {
         let Some((text, ..)) = self.notice.as_ref() else {
             return;
         };
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("overlay-notice")));
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("overlay-notice")));
         let s = ui_scale(viewport);
         let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
         let pad = 26.0 * s;
@@ -1488,7 +1488,7 @@ impl Overlay {
     /// Centred countdown of the hold in progress, with a bar that fills. On
     /// the notice's layer, and nearly opaque to be readable on any picture.
     fn render_countdown(&self, ctx: &egui::Context, viewport: Rect, text: &str, full: f32, color: Color32) {
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("overlay-notice")));
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("overlay-notice")));
         let s = ui_scale(viewport);
         let galley = layout_text(p.ctx(), text, FontId::proportional(35.0 * s), OVERLAY_TEXT);
         let (pad, gap, bar_height) = (26.0 * s, 16.0 * s, 10.0 * s);
@@ -1868,7 +1868,7 @@ impl Overlay {
         // `Order::Middle` with the overlay: under the egui Areas in
         // `Order::Foreground` (settings panel, welcome page, lists), so an
         // open panel is not covered by the edge zone lines.
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("edge-indicators")));
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("edge-indicators")));
         let rect = viewport;
 
         if active_edges.contains(&crate::input::Edge::Top) {
@@ -2141,13 +2141,13 @@ mod tests {
     /// A single pass must be enough: the overlay paints on a layer painter, so
     /// there is no Area sizing pass or fade-in to hide a first-frame indicator.
     fn rendered_texts(overlay: &Overlay) -> Vec<(String, Pos2, Vec2)> {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let raw_input = |time: f64| egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
             time: Some(time),
             ..Default::default()
         };
-        let output = ctx.run_ui(raw_input(0.0), |ctx| {
+        let output = crate::egui_look::run_frame(&ctx, raw_input(0.0), |ctx| {
             overlay.render(ctx.ctx());
         });
         let mut texts = Vec::new();
@@ -2224,14 +2224,14 @@ mod tests {
     /// Renders `overlay` headlessly at 1920x1080 and returns the bar geometry
     /// together with the text shapes.
     fn rendered_bar(overlay: &Overlay) -> (BarHits, Vec<(String, Pos2, Vec2)>) {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
             time: Some(0.0),
             ..Default::default()
         };
         let mut hits = BarHits::default();
-        let output = ctx.run_ui(raw, |ui| hits = overlay.render(ui.ctx()));
+        let output = crate::egui_look::run_frame(&ctx, raw, |ui| hits = overlay.render(ui.ctx()));
         let mut texts = Vec::new();
         for clipped in &output.shapes {
             collect_shape(&clipped.shape, &mut texts);
@@ -2408,13 +2408,13 @@ mod tests {
         for (w, h) in [(1280.0, 720.0), (640.0, 360.0)] {
             let mut overlay = Overlay::default();
             overlay.set_capture_problem(Some(message.to_string()));
-            let ctx = egui::Context::default();
+            let ctx = crate::egui_look::new_context();
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
                 time: Some(0.0),
                 ..Default::default()
             };
-            let out = ctx.run_ui(raw, |ui| {
+            let out = crate::egui_look::run_frame(&ctx, raw, |ui| {
                 overlay.render(ui.ctx());
             });
             let mut panels: Vec<Rect> = Vec::new();
@@ -2536,7 +2536,7 @@ mod tests {
             crate::settings_panel::Section::Display,
         );
 
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let mut shapes = Vec::new();
         for pass in 0..3 {
             // An egui Area spends its first frame measuring itself; take the
@@ -2546,7 +2546,7 @@ mod tests {
                 time: Some(pass as f64),
                 ..Default::default()
             };
-            let out = ctx.run_ui(raw, |ui| {
+            let out = crate::egui_look::run_frame(&ctx, raw, |ui| {
                 overlay.render(ui.ctx());
                 let _ = panel.render(ui.ctx());
             });
@@ -2603,9 +2603,9 @@ mod tests {
         let mut overlay = gamestream_bar();
         overlay.show_osd();
         let (_, texts) = rendered_bar(&overlay);
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let mut heights = (0.0, 0.0);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = crate::egui_look::run_frame(&ctx, egui::RawInput::default(), |ui| {
             let h = |size| layout_text(ui.ctx(), "A", FontId::proportional(size), Color32::WHITE).size().y;
             heights = (h(24.0), h(20.0));
         });
@@ -3327,13 +3327,13 @@ mod tests {
     /// Runs `overlay.render` headlessly on a 1280x720 screen and collects
     /// every circle shape (center, radius) — used to check the spinner dots.
     fn rendered_circles(overlay: &Overlay) -> Vec<(Pos2, f32)> {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let raw_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
             time: Some(0.0),
             ..Default::default()
         };
-        let output = ctx.run_ui(raw_input, |ctx| {
+        let output = crate::egui_look::run_frame(&ctx, raw_input, |ctx| {
             overlay.render(ctx.ctx());
         });
         let mut circles = Vec::new();
@@ -3442,13 +3442,13 @@ mod tests {
     /// Renders `overlay` at 1920x1080 and counts the full-screen not-live dim
     /// rectangles. The dim is the only shape painted with [`NOT_LIVE_DIM`].
     fn dim_rect_count(overlay: &Overlay) -> usize {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
             time: Some(0.0),
             ..Default::default()
         };
-        let out = ctx.run_ui(raw, |ui| {
+        let out = crate::egui_look::run_frame(&ctx, raw, |ui| {
             overlay.render(ui.ctx());
         });
         fn count(shape: &Shape) -> usize {
@@ -3488,13 +3488,13 @@ mod tests {
     /// red border is the only stroke painted with [`COLOR_ERROR`].
     fn error_dims_and_border(overlay: &Overlay) -> (usize, bool) {
         let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let raw = egui::RawInput {
             screen_rect: Some(viewport),
             time: Some(0.0),
             ..Default::default()
         };
-        let out = ctx.run_ui(raw, |ui| {
+        let out = crate::egui_look::run_frame(&ctx, raw, |ui| {
             overlay.render(ui.ctx());
         });
         fn covers(rect: Rect, viewport: Rect) -> bool {
@@ -3674,14 +3674,14 @@ mod tests {
 
     /// Like [`rendered_bar`] at any size.
     fn rendered_bar_at(overlay: &Overlay, w: f32, h: f32) -> (BarHits, Vec<(String, Pos2, Vec2)>) {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
             time: Some(0.0),
             ..Default::default()
         };
         let mut hits = BarHits::default();
-        let output = ctx.run_ui(raw, |ui| hits = overlay.render(ui.ctx()));
+        let output = crate::egui_look::run_frame(&ctx, raw, |ui| hits = overlay.render(ui.ctx()));
         let mut texts = Vec::new();
         for clipped in &output.shapes {
             collect_shape(&clipped.shape, &mut texts);

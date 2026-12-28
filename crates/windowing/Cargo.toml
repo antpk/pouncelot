@@ -7,10 +7,10 @@ description = "winit-based windowing layer for Pouncelot — decorationless, pos
 
 [dependencies]
 winit = { version = "0.30", features = ["x11", "wayland"] }
-wgpu = "29"
-egui = "0.34"
-egui-wgpu = { version = "0.34", default-features = false }
-epaint = "0.34"
+wgpu = "30"
+egui = { version = "0.38", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38", default-features = false }
+epaint = "0.38"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
@@ -49,7 +49,7 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 # mac_gl: Macs without Metal draw through the system's OpenGL. "angle" is what
 # builds wgpu's OpenGL part on a Mac; nothing of ANGLE itself is used.
 [target.'cfg(target_os = "macos")'.dependencies]
-wgpu = { version = "29", features = ["angle"] }
+wgpu = { version = "30", features = ["angle"] }
 glow = "0.17"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSOpenGL", "NSOpenGLView", "NSResponder", "NSView", "objc2-open-gl"] }

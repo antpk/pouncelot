@@ -802,7 +802,7 @@ impl SettingsPanel {
         let mut action = PanelAction::None;
 
         // Dim the video behind the modal. Sense::click swallows pointer input.
-        let backdrop = egui::Area::new(egui::Id::new("settings-backdrop"))
+        let backdrop = egui::Area::new(egui::Id::unique("settings-backdrop"))
             .order(Order::Foreground)
             .fixed_pos(viewport.min)
             .show(ctx, |ui| {
@@ -814,14 +814,14 @@ impl SettingsPanel {
         // dim. Put the panel back on top.
         let backdrop_layer = backdrop.response.layer_id;
         if ctx.memory(|m| m.areas().top_layer_id(Order::Foreground)) == Some(backdrop_layer) {
-            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel")));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::unique("settings-panel")));
         }
 
         if std::mem::take(&mut self.raise_pending) {
-            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-backdrop")));
-            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel")));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::unique("settings-backdrop")));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, egui::Id::unique("settings-panel")));
         }
-        egui::Area::new(egui::Id::new("settings-panel"))
+        egui::Area::new(egui::Id::unique("settings-panel"))
             .order(Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -1247,10 +1247,12 @@ fn render_add_address(
     egui::Grid::new((field, "form")).num_columns(2).spacing([12.0 * s, 8.0 * s]).show(ui, |ui| {
         ui.label(egui::RichText::new("Host").size(20.0 * s));
         ui.add(
-            egui::TextEdit::singleline(host)
-                .id(egui::Id::new(field))
-                .hint_text("hostname or IP address")
-                .desired_width(380.0 * s),
+            crate::egui_look::text_field(
+                egui::TextEdit::singleline(host)
+                    .id(egui::Id::unique(field))
+                    .hint_text("hostname or IP address")
+                    .desired_width(380.0 * s),
+            ),
         );
         ui.end_row();
         settings_sections::host_problem_row(ui, s, host, field);
@@ -1758,7 +1760,7 @@ impl SettingsPanel {
                     }
                     let check_hit = ui.interact(
                         check_rect.expand(6.0 * s),
-                        egui::Id::new(("settings-source-enabled", index)),
+                        egui::Id::unique(("settings-source-enabled", index)),
                         Sense::click(),
                     );
                     let response = if cut_off { response.on_hover_text(&device.name) } else { response };
@@ -1852,12 +1854,14 @@ impl SettingsPanel {
             self.sources.name_error = None;
         }
         ui.label(egui::RichText::new("Name").size(20.0 * s).color(OVERLAY_TEXT));
-        let id = egui::Id::new("settings-source-name");
+        let id = egui::Id::unique("settings-source-name");
         let response = ui.add(
-            egui::TextEdit::singleline(&mut self.sources.name_text)
-                .id(id)
-                .font(FontId::proportional(22.0 * s))
-                .desired_width(f32::INFINITY),
+            crate::egui_look::text_field(
+                egui::TextEdit::singleline(&mut self.sources.name_text)
+                    .id(id)
+                    .font(FontId::proportional(22.0 * s))
+                    .desired_width(f32::INFINITY),
+            ),
         );
         if response.changed() {
             self.sources.name_error = None;
@@ -2341,6 +2345,10 @@ pub fn egui_key(code: KeyCode) -> Option<egui::Key> {
 }
 
 #[cfg(test)]
+#[path = "settings_snapshot_tests.rs"]
+mod snapshot_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::input::{parse_key_name, Modifier};
@@ -2497,7 +2505,7 @@ mod tests {
 
     // ---- save flow ----
 
-    fn config_abc() -> AppConfig {
+    pub(super) fn config_abc() -> AppConfig {
         let mut cfg = AppConfig::default();
         cfg.devices = vec![
             pouncelot_config::ConfigDevice::with_defaults("A", "/dev/v4l/by-id/a"),
@@ -2507,7 +2515,7 @@ mod tests {
         cfg
     }
 
-    fn opened_abc() -> SettingsPanel {
+    pub(super) fn opened_abc() -> SettingsPanel {
         let mut panel = SettingsPanel::default();
         panel.open(&config_abc(), Section::Sources);
         panel
@@ -3286,7 +3294,7 @@ mod tests {
     }
 
     /// The Incus tab over one VM, `app` on `lab`, already listed.
-    fn incus_tab(panel: &mut SettingsPanel) {
+    pub(super) fn incus_tab(panel: &mut SettingsPanel) {
         use incus_client::api::{Vm, VmState};
         use incus_client::files::{Access, Remote};
         panel.incus = IncusPicker::with_lister(std::sync::Arc::new(|| {
@@ -3313,7 +3321,7 @@ mod tests {
         }
     }
 
-    fn select_app() -> AddChooserAction {
+    pub(super) fn select_app() -> AddChooserAction {
         AddChooserAction::SelectVm("lab".into(), "default".into(), "app".into())
     }
 
@@ -3658,12 +3666,12 @@ mod tests {
         let mut panel = SettingsPanel::default();
         panel.open(&config, Section::Sources);
         panel.select_source(2);
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
         let mut cut_off = Vec::new();
         for _ in 0..2 {
             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let output = ctx.run_ui(input, |ui| {
+            let output = crate::egui_look::run_frame(&ctx, input, |ui| {
                 panel.render(ui.ctx());
             });
             cut_off = output
@@ -3683,13 +3691,13 @@ mod tests {
     /// unscaled widgets stand out. The screen is extra tall, so that nothing
     /// is scrolled out of sight.
     fn painted(panel: &mut SettingsPanel) -> Vec<(String, f32)> {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(3840.0, 8000.0));
         let mut texts = Vec::new();
         // Twice: some widgets only know their size in the second frame.
         for _ in 0..2 {
             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let output = ctx.run_ui(input, |ui| {
+            let output = crate::egui_look::run_frame(&ctx, input, |ui| {
                 panel.render(ui.ctx());
             });
             texts = settings_sections::painted_texts(&output);
@@ -3773,7 +3781,7 @@ mod tests {
         // the KVM block at its end paints only after scrolling down to it:
         // send wheel events over the detail pane, then measure.
         let painted_scrolled = |panel: &mut SettingsPanel| -> Vec<(String, f32)> {
-            let ctx = egui::Context::default();
+            let ctx = crate::egui_look::new_context();
             let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(3840.0, 8000.0));
             let mut texts = Vec::new();
             for frame in 0..6 {
@@ -3786,13 +3794,14 @@ mod tests {
                         y: 4000.0,
                     }));
                     input.events.push(egui::Event::MouseWheel {
+                        source: egui::MouseWheelSource::Unknown,
                         unit: egui::MouseWheelUnit::Line,
                         delta: egui::Vec2 { x: 0.0, y: -20.0 },
                         phase: egui::TouchPhase::Move,
                         modifiers: egui::Modifiers::NONE,
                     });
                 }
-                let output = ctx.run_ui(input, |ui| {
+                let output = crate::egui_look::run_frame(&ctx, input, |ui| {
                     panel.render(ui.ctx());
                 });
                 texts = settings_sections::painted_texts(&output);
@@ -3839,24 +3848,24 @@ mod tests {
 
     #[test]
     fn popups_open_above_the_panel() {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
         let centre = screen.center();
         let frame = |panel: &mut SettingsPanel, popup: bool| {
             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let _ = ctx.run(input, |ctx| {
-                panel.render(ctx);
+            let _ = crate::egui_look::run_frame(&ctx, input, |ui| {
+                panel.render(ui.ctx());
                 if popup {
-                    egui::Area::new(egui::Id::new("probe-popup"))
+                    egui::Area::new(egui::Id::unique("probe-popup"))
                         .order(Order::Foreground)
                         .fixed_pos(centre - Vec2::splat(20.0))
-                        .show(ctx, |ui| {
+                        .show(ui.ctx(), |ui| {
                             ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
                         });
                 }
             });
         };
-        let probe = egui::LayerId::new(Order::Foreground, egui::Id::new("probe-popup"));
+        let probe = egui::LayerId::new(Order::Foreground, egui::Id::unique("probe-popup"));
         let mut panel = opened();
         frame(&mut panel, false);
         frame(&mut panel, true);
@@ -3870,7 +3879,7 @@ mod tests {
         frame(&mut panel, false);
         assert_eq!(
             ctx.layer_id_at(centre),
-            Some(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel"))),
+            Some(egui::LayerId::new(Order::Foreground, egui::Id::unique("settings-panel"))),
             "a re-opened panel is above stale layers"
         );
     }
@@ -3879,14 +3888,14 @@ mod tests {
     /// backdrop made egui raise it above the panel, locking the panel.
     #[test]
     fn clicking_the_backdrop_keeps_the_panel_on_top() {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
         let corner = Pos2::new(5.0, 5.0);
         let mut panel = opened();
         let mut frame = |events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            let _ = ctx.run(input, |ctx| {
-                panel.render(ctx);
+            let _ = crate::egui_look::run_frame(&ctx, input, |ui| {
+                panel.render(ui.ctx());
             });
         };
         let button = |pressed| egui::Event::PointerButton {
@@ -3901,14 +3910,14 @@ mod tests {
         frame(vec![]);
         assert_eq!(
             ctx.layer_id_at(screen.center()),
-            Some(egui::LayerId::new(Order::Foreground, egui::Id::new("settings-panel"))),
+            Some(egui::LayerId::new(Order::Foreground, egui::Id::unique("settings-panel"))),
         );
     }
 
     #[test]
     fn delete_key_asks_before_removing() {
         let delete = |panel: &mut SettingsPanel| {
-            let ctx = egui::Context::default();
+            let ctx = crate::egui_look::new_context();
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
                 events: vec![egui::Event::Key {
@@ -3920,8 +3929,8 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| {
-                panel.render(ctx);
+            let _ = crate::egui_look::run_frame(&ctx, input, |ui| {
+                panel.render(ui.ctx());
             });
         };
         let mut panel = opened_abc();

@@ -675,10 +675,12 @@ pub fn render_remote_editor(
             ui.label(egui::RichText::new("Host").size(20.0 * s));
             if ui
                 .add(
-                    egui::TextEdit::singleline(&mut gs.host)
-                        .id(egui::Id::new("remote-editor-host-field"))
-                        .hint_text("hostname or IP address")
-                        .desired_width(380.0 * s),
+                    crate::egui_look::text_field(
+                        egui::TextEdit::singleline(&mut gs.host)
+                            .id(egui::Id::unique("remote-editor-host-field"))
+                            .hint_text("hostname or IP address")
+                            .desired_width(380.0 * s),
+                    ),
                 )
                 .changed()
             {
@@ -836,7 +838,7 @@ pub fn render_remote_editor(
             .show(ui, |ui| {
                 ui.label(egui::RichText::new("Default app").size(20.0 * s));
                 if ui
-                    .add(egui::TextEdit::singleline(&mut gs.app).desired_width(380.0 * s))
+                    .add(crate::egui_look::text_field(egui::TextEdit::singleline(&mut gs.app).desired_width(380.0 * s)))
                     .changed()
                 {
                     changed = true;
@@ -855,9 +857,11 @@ pub fn render_remote_editor(
         );
         if ui
             .add(
-                egui::TextEdit::multiline(&mut editor.apps_text)
-                    .desired_rows(3)
-                    .desired_width(380.0 * s),
+                crate::egui_look::text_field(
+                    egui::TextEdit::multiline(&mut editor.apps_text)
+                        .desired_rows(3)
+                        .desired_width(380.0 * s),
+                ),
             )
             .changed()
         {
@@ -1591,10 +1595,10 @@ mod tests {
         let (mut editor, _) = editor_with(FakeBackend::new(paired_probe(&["Desktop", "Steam"])));
         let mut dev = ConfigDevice::with_defaults("Gaming PC", "");
         dev.gamestream = Some(gs("pc.lan"));
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let frame = |editor: &mut RemoteEditor, dev: &mut ConfigDevice| {
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = crate::egui_look::run_frame(&ctx, egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     render_remote_editor(ui, 1.0, 0, dev, editor);
                 });
             });

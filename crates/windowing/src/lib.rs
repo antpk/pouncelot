@@ -2,6 +2,12 @@
 ///
 /// Provides a decorationless window system backed by winit with wgpu GPU rendering.
 
+// The picture tests name this crate the same way inside and outside of it.
+#[cfg(test)]
+extern crate self as windowing;
+#[cfg(test)]
+#[path = "../tests/support/draw.rs"]
+mod draw_support;
 #[path = "settings/config.rs"]
 pub mod config;
 #[path = "window/window.rs"]
@@ -38,6 +44,8 @@ mod mac_quit;
 pub mod overlay;
 #[path = "menus/network_status.rs"]
 pub mod network_status;
+#[path = "render/egui_look.rs"]
+pub mod egui_look;
 #[path = "render/cursor_dot.rs"]
 pub mod cursor_dot;
 #[path = "platform/shortcut_inhibit.rs"]

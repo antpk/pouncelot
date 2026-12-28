@@ -170,10 +170,12 @@ pub fn render_spice_editor(
                 ui.label(egui::RichText::new("Host").size(20.0 * s));
                 if ui
                     .add(
-                        egui::TextEdit::singleline(&mut spice.host)
-                            .id(egui::Id::new("spice-editor-host-field"))
-                            .hint_text("hostname or IP address")
-                            .desired_width(380.0 * s),
+                        crate::egui_look::text_field(
+                            egui::TextEdit::singleline(&mut spice.host)
+                                .id(egui::Id::unique("spice-editor-host-field"))
+                                .hint_text("hostname or IP address")
+                                .desired_width(380.0 * s),
+                        ),
                     )
                     .changed()
                 {
@@ -235,10 +237,12 @@ pub fn render_spice_editor(
                         .unwrap_or_default();
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut ca_text)
-                                .id(egui::Id::new("spice-editor-ca-field"))
-                                .hint_text("/path/to/ca.pem (only for a private CA)")
-                                .desired_width(380.0 * s),
+                            crate::egui_look::text_field(
+                                egui::TextEdit::singleline(&mut ca_text)
+                                    .id(egui::Id::unique("spice-editor-ca-field"))
+                                    .hint_text("/path/to/ca.pem (only for a private CA)")
+                                    .desired_width(380.0 * s),
+                            ),
                         )
                         .changed()
                     {
@@ -393,7 +397,7 @@ mod tests {
     /// Renders the editor headlessly and collects every text shape (the
     /// vnc_editor test's collector, local to this file).
     fn rendered_texts(dev: &mut ConfigDevice) -> Vec<String> {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -405,7 +409,7 @@ mod tests {
         let mut editor = PasswordEditor::default();
         let mut ca = CaChecker::default();
         let mut store = SecretStoreKind::default();
-        let output = ctx.run_ui(raw, move |ui| {
+        let output = crate::egui_look::run_frame(&ctx, raw, move |ui| {
             ui.vertical(|ui| {
                 let _ = render_spice_editor(ui, 1.0, 0, dev, &mut store, &mut editor, &mut ca);
             });

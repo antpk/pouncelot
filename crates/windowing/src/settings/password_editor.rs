@@ -676,11 +676,13 @@ pub fn render_password_section(
             storage_offered,
             // Story 9.2 review I: explicit deref — egui's TextBuffer is
             // implemented for String, not for the Zeroizing wrapper.
-            egui::TextEdit::singleline(&mut *editor.password_text)
-                .id(egui::Id::new("password-editor-field"))
-                .password(true)
-                .hint_text("Enter the password")
-                .desired_width(300.0 * s),
+            crate::egui_look::text_field(
+                egui::TextEdit::singleline(&mut *editor.password_text)
+                    .id(egui::Id::unique("password-editor-field"))
+                    .password(true)
+                    .hint_text("Enter the password")
+                    .desired_width(300.0 * s),
+            ),
         );
         let can_save = !busy && storage_offered && !editor.password_text.is_empty();
         // Story 9.2 review C: the button says it saves NOW — a password

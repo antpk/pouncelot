@@ -186,4 +186,4 @@ Limit: this is a reading of the call paths, not a test with a hostile server.
 - `ironrdp-connector` 0.14.0 asks for `sspi` with `features = ["scard"]`, not behind a feature of its own (`ironrdp-connector-0.14.0/Cargo.toml:113-115`). Cargo features only add up, so we cannot switch it off.
 - 0.14.0 is the newest release. Leaving it out would need a change in IronRDP, or our own patched copy of `ironrdp-connector` (like the `vnc-rs` patch).
 
-**Suggestion for the owner:** keep it as it is, and ask IronRDP to put `scard` behind a feature. A patched copy is not worth it for code we cannot reach.
+**Decision (owner, 2026-12-28):** keep it as it is and only document it here. We do not ask IronRDP to put `scard` behind a feature. A patched copy is not worth it for code we cannot reach.

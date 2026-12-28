@@ -495,7 +495,7 @@ fn paste_dropped_after_focus_change() {
     assert!(chord_press(&mut wm, KeyCode::KeyV, "v"));
     // egui focus moved to another widget (the render pass updates this
     // every frame from egui's memory).
-    wm.focused_egui_id = Some(egui::Id::new("another-field"));
+    wm.focused_egui_id = Some(egui::Id::unique("another-field"));
     drop(tx);
     poll_for_a_while(&mut wm);
     assert!(!has_paste_event(&wm), "a paste after a focus change is dropped");
