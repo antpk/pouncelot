@@ -9,7 +9,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_yaml_ng = "0.10"
 log = "0.4"
 libc = "0.2"
-dirs = "6"
+dirs = "7"
 pouncelot-config = { path = "../pouncelot-config" }
 # The labelled entry (Entry::new_in_store_with_modifiers) and the error
 # variants; already in the tree via zbus-secret-service-keyring-store.

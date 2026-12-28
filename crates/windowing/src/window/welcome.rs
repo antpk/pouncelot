@@ -97,7 +97,10 @@ fn decode_icon() -> Result<egui::ColorImage, String> {
         }
         info.size()
     };
-    let mut pixels = vec![0u8; reader.output_buffer_size()];
+    let Some(output_size) = reader.output_buffer_size() else {
+        return Err("png frame: decoder reported no output buffer size".to_string());
+    };
+    let mut pixels = vec![0u8; output_size];
     reader
         .next_frame(&mut pixels)
         .map_err(|error| format!("png frame: {error}"))?;

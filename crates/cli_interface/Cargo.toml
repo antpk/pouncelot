@@ -46,7 +46,7 @@ pouncelot-types = { path = "../pouncelot-types" }
 
 # SIGINT/SIGTERM handling; its iterator does not exist on Windows.
 [target.'cfg(unix)'.dependencies]
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 # Starting without a text window. Already in the tree in this version.
 [target.'cfg(windows)'.dependencies]
