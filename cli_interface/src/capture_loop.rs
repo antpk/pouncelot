@@ -620,7 +620,14 @@ fn switch_audio(
     };
     if !device.caps().local_device {
         network_feed::activate_network_audio_placeholder(&mut audio, name);
-    } else if let Err(e) = audio.set_active_device(name) {
+        return;
+    }
+    // Only a card that was lost has something to restart. When its own sound
+    // device is not there, its stream stays closed: silence.
+    if let Err(e) = audio.restart_capture(name) {
+        warn!("No sound from '{}': {}", name, e);
+    }
+    if let Err(e) = audio.set_active_device(name) {
         warn!("Failed to switch audio to '{}': {}", name, e);
         // A card added while running has no sound until a restart: silence
         // rather than the sound of the source before it.
@@ -1470,6 +1477,12 @@ pub(crate) fn spawn_capture_thread(
             let text = lost_card_text(app_config.devices.get(current.feed));
             warn!("Feed {}: {}", current.feed, text);
             publish_capture_problem(&redraw_proxy_holder, Some(text));
+            #[cfg(feature = "audio")]
+            if let Some(device) = app_config.devices.get(current.feed) {
+                if let Ok(mut audio) = audio_pipeline.lock() {
+                    audio.stop_capture(&device.name);
+                }
+            }
             publish_no_source(
                 &redraw_proxy_holder,
                 #[cfg(feature = "audio")]

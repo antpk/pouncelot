@@ -729,8 +729,8 @@ fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, Au
 /// - the device's ALSA id equals `wanted` exactly;
 /// - `wanted` carries a card number (`plughw:3,0`, `hw:3,0`,
 ///   `plughw:CARD=3,DEV=0`) and the id equals that card's named form, the
-///   same plugin prefix with `CARD=<card 3's name>,DEV=0`, resolved through
-///   `card_name_for_index`;
+///   same plugin prefix and device number with `CARD=<card 3's name>`,
+///   resolved through `card_name_for_index`;
 /// - `wanted` is not an ALSA name at all and equals the description's name
 ///   (`DeviceDescription::name()`) exactly.
 ///
@@ -763,8 +763,11 @@ fn alsa_device_matches(
             };
             match number.and_then(|idx| card_name_for_index(idx)) {
                 Some(name) => {
+                    // The sub-device stays the one that was asked for.
                     let prefix = wanted.split(':').next().unwrap_or("");
-                    device_id == format!("{}:CARD={},DEV=0", prefix, name)
+                    let dev = wanted.split(',').nth(1).unwrap_or("0").trim();
+                    let dev = dev.strip_prefix("DEV=").unwrap_or(dev);
+                    device_id == format!("{}:CARD={},DEV={}", prefix, name, dev)
                 }
                 // The card number is unknown (the card is not in
                 // /proc/asound/cards): nothing can be confirmed, so nothing
@@ -2222,7 +2225,20 @@ mod tests {
             "plughw:CARD=3,DEV=0",
             &lookup
         ));
-        // A different device number does not match.
+        // The device number counts too.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:3,1",
+            &lookup
+        ));
+        assert!(alsa_device_matches(
+            "plughw:CARD=UVC,DEV=1",
+            "UVC Capture",
+            "plughw:CARD=3,DEV=1",
+            &lookup
+        ));
+        // A different card number does not match.
         assert!(!alsa_device_matches(
             "plughw:CARD=UVC,DEV=0",
             "UVC Capture",
