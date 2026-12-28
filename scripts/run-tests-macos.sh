@@ -17,15 +17,15 @@ mkdir -p "$logs" "$homes"
 # lines are printed for the failed tests only (the names in the log's "failures:"
 # list), the last 60 of them per test and 300 per program at most. A program that
 # died before finishing -- a crash, an abort, the five minute alarm -- leaves no
-# "test result" line and no such parts: the last 80 lines of its log are printed
-# instead. The whole report is echoed in one piece, since programs run in parallel.
+# "test result" line: the last 80 lines of its log are printed instead, as they
+# are whenever no such part is found. The whole report is echoed in one piece, since programs run in parallel.
 failure_report() {
     log="$1"
     if ! grep -q '^test result:' "$log"; then
         tail -n 80 "$log"
         return
     fi
-    awk '
+    parts="$(awk '
         NR==FNR {
             if ($0 ~ /^failures:$/) { inflist = 1; next }
             if (inflist && $0 ~ /^    [^ ]/) { failed[substr($0, 5)] = 1; next }
@@ -49,7 +49,12 @@ failure_report() {
             }
             buf[n++] = $0
         }
-    ' "$log" "$log"
+    ' "$log" "$log")"
+    if [ -n "$parts" ]; then
+        printf '%s\n' "$parts"
+    else
+        tail -n 80 "$log"
+    fi
 }
 
 run_one() {
