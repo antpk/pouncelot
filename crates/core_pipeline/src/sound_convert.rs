@@ -837,57 +837,62 @@ impl FromPlayer {
     {
         let ch = self.channels as usize;
         let total = output.len() / ch;
-        let need = self.resampler.input_needed(total);
-        let mut written = 0usize;
-        let mut want = 0usize;
-        while want < need {
-            let block = PULL_BLOCK_FRAMES.min(need - want);
+        let mut missing = self.resampler.input_needed(total);
+        let mut frames = output.chunks_exact_mut(ch);
+        // Going up in rate, frames can be ready before any new input.
+        self.write_ready(&mut frames);
+        while missing > 0 {
+            let block = PULL_BLOCK_FRAMES.min(missing);
+            missing -= block;
             pull(&mut self.pull_buf[..block * PLAYER_CHANNELS as usize]);
-            want += block;
             for frame in 0..block {
                 // The ring is i16; 32768.0 brings it to -1.0..1.0
                 // without rounding (32768 is a power of two).
                 let left = self.pull_buf[frame * 2] as f32 / 32768.0;
                 let right = self.pull_buf[frame * 2 + 1] as f32 / 32768.0;
                 self.resampler.push([left, right]);
-                while written < total {
-                    match self.resampler.next() {
-                        Some([left, right]) => {
-                            write_frame(output, written * ch, ch, left, right);
-                            written += 1;
-                        }
-                        None => break,
-                    }
-                }
+                self.write_ready(&mut frames);
             }
         }
         // The tail shorter than one frame: the device's silence.
-        for slot in &mut output[total * ch..] {
+        for slot in frames.into_remainder() {
             *slot = <S as cpal::Sample>::EQUILIBRIUM;
+        }
+    }
+
+    /// Writes the resampler's finished frames, as many as `frames` takes.
+    fn write_ready<S>(&mut self, frames: &mut std::slice::ChunksExactMut<'_, S>)
+    where
+        S: cpal::SizedSample + cpal::FromSample<f32>,
+    {
+        // The place first: a finished frame without one stays for next time.
+        while frames.len() > 0 {
+            let Some([left, right]) = self.resampler.next() else { return };
+            if let Some(frame) = frames.next() {
+                write_frame(frame, left, right);
+            }
         }
     }
 }
 
-/// Writes one stereo frame at `at` in `output`, mapped to `ch`
-/// channels. Every value is limited first, because the conversions to
-/// the integer sample types assume -1.0 <= s < 1.0 and the 24-bit
-/// types wrap outside it.
-fn write_frame<S>(output: &mut [S], at: usize, ch: usize, left: f32, right: f32)
+/// Writes one stereo frame to a device's frame, one entry per channel.
+/// Every value is limited first, because the conversions to the integer
+/// sample types assume -1.0 <= s < 1.0 and the 24-bit types wrap outside it.
+fn write_frame<S>(frame: &mut [S], left: f32, right: f32)
 where
     S: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let left = limit_device_f32(left);
     let right = limit_device_f32(right);
-    match ch {
-        1 => output[at] = S::from_sample((left + right) / 2.0),
-        _ => {
-            output[at] = S::from_sample(left);
-            output[at + 1] = S::from_sample(right);
+    match frame {
+        [mono] => *mono = S::from_sample((left + right) / 2.0),
+        [first, second, rest @ ..] => {
+            *first = S::from_sample(left);
+            *second = S::from_sample(right);
             // More than two channels: the rest is silence.
-            for slot in &mut output[at + 2..at + ch] {
-                *slot = <S as cpal::Sample>::EQUILIBRIUM;
-            }
+            rest.fill(<S as cpal::Sample>::EQUILIBRIUM);
         }
+        [] => {}
     }
 }
 
@@ -2280,5 +2285,28 @@ mod tests {
         assert_eq!(out[1], -0.5);
         assert_eq!(out[2], 0.0);
         assert_eq!(out[3], 32767.0 / 32768.0);
+    }
+
+    /// Going up in rate, one pulled frame gives several output frames, so
+    /// a short output can need no new input at all. It must still be
+    /// written: a marker in the output shows a place that was left out.
+    #[test]
+    fn a_short_output_that_needs_no_input_is_still_written() {
+        const MARKER: f32 = 9.0;
+        for rate in [96_000, 192_000, 88_200] {
+            let frames = pattern_frame_vec(2_000);
+            let mut whole = vec![MARKER; 2 * 1_500];
+            let mut from = FromPlayer::new(2, rate).expect("format");
+            fill_with(&mut from, &mut FakeRing::new(frames.clone()), &mut whole);
+            for length in 1..=3 {
+                let mut from = FromPlayer::new(2, rate).expect("format");
+                let mut ring = FakeRing::new(frames.clone());
+                let mut parts = vec![MARKER; whole.len()];
+                for part in parts.chunks_mut(2 * length) {
+                    fill_with(&mut from, &mut ring, part);
+                }
+                assert_eq!(parts, whole, "{rate} Hz in outputs of {length} frames");
+            }
+        }
     }
 }
