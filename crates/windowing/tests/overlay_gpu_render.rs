@@ -12,15 +12,12 @@ use std::time::Duration;
 use windowing::feed_menu::{self, Availability, FeedInfo, FeedKind, ListKind, ListMenu, ListSection};
 use windowing::{AppMenuItem, AppMenuState, NetworkFeedStatus, Overlay};
 
+#[path = "support/draw.rs"]
+mod support;
+use support::{gpu, write_png, Shot, BG};
+
 const W: u32 = 1280;
 const H: u32 = 720;
-const BG: [u8; 4] = [40, 60, 90, 255];
-
-fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = futures::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-    futures::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
-}
 
 /// Renders `overlay` on a solid background and returns tightly packed RGBA rows.
 fn render(device: &wgpu::Device, queue: &wgpu::Queue, overlay: &Overlay) -> Vec<u8> {
@@ -67,132 +64,27 @@ fn render_scene_clicking(
     click: Option<egui::Pos2>,
     extra: &mut dyn FnMut(&egui::Context),
 ) -> Vec<u8> {
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("overlay-test-target"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-    let ctx = egui::Context::default();
     let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32));
     let mut menu = ListMenu::default();
     if let Some((kind, sections)) = list {
         menu.open(kind, sections);
     }
-    let mut renderer = egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
-    // An egui Area spends its first frame measuring itself, so a list needs
-    // more than one pass; texture uploads from every pass must be applied.
-    let passes = if click.is_some() { 8 } else { 3 };
-    let mut last = None;
-    for pass in 0..passes {
-        let mut raw = egui::RawInput {
-            screen_rect: Some(screen_rect),
-            // A press held for over 0.8 s is no click.
-            time: Some(pass as f64 * if click.is_some() { 0.2 } else { 1.0 }),
-            ..Default::default()
-        };
-        if let Some(pos) = click {
-            let button = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            match pass {
-                2 => raw.events.push(egui::Event::PointerMoved(pos)),
-                3 => raw.events.push(button(true)),
-                4 => raw.events.push(button(false)),
-                _ => {}
-            }
+    let clicking = |pass| click.map(|pos| support::click(pos, pass)).unwrap_or_default();
+    let shot = Shot {
+        size: [w, h],
+        passes: if click.is_some() { 8 } else { 3 },
+        step: if click.is_some() { 0.2 } else { 1.0 },
+        events: &clicking,
+        ..Default::default()
+    };
+    support::draw(device, queue, &shot, &mut |ctx| {
+        let _ = overlay.render(ctx);
+        overlay.render_active_edges(ctx, screen_rect, &HashSet::new());
+        if let Some((_, sections)) = list {
+            menu.render(ctx, sections);
         }
-        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
-        let out = ctx.run_ui(raw, |ui| {
-            let _ = overlay.render(ui.ctx());
-            overlay.render_active_edges(ui.ctx(), screen_rect, &HashSet::new());
-            if let Some((_, sections)) = list {
-                menu.render(ui.ctx(), sections);
-            }
-            extra(ui.ctx());
-        });
-        for (id, delta) in &out.textures_delta.set {
-            renderer.update_texture(device, queue, *id, delta);
-        }
-        last = Some((out.shapes, out.pixels_per_point));
-    }
-    let (shapes, pixels_per_point) = last.expect("at least one egui pass");
-    let jobs = ctx.tessellate(shapes, pixels_per_point);
-    let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: 1.0 };
-
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    let mut cmds = renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
-    {
-        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("overlay-test-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: BG[0] as f64 / 255.0,
-                        g: BG[1] as f64 / 255.0,
-                        b: BG[2] as f64 / 255.0,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        let mut pass = pass.forget_lifetime();
-        renderer.render(&mut pass, &jobs, &screen);
-    }
-    let bytes_per_row = w * 4; // 5120 and 7680 are both 256-aligned
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("overlay-test-staging"),
-        size: (bytes_per_row * h) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h) },
-        },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-    );
-    cmds.push(encoder.finish());
-    queue.submit(cmds);
-    let slice = staging.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    let data = slice.get_mapped_range().to_vec();
-    staging.unmap();
-    data
-}
-
-fn write_png(path: &std::path::Path, data: &[u8], w: u32, h: u32) {
-    let file = std::fs::File::create(path).expect("create snapshot png");
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().expect("png header").write_image_data(data).expect("png data");
+        extra(ctx);
+    })
 }
 
 /// Count near-white pixels (glyph fill) inside a rectangle of a `W`×`H` render.
