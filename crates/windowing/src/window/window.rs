@@ -3430,7 +3430,6 @@ impl WindowAppHandler {
                 renderer.resize(size.width, size.height);
                 window.request_redraw();
             }
-
         }
 
         // K5: the copy/cut text goes to the clipboard worker through the
