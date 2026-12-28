@@ -4,6 +4,7 @@
 //! are connected or disconnected, notifying consumers via a callback mechanism
 //! and automatically re-binding when devices reconnect.
 
+use crate::card_watch::CardWatch;
 use crate::device::DeviceState;
 use crate::registry::DeviceRegistry;
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,7 @@ pub struct DeviceMonitor {
     last_known_states: Arc<std::sync::Mutex<std::collections::HashMap<String, DeviceStateRecord>>>,
     on_state_change: Option<Arc<dyn Fn(&DeviceStateChangeEvent) + Send + Sync>>,
     on_presence: Option<Arc<PresenceCallback>>,
+    card_watch: CardWatch,
 }
 
 /// Callback receiving a device's name and its current state.
@@ -102,6 +104,7 @@ impl DeviceMonitor {
             )),
             on_state_change: None,
             on_presence: None,
+            card_watch: CardWatch::default(),
         }
     }
 
@@ -153,6 +156,13 @@ impl DeviceMonitor {
         self.running.load(Ordering::SeqCst)
     }
 
+    /// A clone of the card watch the monitor thread checks on every pass.
+    /// The capture thread arms it with the chosen card's path and reads it
+    /// with [`CardWatch::take_returned`].
+    pub fn card_watch(&self) -> CardWatch {
+        self.card_watch.clone()
+    }
+
     /// List the names of all registered devices.
     pub fn devices(&self) -> Vec<String> {
         self.registry.device_names().into_iter().map(String::from).collect()
@@ -169,6 +179,7 @@ impl DeviceMonitor {
         let last_known_states = Arc::clone(&self.last_known_states);
         let on_state_change = self.on_state_change.clone();
         let on_presence = self.on_presence.clone();
+        let card_watch = self.card_watch.clone();
 
         let _handle = MonitorHandle {
             running: Arc::clone(&self.running),
@@ -229,6 +240,9 @@ impl DeviceMonitor {
                         }
                     }
                 }
+
+                // One look at the watched capture-card path per pass.
+                card_watch.check();
 
                 // Sleep for the poll interval (interruptible)
                 std::thread::sleep(config.poll_interval);
