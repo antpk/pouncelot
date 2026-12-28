@@ -1660,7 +1660,10 @@ mod cards {
         wait(
             "the three tries and the message",
             &running,
-            || calls("card open") >= 4 && problem_count(&running, CANT_OPEN) >= 1,
+            || {
+                watch.check();
+                calls("card open") >= 4 && problem_count(&running, CANT_OPEN) >= 1
+            },
         );
         assert_eq!(calls("card open"), 4, "three tries and the start: {:?}", script().calls);
         assert_eq!(problem_count(&running, CANT_OPEN), 1, "{:?}", problems(&running));
@@ -1702,7 +1705,10 @@ mod cards {
         wait(
             "the failed try",
             &running,
-            || calls("card open") >= 2,
+            || {
+                watch.check();
+                calls("card open") >= 2
+            },
         );
         settle();
         assert_eq!(problem_count(&running, NOT_CONNECTED), 1, "no new message: {:?}", problems(&running));
@@ -1796,6 +1802,9 @@ mod cards {
             |script| script.video = Video::Pictures,
         );
         wait("pictures", &running, || script().pictures > 0);
+        // The scripted card opens any path; a real one cannot open a
+        // missing one.
+        script().card_fails = true;
         switch(&running, 1);
         wait(
             "the rejection",

@@ -631,24 +631,6 @@ pub(crate) fn switch_capture_for_feed(
     // network status stays until the new source is open: when this fails, the
     // old one goes on and its status must stay.
     publish_capture_problem(shared.window, None);
-    // A switch to a card whose path is gone is rejected before the open: the
-    // card is not there, so the user gets the old "plug it in, then choose it
-    // again" line and nothing watches that card (plan T8c, row O). A card
-    // claimed elsewhere is left to the open below, which reports it as in use
-    // — the right line when another copy is running it.
-    if let Some(device) = app_config.devices.get(idx) {
-        if let Some(path) = card_path(device) {
-            if !std::path::Path::new(path).exists() && !device_manager::claims::claimed_elsewhere(path) {
-                publish_switch_rejected(shared.window, current.feed, switch_seq, capture_epoch);
-                return Err(SwitchRejection {
-                    reason: not_connected(&device.name),
-                    active: current.feed,
-                    seq: switch_seq,
-                    epoch: capture_epoch,
-                });
-            }
-        }
-    }
     match create_capture_for_feed(app_config, idx, &mut current.source.driver, app_overrides, shared) {
         Ok(source) => {
             *current = Current::new(idx, source);
@@ -779,26 +761,20 @@ fn lost_card_text(device: Option<&ConfigDevice>) -> String {
 /// the line says the card comes back by itself. Any other failure — a card
 /// in use elsewhere, a card that is there but will not open, a network
 /// source — watches nothing: the user has to act before it can run.
-/// Returns the line and whether the watch now watches a path that is not
-/// there (the idle loop then looks at the path itself).
 #[cfg(target_os = "linux")]
-fn startup_failure_text(
-    e: &OpenError,
-    device: Option<&ConfigDevice>,
-    card_return: &CardReturn,
-) -> (String, bool) {
+fn startup_failure_text(e: &OpenError, device: Option<&ConfigDevice>, card_return: &CardReturn) -> String {
     if let Some(device) = device {
         if !e.in_use && watchable_card(device) {
             if let Some(path) = card_path(device) {
                 if !std::path::Path::new(path).exists() {
                     card_return.watch.watch(path, None);
-                    return (comes_back(&device.name), true);
+                    return comes_back(&device.name);
                 }
             }
         }
     }
     card_return.watch.clear();
-    (e.text.clone(), false)
+    e.text.clone()
 }
 
 /// Ends the session of the source that is running: the driver says whether
@@ -985,8 +961,7 @@ enum CardReturnTry {
     /// idle loop leaves with this source and runs it like a normal start.
     Opened(Opened),
     /// No more tries: the watch is left in the state the try set (cleared,
-    /// or re-armed for a new plug-in) and the idle loop keeps waiting. The
-    /// `watched_unseen` flag was set by the try (plan T8c).
+    /// or re-armed for a new plug-in) and the idle loop keeps waiting.
     Done,
     /// Another try is due at this instant, with this many tries left.
     Again(u32, Instant),
@@ -1006,13 +981,11 @@ fn card_return_try(
     shared: &Shared<'_>,
     window: &WindowProxy,
     tries: u32,
-    watched_unseen: &mut bool,
 ) -> CardReturnTry {
     match create_capture_for_feed(app_config, feed, &mut None, app_overrides, shared) {
         Ok(source) => {
             // The card is back: the watch is done and the loss line goes.
             card_return.watch.clear();
-            *watched_unseen = false;
             publish_capture_problem(window, None);
             CardReturnTry::Opened(source)
         }
@@ -1024,20 +997,17 @@ fn card_return_try(
                 // itself is pointless, so the watch goes and the reason shows.
                 publish_capture_problem(window, Some(e.text));
                 card_return.watch.clear();
-                *watched_unseen = false;
                 return CardReturnTry::Done;
             }
             let device = app_config.devices.get(feed);
             let Some(path) = device.and_then(card_path) else {
                 // No path to watch: nothing to bring back by itself.
-                *watched_unseen = false;
                 return CardReturnTry::Done;
             };
             if !std::path::Path::new(path).exists() {
                 // The card went away again mid-try: watch it and wait for the
                 // next plug-in, saying nothing new.
                 card_return.watch.watch(path, None);
-                *watched_unseen = true;
                 return CardReturnTry::Done;
             }
             if tries <= 1 {
@@ -1045,7 +1015,6 @@ fn card_return_try(
                 // node) that starts the tries over.
                 publish_capture_problem(window, Some(e.text));
                 card_return.watch.watch(path, device_manager::NodeId::of(path));
-                *watched_unseen = false;
                 return CardReturnTry::Done;
             }
             CardReturnTry::Again(tries - 1, Instant::now() + card_return.delay)
@@ -1118,13 +1087,6 @@ pub(crate) fn spawn_capture_thread(
         // A card return in flight: the tries left and the instant the next
         // try is due; `None` when no return is in flight (plan T8c).
         let mut pending: Option<(u32, Instant)> = None;
-        // True while the watch watches a path that was not there when it was
-        // armed: the idle loop then looks at the path itself, so a plug-in
-        // starts the return without anything outside the loop checking first
-        // (plan T8c). A watch armed on a path that is there is left to the
-        // first `check()` outside the loop — the monitor thread in production,
-        // the test's own call in tests.
-        let mut watched_unseen = false;
         // Story 5.2: user app-menu picks, keyed by device name. Sticky per
         // feed until the user picks another; in memory only — never written
         // to config (R6-07).
@@ -1188,7 +1150,6 @@ pub(crate) fn spawn_capture_thread(
                             // runs, and a chosen source ends any return.
                             card_return.watch.clear();
                             pending = None;
-                            watched_unseen = false;
                         }
                         if let Some(i) = chosen {
                             next_feed = i;
@@ -1214,7 +1175,6 @@ pub(crate) fn spawn_capture_thread(
                                 &shared,
                                 &redraw_proxy_holder,
                                 tries,
-                                &mut watched_unseen,
                             ) {
                                 CardReturnTry::Opened(source) => {
                                     returned = Some(source);
@@ -1224,12 +1184,6 @@ pub(crate) fn spawn_capture_thread(
                                 CardReturnTry::Again(left, due) => pending = Some((left, due)),
                             }
                         }
-                    }
-                    // The loop looks at a path it armed while it was not
-                    // there itself: a plug-in then starts the return without
-                    // anything outside the loop checking first (plan T8c).
-                    if watched_unseen {
-                        card_return.watch.check();
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -1257,12 +1211,7 @@ pub(crate) fn spawn_capture_thread(
                         // it comes back by itself, and the line says so
                         // (plan T8c). Any other failure watches nothing.
                         #[cfg(target_os = "linux")]
-                        let text = {
-                            let (text, armed_unseen) =
-                                startup_failure_text(&e, app_config.devices.get(next_feed), &card_return);
-                            watched_unseen = armed_unseen;
-                            text
-                        };
+                        let text = startup_failure_text(&e, app_config.devices.get(next_feed), &card_return);
                         #[cfg(not(target_os = "linux"))]
                         let text = e.text;
                         // The reason stays on screen until the next attempt. The
@@ -1750,16 +1699,11 @@ pub(crate) fn spawn_capture_thread(
             // A local card with a path is watched: when it comes back, the
             // idle loop opens it again by itself (plan T8c). `next_feed`
             // may be an older index than the lost feed until this sets it.
-            watched_unseen = false;
             #[cfg(target_os = "linux")]
             if let Some(device) = app_config.devices.get(current.feed) {
                 if watchable_card(device) {
                     if let Some(path) = card_path(device) {
                         card_return.watch.watch(path, current.node);
-                        // The path already gone at arm time: the idle loop
-                        // looks at it itself, so a plug-in starts the return
-                        // even when nothing checks first (plan T8c).
-                        watched_unseen = !std::path::Path::new(path).exists();
                     }
                 }
             }

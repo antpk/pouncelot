@@ -87,7 +87,7 @@ context:
 **Execution:** one Qwen job each, tests first.
 - [x] 1. `card_watch.rs`, `monitor.rs`, `lib.rs` -- `CardWatch` and `NodeId`, checked on each pass; unit tests.
 - [x] 2. `capture_loop.rs`, `capture_start.rs`, `test_support.rs` -- preparation, no behaviour change: the setup value (watch, delay) into the loop, message clearing in the callers, "in use" told apart.
-- [ ] 3. `loop_tests.rs`, `capture_loop.rs` -- the return (A to K, N, O) and the two new texts.
+- [x] 3. `loop_tests.rs`, `capture_loop.rs` -- the return (A to K, N, O) and the two new texts.
 - [ ] 4. `capture_loop.rs`, `loop_tests.rs` -- the limit (L, M).
 - [ ] 5. Docs: tick 4.17, real-card list in 1.5, `deferred-work.md` if anything is left.
 
@@ -99,6 +99,7 @@ context:
 ## Implementation Notes
 
 - Explored and first drafted by Qwen (medium); the mechanism was replaced after checking it against the code.
+- Task 3, check after the build: two additions were removed. The idle loop called `watch.check()` itself every 50 ms (a second poll; the tests for rows I and J now play the monitor instead). `switch_capture_for_feed` had an extra rejection for a missing path, added only because the scripted card opens any path (the row O test now makes that open fail).
 
 ## Plan Change Log
 
