@@ -108,7 +108,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
 - 1.1 Fresh Windows zip and Mac app from `main`; v0.1.0 has no RDP. No code.
 - 1.2 Owner on a Windows PC: zip on a computer without developer tools; VNC with a saved password; GameStream with sound; SPICE; RDP; restart from the settings.
 - 1.3 Friend on an Apple-processor Mac: first start; VNC to another computer (macOS asks for network access); GameStream with sound; RDP; saved passwords after a restart.
-- 1.4 README table: Incus on Windows is "no", not "not tested". 5 lines. After the tests, the rest of the table.
+- 1.4 README table: Incus on Windows is "no", not "not tested". 5 lines. After the tests, the rest of the table. **Incus row done 2026-12-28; the rest waits for the tests.**
 - 1.5 A real capture card on Linux, for 4.16 (T5e tested it only with a scripted card):
   - Unplug it while its picture shows: the message names the card, the last picture is dimmed, the sound stops.
   - While it is lost: the log stays quiet and the processor use low; another source can be chosen; a second copy of Pouncelot can open the card once it is plugged in again.
@@ -118,23 +118,23 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
 
 ## Step 2: Tidy the repository
 
-- 2.1 Remove `run`, `run.sh` and `run_test.sh`. Nothing refers to them, and the first two are identical.
-- 2.2 Remove `.agent/` (862 files), an older copy of `.agents/`. Every skill in it also exists in `.agents/`. BMad lists it only as a fallback; `_bmad/scripts` belongs to BMad and is not edited.
-- 2.3 Remove `spike-wgpu/` and `spike-spice/`; git keeps them. Update `docs/architecture.md`, `AGENTS.md`, `.gitignore` and the filter in `scripts/test-macos.sh:23`.
+- 2.1 Remove `run`, `run.sh` and `run_test.sh`. Nothing refers to them, and the first two are identical. **Done 2026-12-28.**
+- 2.2 Remove `.agent/` (862 files), an older copy of `.agents/`. Every skill in it also exists in `.agents/`. BMad lists it only as a fallback; `_bmad/scripts` belongs to BMad and is not edited. **Done 2026-12-28.**
+- 2.3 Remove `spike-wgpu/` and `spike-spice/`; git keeps them. Update `docs/architecture.md`, `AGENTS.md`, `.gitignore` and the filter in `scripts/test-macos.sh:23`. **Done 2026-12-28.**
 - 2.4 Move the 14 crates to `crates/`. One commit of moves plus path fixes:
   - `Cargo.toml` members, `.gitmodules`
   - `device_manager/src/config.rs:496`, `windowing/src/welcome.rs:66`, `cli_interface/build.rs:14`
   - `scripts/check-source-kinds.sh`; the version lookup in `build-appimage.sh`, `build-macos-app.sh`, `build-windows-zip.sh` and `.github/workflows/build.yml:151`
-  - `docs/`, `AGENTS.md`
-- 2.5 Move `sample_config.yaml` to `assets/`, not `docs/`: it is compiled into the program, and the Mac test script does not copy `docs/`. Update `docs/configuration.md:19`.
-- 2.6 CH9329 is called alpha and Linux only in the README, `docs/configuration.md` and the settings page. The serial fields do not show off Linux; first check whether they can be reached there. 40 lines.
+  - `docs/`, `AGENTS.md` **Done 2026-12-28.**
+- 2.5 Move `sample_config.yaml` to `assets/`, not `docs/`: it is compiled into the program, and the Mac test script does not copy `docs/`. Update `docs/configuration.md:19`. **Done 2026-12-28.**
+- 2.6 CH9329 is called alpha and Linux only in the README, `docs/configuration.md` and the settings page. The serial fields do not show off Linux; first check whether they can be reached there. 40 lines. **Done 2026-12-28.**
 - 2.7 Folders inside `src` for the two crates with too many files in one place: `windowing` (45 files) and `cli_interface` (36 on 2026-12-26). The other crates have 14 or fewer and stay flat. After 2.1 to 2.6, so that all big moves come together and before the updates.
   - Rough groups, the thread settles them: `windowing`: `window`, `settings`, `menus`, `input`, `render`, `platform`. `cli_interface`: `startup`, `feeds`, `tests`, with `main.rs` at the top.
   - One level of folders only. Pure moves (`git mv`), one group per commit; only paths, `use` lines and the visibility that a move needs may change. No `pub` that was not there before; `pub(crate)` at most.
   - Mind the files that are pulled in with `#[path]`, `include_str!` and `include_bytes!`, and the paths in `scripts/`.
   - Log names change with the module paths: check that the log filters and the documented `RUST_LOG` examples still work.
   - Change the rule in `AGENTS.md` ("no nested module directories") to: one level of folders, in crates with more than about 20 files.
-- 2.8 Remove the production code that only tests use, with its tests, as listed under "What else turned up" in `test-review.md`. Check each for callers on all three systems and behind every feature first. Built in T6, in its own commits. (Owner, 2026-12-27.)
+- 2.8 Remove the production code that only tests use, with its tests, as listed under "What else turned up" in `test-review.md`. Check each for callers on all three systems and behind every feature first. Built in T6, in its own commits. (Owner, 2026-12-27.) **Done 2026-12-28.**
 
 These stay in the root because tools look for them there: `.agents`, `.claude`, `.opencode`, `.github`, `.cargo`, `.bmad-loop`, `_bmad`, `_bmad-output`, `skills-lock.json`.
 

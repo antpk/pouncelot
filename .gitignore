@@ -26,8 +26,6 @@ pi-session-*.html
 
 # Agent worktrees
 .claude/worktrees/
-spike-spice/appimage/out/
-spike-spice/appimage/target/
 
 # Personal editor and agent settings
 .vscode/

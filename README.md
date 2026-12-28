@@ -10,11 +10,12 @@ Pouncelot — say "pounce a lot" — shows your other computers in one window an
 |---|---|---|---|
 | VNC (also a Mac's Screen Sharing) | yes | yes | yes |
 | GameStream (streaming from a PC that runs Sunshine) | yes | yes, sound not tested | yes |
-| SPICE and Incus virtual machines | yes | not tested | yes |
+| SPICE virtual machines | yes | not tested | yes |
+| Incus virtual machines | yes | no | yes |
 | Windows machines over Remote Desktop (RDP) | yes, no sound yet | not tested | not tested |
 | Capture cards and webcams | yes | no | no |
 
-A computer on a capture card is controlled through a CH9329 USB keyboard and mouse adapter (Linux only). Pouncelot only sends input and leaves the adapter's own settings alone.
+A computer on a capture card is controlled through a CH9329 USB keyboard and mouse adapter (alpha, Linux only). Pouncelot only sends input and leaves the adapter's own settings alone.
 
 Pouncelot was called Project X until December 2026.
 
@@ -64,7 +65,7 @@ The downloads are not signed, so Windows and macOS warn the first time:
 - **Windows:** choose **More info**, then **Run anyway**.
 - **macOS:** open Pouncelot once and close the warning. Then go to **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**. macOS also asks whether Pouncelot may find devices on the local network: allow it, or your other computers cannot be reached.
 
-So far, capture cards work only on Linux, and SPICE and Incus are not tested on Windows.
+So far, capture cards work only on Linux, Incus does not work on Windows, and SPICE is not tested there.
 
 If something goes wrong, `pouncelot.log` helps. Each start replaces it, so copy it before you open Pouncelot again. It is in `%LOCALAPPDATA%\Pouncelot` on Windows and in `~/Library/Application Support/pouncelot` on macOS.
 

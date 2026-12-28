@@ -3,7 +3,7 @@
 
 ## Pouncelot
 
-Pouncelot (called Project X until December 2026): watch and control computers from Linux, Windows and macOS. Capture cards (V4L2, Linux only), VNC, GameStream, SPICE and Incus sources → FFmpeg decode → wgpu render in a decorationless winit window with an egui overlay. Keyboard and mouse go back through the network source or a CH9329 serial HID bridge (`input_forwarder`). Rust 2021 Cargo workspace; toolchain pinned by the `Dockerfile` image, no `rust-toolchain.toml`. Planning is BMad Method v7 in `_bmad-output/`.
+Pouncelot (called Project X until December 2026): watch and control computers from Linux, Windows and macOS. Capture cards (V4L2, Linux only), VNC, GameStream, SPICE and Incus sources → FFmpeg decode → wgpu render in a decorationless winit window with an egui overlay. Keyboard and mouse go back through the network source or a CH9329 serial HID bridge (`input_forwarder`). Rust 2021 Cargo workspace; toolchain pinned by the `Dockerfile` image, no `rust-toolchain.toml`. Planning is BMad Method v7 in `_bmad-output/`. The workspace crates are in `crates/`.
 
 ## Policy
 
@@ -13,7 +13,6 @@ Pouncelot (called Project X until December 2026): watch and control computers fr
 ## Where things are
 
 - Active initiative: `_bmad-output/initiative-kvm-extension/` (tickets and plans under `tickets/`); Phase 1 is `initiative-capture-utility/` (closed). Ask the `bmad` agent what's next; `bmad-build` implements a ticket.
-- `spike-wgpu/` and `spike-spice/` are throwaway and not workspace members — never depend on them from production crates.
 
 ## Running and verifying
 
@@ -43,6 +42,6 @@ Pouncelot (called Project X until December 2026): watch and control computers fr
 - `input_forwarder` returns structured `Result` errors; serial failures must never crash Pouncelot or stall video.
 - Menu text is never smaller than 15 points times the UI scale. egui draws unstyled widgets (input boxes, buttons, lists) at 12 to 14 points: call `settings_sections::apply_form_style` in every form and make drop-downs with `settings_sections::combo_box`. The test `no_text_in_the_settings_is_too_small` measures every settings page; add new pages and source kinds to it.
 - Config changes need an app restart, and missing fields silently fall back to defaults — check a field's default before relying on it.
-- Folder names, config paths and `POUNCELOT_*` environment names live only in `device_manager/src/app_paths.rs`; use it instead of building paths. The device lock folder there keeps its old `project-x` name on purpose, so old and new copies see each other's locks.
+- Folder names, config paths and `POUNCELOT_*` environment names live only in `crates/device_manager/src/app_paths.rs`; use it instead of building paths. The device lock folder there keeps its old `project-x` name on purpose, so old and new copies see each other's locks.
 
 <!-- /bmad:context -->

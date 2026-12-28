@@ -148,7 +148,7 @@ jobs:
 
       - name: Pack it, unpack it again and check it
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' cli_interface/Cargo.toml | head -1)"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/cli_interface/Cargo.toml | head -1)"
           zip="pouncelot-$version-macos-arm64.zip"
           ditto -c -k --keepParent .mac/Pouncelot.app "$zip"
           ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"

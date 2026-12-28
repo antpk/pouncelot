@@ -8,17 +8,17 @@ cd "$(dirname "$0")/.."
 
 # The config itself, its validation, the editors and labels, and the one list
 # of drivers.
-kinds='^(pouncelot-config/src/|device_manager/src/config\.rs|windowing/src/(settings_panel|source_editor|sources_list)\.rs|cli_interface/src/(drivers|[a-z]+_feed)\.rs)'
+kinds='^crates/(pouncelot-config/src/|device_manager/src/config\.rs|windowing/src/(settings_panel|source_editor|sources_list)\.rs|cli_interface/src/(drivers|[a-z]+_feed)\.rs)'
 # The parts of a driver, their tests, pairing (the command and the panel), the
 # check of a certificate, the Incus list in the settings, the log (which hides
 # RDP login secrets) and the shutdown (which waits for Incus consoles).
-crates='^(cli_interface/src/([a-z]+_feed|incus_wait|incus_start_tests|[a-z]+_e2e_tests|cli_commands|log_setup|shutdown)\.rs|windowing/src/(certificate_check|gamestream_sink|incus_picker|remote_editor|settings_panel|vnc_keysym)\.rs)'
+crates='^crates/(cli_interface/src/([a-z]+_feed|incus_wait|incus_start_tests|[a-z]+_e2e_tests|cli_commands|log_setup|shutdown)\.rs|windowing/src/(certificate_check|gamestream_sink|incus_picker|remote_editor|settings_panel|vnc_keysym)\.rs)'
 
 failed=0
 check() { # what to look for, files where it is fine, what to say
 	local found
 	local status=0
-	found=$(git grep -nE "$1" -- 'cli_interface/src/*.rs' 'windowing/src/*.rs' 'device_manager/src/*.rs' 'pouncelot-config/src/*.rs') || status=$?
+	found=$(git grep -nE "$1" -- 'crates/cli_interface/src/*.rs' 'crates/windowing/src/*.rs' 'crates/device_manager/src/*.rs' 'crates/pouncelot-config/src/*.rs') || status=$?
 	# 1 is "nothing found"; anything above is a search that did not work.
 	[ "$status" -le 1 ] || exit "$status"
 	found=$(grep -vE "$2" <<<"$found" || true)
