@@ -79,7 +79,7 @@ the unit/e2e test files (all were `#[cfg(test)]` in `main.rs`).
 
 **Execution** (one commit each; a task lands with its `scripts/check-source-kinds.sh` path edits so that `scripts/check-source-kinds.sh` passes in every commit):
 - [x] W1 `crates/windowing/src/input/` -- move 8 files; `#[path]` in `lib.rs`; script: `gamestream_sink`, `vnc_keysym`
-- [ ] W2 `crates/windowing/src/render/` -- move 6 files; `#[path]` in `lib.rs` (5; `frame_rate_tests.rs` moves with `frame_rate.rs`)
+- [x] W2 `crates/windowing/src/render/` -- move 6 files; `#[path]` in `lib.rs` (5; `frame_rate_tests.rs` moves with `frame_rate.rs`)
 - [ ] W3 `crates/windowing/src/menus/` -- move 4 files; `#[path]` in `lib.rs`
 - [ ] W4 `crates/windowing/src/platform/` -- move 3 files; `#[path]` in `lib.rs` (keep the `cfg` lines)
 - [ ] W5 `crates/windowing/src/settings/` -- move 17 files; `#[path]` in `lib.rs`; script: `settings_panel`, `source_editor`, `sources_list`, `certificate_check`, `incus_picker`, `remote_editor`

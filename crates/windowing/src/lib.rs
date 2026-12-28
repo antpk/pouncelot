@@ -17,8 +17,10 @@ pub mod remote_sink;
 pub mod kvm_gesture;
 #[path = "input/kvm_manager.rs"]
 pub mod kvm_manager;
+#[path = "render/trigger_latency.rs"]
 pub mod trigger_latency;
 pub mod state_saver;
+#[path = "render/renderer.rs"]
 pub mod renderer;
 pub mod window_surface;
 #[cfg(target_os = "macos")]
@@ -27,9 +29,12 @@ mod mac_gl;
 mod mac_quit;
 pub mod overlay;
 pub mod network_status;
+#[path = "render/cursor_dot.rs"]
 pub mod cursor_dot;
 mod shortcut_inhibit;
+#[path = "render/frame_rate.rs"]
 mod frame_rate;
+#[path = "render/video_rect.rs"]
 mod video_rect;
 pub mod app_menu;
 pub mod feed_menu;
