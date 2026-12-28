@@ -186,6 +186,27 @@ mod tests {
             assert!(!watch.take_returned());
         }
 
+        /// The by-id path is a symlink: pointing it at another node is a
+        /// return.
+        #[test]
+        fn retargeted_symlink_returns() {
+            let dir = TempDir::new().unwrap();
+            let (first, _) = node_file(&dir, "video0");
+            let (second, _) = node_file(&dir, "video1");
+            let link = dir.path().join("by-id");
+            std::os::unix::fs::symlink(&first, &link).unwrap();
+            let link_str = as_str(&link);
+            let watch = CardWatch::default();
+            watch.watch(&link_str, NodeId::of(&link_str));
+            watch.check();
+            assert!(!watch.take_returned());
+
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&second, &link).unwrap();
+            watch.check();
+            assert!(watch.take_returned(), "the link points at another node");
+        }
+
         /// Gone, then back: returned.
         #[test]
         fn gone_then_back_returns() {

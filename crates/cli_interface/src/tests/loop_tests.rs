@@ -65,6 +65,8 @@ struct Script {
     /// While such an open fails, remove this path: the card goes away
     /// mid-try. `None` leaves the path where it is.
     card_unplugs_on_fail: Option<String>,
+    /// The path to replug while the last of `card_fails_times` fails.
+    card_replugs_on_last_fail: Option<String>,
     /// What the card gives on its next reads; looked at before `video`.
     reads: VecDeque<Read>,
 }
@@ -83,6 +85,7 @@ impl Script {
             card_fails: false,
             card_fails_times: 0,
             card_unplugs_on_fail: None,
+            card_replugs_on_last_fail: None,
             reads: VecDeque::new(),
         }
     }
@@ -1006,6 +1009,14 @@ mod cards {
             if let Some(path) = &script.card_unplugs_on_fail {
                 let _ = std::fs::remove_file(path);
             }
+            // Or it is replugged during the last failing try: a new node,
+            // while the old one is kept so that it cannot be reused.
+            if script.card_fails_times == 0 {
+                if let Some(path) = script.card_replugs_on_last_fail.take() {
+                    let _ = std::fs::rename(&path, format!("{path}-old"));
+                    let _ = std::fs::write(&path, b"");
+                }
+            }
             return Err("scripted".to_string());
         }
         if script.video == Video::Ended {
@@ -1472,7 +1483,7 @@ mod cards {
     /// the monitor may have seen nothing — and the card still comes back:
     /// the node at the path is not the one the card was opened on.
     #[test]
-    fn a_card_replaced_before_the_loss_is_noticeed_comes_back() {
+    fn a_card_replaced_before_the_loss_is_noticed_comes_back() {
         let path = CardPath::new();
         let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
             script.video = Video::Pictures;
@@ -1974,6 +1985,73 @@ mod cards {
             problems(&running)
         );
         wait("the path to be watched", &running, || watch.is_watching());
+        running.stop();
+    }
+
+    /// The card that comes back is the one that was lost, also when it is
+    /// not the source the loop started on.
+    #[test]
+    fn a_card_chosen_after_the_start_is_the_one_that_comes_back() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![game(), path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        switch(&running, 1);
+        wait("the card to open", &running, || calls("card open") == 1);
+        let before = script().pictures;
+        wait("pictures of the card", &running, || script().pictures > before);
+        lose_and_return(&running, &path, &watch);
+        assert_eq!(calls("card open"), 2, "{:?}", script().calls);
+        running.stop();
+    }
+
+    /// Choosing the running card again, or a settings change that leaves it
+    /// running, does not start the loose-cable counting over.
+    #[test]
+    fn what_leaves_the_card_running_keeps_the_count() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        for _ in 0..3 {
+            lose_and_return(&running, &path, &watch);
+        }
+        // Both are read before the eleven read errors that lose the card.
+        switch(&running, 0);
+        apply(&running, vec![path.device(), game()]);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_problem(&running, KEEPS_DISCONNECTING);
+        running.stop();
+    }
+
+    /// A card replugged while the last try is failing is a new plug-in: it
+    /// gets its own tries.
+    #[test]
+    fn a_card_replugged_during_the_last_try_is_tried_again() {
+        let path = CardPath::new();
+        let (running, watch) = start_returning(vec![path.device()], Duration::ZERO, |script| {
+            script.video = Video::Pictures;
+        });
+        wait("pictures", &running, || script().pictures > 0);
+        path.unplug();
+        script().video = Video::Broken(11);
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        path.plug();
+        {
+            let mut script = script();
+            script.video = Video::Pictures;
+            script.card_fails_times = 3;
+            script.card_replugs_on_last_fail = Some(path.path.clone());
+        }
+        let before = script().pictures;
+        wait("the card to come back", &running, || {
+            watch.check();
+            script().pictures > before
+        });
+        assert_eq!(calls("card open"), 5, "the start, three tries and one more: {:?}", script().calls);
         running.stop();
     }
 }

@@ -216,8 +216,9 @@ fn open_session(
 /// the running source (`current`) then goes on untouched. The error text is
 /// what the overlay shows.
 ///
-/// Callers clear the capture-problem line before calling this, so a return
-/// try changes nothing on screen until it works. The error says whether the
+/// Start-up and switch clear the capture-problem line before calling this.
+/// A return try does not, so it changes nothing on screen until it works
+/// and the start-up path then clears the line. The error says whether the
 /// card is in use in another Pouncelot window.
 pub(crate) fn create_capture_for_feed(
     app_config: &device_manager::AppConfig,
@@ -1035,11 +1036,14 @@ fn card_return_try(
     window: &WindowProxy,
     tries: u32,
 ) -> CardReturnTry {
+    // The node this try is about, read before the open: a plug-in while the
+    // open runs is then a new node for the watch.
+    let node = app_config.devices.get(feed).and_then(card_path).and_then(device_manager::NodeId::of);
     match create_capture_for_feed(app_config, feed, &mut None, app_overrides, shared) {
         Ok(source) => {
-            // The card is back: the watch is done and the loss line goes.
+            // The card is back: the watch is done. The start-up path, which
+            // runs this source next, clears the loss line.
             card_return.watch.clear();
-            publish_capture_problem(window, None);
             CardReturnTry::Opened(source)
         }
         Err(e) => {
@@ -1067,7 +1071,7 @@ fn card_return_try(
                 // No tries left: say why, and watch for a new plug-in (a new
                 // node) that starts the tries over.
                 publish_capture_problem(window, Some(e.text));
-                card_return.watch.watch(path, device_manager::NodeId::of(path));
+                card_return.watch.watch(path, node);
                 return CardReturnTry::Done;
             }
             CardReturnTry::Again(tries - 1, Instant::now() + card_return.delay)
@@ -1354,9 +1358,6 @@ pub(crate) fn spawn_capture_thread(
                         switches.clear();
                     }
                     if let Some((epoch, devices, active)) = apply {
-                        // A choice by hand starts the loose-cable counting
-                        // over (plan T8c, row M).
-                        return_history.clear();
                         let step = windowing::live_apply::plan_capture_apply(
                             &app_config.devices,
                             Some(current.feed),
@@ -1377,6 +1378,12 @@ pub(crate) fn spawn_capture_thread(
                             active,
                             step
                         );
+                        // A change that restarts or ends the source starts the
+                        // loose-cable counting over (plan T8c, row M); one
+                        // that leaves the running source alone does not.
+                        if !matches!(step, windowing::live_apply::CaptureApply::Retarget(_)) {
+                            return_history.clear();
+                        }
                         match step {
                             windowing::live_apply::CaptureApply::Retarget(i) => {
                                 // The running pipeline is still the right one —
@@ -1429,9 +1436,6 @@ pub(crate) fn spawn_capture_thread(
                         let Some(device) = app_config.devices.get(new_feed) else {
                             continue;
                         };
-                        // A choice by hand starts the loose-cable counting
-                        // over (plan T8c, row M).
-                        return_history.clear();
                         // Choosing the current source again does nothing, except
                         // for a network source without a session: that starts
                         // over, also when it was parked.
@@ -1458,6 +1462,10 @@ pub(crate) fn spawn_capture_thread(
                             // shown only briefly.
                             publish_capture_problem(&redraw_proxy_holder, Some(rej.reason));
                             problem_clear_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+                        } else {
+                            // Another source chosen by hand starts the
+                            // loose-cable counting over (plan T8c, row M).
+                            return_history.clear();
                         }
                     }
                     // A password was saved. That changes nothing in the source

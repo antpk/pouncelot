@@ -3,14 +3,14 @@ title: 'T8c: a lost capture card comes back by itself'
 type: feature
 ticket: ''
 created: '2026-12-28'
-status: ready-for-dev
+status: in-review
 baseline_revision: '6bd1ef99e3c510ad259a260d4e83a1485afe0fcb'
 route: full
 route_source: auto
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [adversarial, edge-case-hunter, verification-gap]
 review_loop_iteration: 0
 context:
   - _bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md
@@ -106,6 +106,36 @@ context:
 - 2026-12-28, building: the "comes back by itself" text is only for a card that is watched (the idle state). A rejected switch keeps the old "then choose it again" line, or it would promise a return that never happens (row O).
 
 ## Review Triage Log
+
+Readers: Gemini Helium (adversarial A, edge cases H, verification gaps G) and Qwen (edge cases Q).
+
+| Finding | Verdict | Route | Evidence |
+| --- | --- | --- | --- |
+| G1 no test loses a card that was chosen after the start (`next_feed = current.feed`) | medium | patch | Pre-verified by the lens; test added. |
+| Q1 choosing the running card again clears the loose-cable count | low | patch | The clear ran before the no-op check; moved to the successful switch. |
+| H2 the same, also for a switch that fails | low | patch | Same cause and fix as Q1. |
+| A5 the same | low | patch | Same cause and fix as Q1. |
+| A4 a settings change that only moves the index clears the count | low | patch | `Retarget` leaves the card running; it no longer clears. |
+| H3 the same | low | patch | Same as A4. |
+| H5 a replug during the last failing try is missed | low | patch | The node was read after the open; now read before it. Test added. |
+| A3 the success path clears the message twice; the doc comment is wrong | low | patch | Both true; extra call removed, comment corrected. |
+| A12a typo in a test name | low | patch | Renamed. |
+| A12b no test for keeping the count | low | patch | Test added with Q1 and A4. |
+| A12c no test for a symlinked card path | low | patch | Unit test added in `card_watch.rs`. |
+| A12d no loop test with a real monitor poll | false | reject | `monitor_loop_checks_the_watch` runs a real monitor; the loop only reads the flag. |
+| A12e no test for a command sent while the card opens | low | reject | The behaviour of A2, which is kept as it is. |
+| A1 a new node resets a waiting return | false | reject | The monitor looks every 2 s and a try is due after 1 s, so a try always runs first; a new node earns new tries. |
+| H4 the same | false | reject | As A1. |
+| A2 a command sent while the card opens is handled only after it opened | low | reject | The check is made at the moment of opening; the command wins on the next pass, as for any open. A fix adds a branch and state for a window of one open call. |
+| A6 node unreadable before a successful open | low | reject | Needs the path to appear between two calls; a fix adds a guard. |
+| H6 the same | low | reject | As A6. |
+| A7 `card_return_try` is not Linux-only; "Can't open" does not mention replugging | false | reject | Nothing arms the watch elsewhere, so it never runs; the message is the one the matrix (row I) asks for. |
+| A8 the watch is armed before the old capture is closed | false | reject | The flag is read only in the idle state, after `continue 'run` dropped the capture. |
+| A9 the return history grows without bound | false | reject | Every return follows a loss or a choice; a loss prunes and a choice clears. |
+| A10 `stat` under the watch's lock could stall | false | reject | A `stat` in devtmpfs does not call the V4L2 driver. |
+| A11 the mid-try test removes the file, so its node could be reused | false | reject | That path re-arms with no node, so any node counts. |
+| A13 a `stat` error other than "not found" reads as gone | false | reject | `stat` needs only access to the folders; udev changing a device's rights does not affect it. |
+| H1 the card appears between the failed open and the second look at its path | low | reject | A window between two adjacent calls; the user can choose the card. A fix adds a condition. |
 
 ## Verification
 
