@@ -6,19 +6,45 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Every folder and file named below must exist. A moved or renamed one would
+# otherwise leave a list, or the search itself, silently matching nothing.
+missing=0
+allow() { # folders (ending in /) and files; prints the pattern that allows them
+	local path pattern=''
+	for path in "$@"; do
+		if [ ! -e "$path" ]; then
+			echo "check-source-kinds.sh: $path does not exist" >&2
+			return 1
+		fi
+		[[ $path == */ ]] || path="$path:"
+		pattern+="|${path//./\\.}"
+	done
+	printf '^(%s)' "${pattern#|}"
+}
+
 # The config itself, its validation, the editors and labels, and the one list
 # of drivers.
-kinds='^crates/(pouncelot-config/src/|device_manager/src/config\.rs|windowing/src/settings/(settings_panel|source_editor|sources_list)\.rs|cli_interface/src/feeds/(drivers|[a-z]+_feed)\.rs)'
+kinds=$(allow crates/pouncelot-config/src/ \
+	crates/device_manager/src/config.rs \
+	crates/windowing/src/settings/{settings_panel,source_editor,sources_list}.rs \
+	crates/cli_interface/src/feeds/{drivers,*_feed}.rs) || missing=1
 # The parts of a driver, their tests, pairing (the command and the panel), the
 # check of a certificate, the Incus list in the settings, the log (which hides
 # RDP login secrets) and the shutdown (which waits for Incus consoles).
-crates='^crates/(cli_interface/src/startup/(cli_commands|log_setup|shutdown)\.rs|cli_interface/src/feeds/([a-z]+_feed|incus_wait)\.rs|cli_interface/src/tests/(incus_start_tests|[a-z]+_e2e_tests)\.rs|windowing/src/settings/(certificate_check|incus_picker|remote_editor|settings_panel)\.rs|windowing/src/input/(gamestream_sink|vnc_keysym)\.rs)'
+crates=$(allow crates/cli_interface/src/startup/{cli_commands,log_setup,shutdown}.rs \
+	crates/cli_interface/src/feeds/{*_feed,incus_wait}.rs \
+	crates/cli_interface/src/tests/{incus_start_tests,*_e2e_tests}.rs \
+	crates/windowing/src/settings/{certificate_check,incus_picker,remote_editor,settings_panel}.rs \
+	crates/windowing/src/input/{gamestream_sink,vnc_keysym}.rs) || missing=1
+searched=(crates/{cli_interface,windowing,device_manager,pouncelot-config}/src/)
+allow "${searched[@]}" >/dev/null || missing=1
+[ "$missing" -eq 0 ] || exit 1
 
 failed=0
 check() { # what to look for, files where it is fine, what to say
 	local found
 	local status=0
-	found=$(git grep -nE "$1" -- 'crates/cli_interface/src/*.rs' 'crates/windowing/src/*.rs' 'crates/device_manager/src/*.rs' 'crates/pouncelot-config/src/*.rs') || status=$?
+	found=$(git grep -nE "$1" -- "${searched[@]/%/*.rs}") || status=$?
 	# 1 is "nothing found"; anything above is a search that did not work.
 	[ "$status" -le 1 ] || exit "$status"
 	found=$(grep -vE "$2" <<<"$found" || true)
