@@ -3,13 +3,13 @@ title: 'Remove the windowing telemetry recorder and the telemetry log path'
 type: chore
 ticket: 'T8b'
 created: '2026-12-28'
-status: in-progress
+status: built
 baseline_revision: '4824009'
 route: oneshot
 route_source: pinned
 risk: low
-review: ''
-review_source: ''
+review: none
+review_source: pinned
 lenses_ran: []
 review_loop_iteration: 0
 followup_review_recommended: false
@@ -39,6 +39,31 @@ Oneshot route: the orchestrator's brief pins the exact items and limits, and the
 Limits from the brief: nothing else changes; no `cargo fmt`; no `git stash`; the untracked `moonlight_sys/` folder at the repo root is a leftover — never add, change or delete it, never `git add -A`. Commit message: `chore: remove the telemetry recorder and log path that only the removed feature used`.
 
 Done: deleted `crates/windowing/src/window/telemetry.rs`; removed the `pub mod telemetry` declaration from `crates/windowing/src/lib.rs`; removed the import, field, initialiser, `set_telemetry_recorder` and the PipelineEnd record block from `crates/windowing/src/window/window.rs` (FRAME_COUNTER statics kept — the every-30-frames debug log at window.rs:3431 still uses one); removed `TELEMETRY_FILE` and `telemetry_path()` from `crates/device_manager/src/app_paths.rs` and reworded the two doc comments (module header line 13, `fallback_dir` doc); `carry_over.rs` untouched. Docs: feature row gone from `docs/building.md`, "telemetry" dropped from the two `docs/architecture.md` mentions, `telemetry.jsonl` removed from the `docs/configuration.md` table row (the carry-over "not copied" bullet kept). No surprises; the code matched the main plan's code map exactly.
+
+## Auto Run Result
+
+Status: built
+
+**Summary:** Deleted the windowing telemetry recorder (`Stage`, `TelemetryRecorder`, the `telemetry_recorder` field/init/setter and the PipelineEnd record block in `render`) and the `device_manager` telemetry log path (`TELEMETRY_FILE`, `telemetry_path()`), plus stale doc mentions. Pure deletion; normal-build behaviour unchanged. `FRAME_COUNTER` and the overlay telemetry strip kept.
+
+**Files changed:**
+- `crates/windowing/src/window/telemetry.rs` -- deleted (25 lines)
+- `crates/windowing/src/lib.rs` -- removed the `#[path]` + `pub mod telemetry` declaration
+- `crates/windowing/src/window/window.rs` -- removed the import, field + doc, initialiser, `set_telemetry_recorder`, and the PipelineEnd record block
+- `crates/device_manager/src/app_paths.rs` -- removed `TELEMETRY_FILE`, `telemetry_path()`; reworded two doc comments; `carry_over.rs` untouched
+- `docs/building.md` -- removed the `telemetry` feature table row
+- `docs/architecture.md` -- dropped "telemetry" from the two `core_pipeline` mentions
+- `docs/configuration.md` -- removed `telemetry.jsonl` from the config-files table row; kept the carry-over "not copied" bullet
+- `_bmad-output/plan-t8b-remove-unused-code.md` -- ticked the three Part A boxes (task A2)
+
+**Review:** none, no lenses launched (pinned by the dispatch brief).
+
+**Verification (in the build image):**
+- `cargo check --all --all-targets` -- SUCCESS; no new warnings from `windowing` or `device_manager` (remaining warnings are pre-existing backlog in `rdp_client`, `pouncelot-config`, `gamestream_client`, `core_pipeline`, `cli_interface`).
+- `xvfb-run -a -s "-screen 0 1024x768x24" cargo test -p windowing -p device_manager -- --test-threads=1` -- SUCCESS; every test binary `ok`, 0 failed (138 + 888 + 7 + 4 + 7 + 22 + 3 + 1 passed, 3 ignored).
+- Commit `aa427bf`; `git status --short` afterwards shows only the untracked `moonlight_sys/` leftover, as expected.
+
+**Residual risks:** none known. The deleted setter had no remaining callers (verified by grep before deletion); the overlay strip and its tests are untouched and pass.
 
 ## Plan Change Log
 
