@@ -27,9 +27,11 @@ The capture thread and the main thread are joined by a channel with room for one
 
 ![Input goes from the window to an input sink and from there, depending on the source, to the other computer.](../assets/diagram-control.svg)
 
-The window talks to every kind of target through one trait, `InputSink` (`windowing/src/input_sink.rs`). None of its calls wait. VNC, SPICE and RDP share the queue in `remote_input`.
+The window talks to every kind of target through one trait, `InputSink` (`crates/windowing/src/input_sink.rs`). None of its calls wait. VNC, SPICE and RDP share the queue in `remote_input`.
 
 ## Crates
+
+The fourteen crates live in `crates/`.
 
 ![Five layers of crates: program, window, sources, shared parts, foundation.](../assets/diagram-crates.svg)
 
@@ -54,7 +56,7 @@ The window talks to every kind of target through one trait, `InputSink` (`window
 
 ```
 pouncelot/
-├── Cargo.toml                  # Workspace root (13 crates)
+├── Cargo.toml                  # Workspace root (14 crates)
 ├── Cargo.lock
 ├── Dockerfile                  # Ubuntu 22.04 + Rust 1.95 + FFmpeg 9.1 + dav1d + spice-gtk
 ├── Makefile                    # Container, native, Windows, macOS and AppImage targets
@@ -64,20 +66,21 @@ pouncelot/
 ├── licenses/                   # Notices for bundled libraries
 ├── docs/                       # The guides this page belongs to
 ├── .github/workflows/          # ci.yml (clippy + tests), build.yml (AppImage, zip, macOS app)
-├── cli_interface/              # pouncelot binary
-├── core_pipeline/              # Capture, conversion, pool, audio, benchmark, telemetry
-├── device_manager/             # Discovery, monitor, config, paths, secrets, claims
-├── gamestream_client/          # Sunshine / GameStream client
-├── incus_client/               # Incus API and console bridge
-├── input_forwarder/            # CH9329 serial HID forwarder
-├── moonlight_sys/              # FFI bindings + moonlight-common-c submodule
-├── pouncelot-config/           # Canonical config schema and validation
-├── pouncelot-types/            # BufferPool, FrameHandle, PoolBuffer
-├── remote_input/               # Window-to-driver input registry
-├── spice_client/               # SPICE driver (spice-client-glib)
-├── rdp_client/                 # RDP driver (IronRDP)
-├── vnc_client/                 # VNC driver (vnc-rs)
-├── windowing/                  # winit + wgpu + egui UI, settings, welcome screen
+├── crates/                     # The workspace crates
+│   ├── cli_interface/          # pouncelot binary
+│   ├── core_pipeline/          # Capture, conversion, pool, audio, benchmark, telemetry
+│   ├── device_manager/         # Discovery, monitor, config, paths, secrets, claims
+│   ├── gamestream_client/      # Sunshine / GameStream client
+│   ├── incus_client/           # Incus API and console bridge
+│   ├── input_forwarder/        # CH9329 serial HID forwarder
+│   ├── moonlight_sys/          # FFI bindings + moonlight-common-c submodule
+│   ├── pouncelot-config/       # Canonical config schema and validation
+│   ├── pouncelot-types/        # BufferPool, FrameHandle, PoolBuffer
+│   ├── remote_input/           # Window-to-driver input registry
+│   ├── spice_client/           # SPICE driver (spice-client-glib)
+│   ├── rdp_client/             # RDP driver (IronRDP)
+│   ├── vnc_client/             # VNC driver (vnc-rs)
+│   └── windowing/              # winit + wgpu + egui UI, settings, welcome screen
 ├── scripts/                    # Packaging, cross-build and SSH test scripts
 ├── tools/                      # linuxdeploy & appimagetool (not in git)
 ├── _bmad/                      # BMad config

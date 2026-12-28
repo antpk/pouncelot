@@ -27,7 +27,7 @@ for p in pkgs:
         break
 ")
 if [[ -z "$VERSION" ]]; then
-  echo "❌ ERROR: Could not extract version from cli_interface/Cargo.toml"
+  echo "❌ ERROR: Could not extract version from crates/cli_interface/Cargo.toml"
   exit 1
 fi
 echo "📦 Building AppImage v${VERSION}"

@@ -4,7 +4,7 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../assets/pouncelot.ico");
+    println!("cargo:rerun-if-changed=../../assets/pouncelot.ico");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -12,7 +12,7 @@ fn main() {
     let script = out.join("pouncelot.rc");
     let object = out.join("pouncelot-icon.o");
     let icon = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-        .join("../assets/pouncelot.ico");
+        .join("../../assets/pouncelot.ico");
     let icon = icon.display().to_string().replace('\\', "/");
     std::fs::write(&script, format!("1 ICON \"{icon}\"\n")).expect("write the icon script");
     let done = Command::new("llvm-windres")

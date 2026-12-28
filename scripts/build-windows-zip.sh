@@ -10,7 +10,7 @@ libs="$("$here/fetch-windows-libs.sh")"
 
 "$here/cargo-windows.sh" build --locked --release -p cli_interface
 exe="$CARGO_TARGET_DIR/x86_64-pc-windows-gnullvm/release/pouncelot.exe"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' cli_interface/Cargo.toml | head -1)"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/cli_interface/Cargo.toml | head -1)"
 name="pouncelot-$version-windows-x86_64"
 
 work="$(mktemp -d)"

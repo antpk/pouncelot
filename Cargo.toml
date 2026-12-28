@@ -1,20 +1,20 @@
 [workspace]
 resolver = "2"
 members = [
-    "core_pipeline",
-    "cli_interface",
-    "device_manager",
-    "gamestream_client",
-    "incus_client",
-    "input_forwarder",
-    "moonlight_sys",
-    "pouncelot-config",
-    "pouncelot-types",
-    "rdp_client",
-    "remote_input",
-    "spice_client",
-    "vnc_client",
-    "windowing",
+    "crates/core_pipeline",
+    "crates/cli_interface",
+    "crates/device_manager",
+    "crates/gamestream_client",
+    "crates/incus_client",
+    "crates/input_forwarder",
+    "crates/moonlight_sys",
+    "crates/pouncelot-config",
+    "crates/pouncelot-types",
+    "crates/rdp_client",
+    "crates/remote_input",
+    "crates/spice_client",
+    "crates/vnc_client",
+    "crates/windowing",
 ]
 
 [profile.release]

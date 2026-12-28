@@ -2,7 +2,7 @@
 
 [Back to the README](../README.md)
 
-Always clone with submodules so `moonlight_sys/moonlight-common-c` is present:
+Always clone with submodules so `crates/moonlight_sys/moonlight-common-c` is present:
 
 ```bash
 git clone --recurse-submodules https://github.com/antpk/pouncelot.git

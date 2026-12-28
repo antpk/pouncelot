@@ -63,7 +63,7 @@ fn port_range_for(kind: WelcomeRemoteKind) -> (u16, u16) {
 const ICON_SIZE: f32 = 56.0;
 
 /// The app icon, embedded so the welcome screen needs no files at runtime.
-const ICON_PNG: &[u8] = include_bytes!("../../assets/pouncelot-128.png");
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/pouncelot-128.png");
 
 /// The host box of the row that adds a remote machine.
 const HOST_FIELD: &str = "welcome-host-field";

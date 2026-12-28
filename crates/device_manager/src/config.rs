@@ -493,7 +493,7 @@ mod tests {
     use std::io::Write;
 
     /// The shipped sample, compiled in: the tests may run on another computer.
-    const SAMPLE: &str = include_str!("../../sample_config.yaml");
+    const SAMPLE: &str = include_str!("../../../sample_config.yaml");
 
     fn write_config(dir: &tempfile::TempDir, yaml: &str) -> String {
         let path = dir.path().join("config.yaml");

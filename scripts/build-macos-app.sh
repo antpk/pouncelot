@@ -18,7 +18,7 @@ fi
 
 spice="$("$here/build-macos-spice.sh" "$("$here/build-macos-libs.sh")")"
 "$here/cargo-macos.sh" build --locked --release -p cli_interface
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' cli_interface/Cargo.toml | head -1)"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/cli_interface/Cargo.toml | head -1)"
 
 app="$dev/Pouncelot.app"
 rm -rf "$app"
