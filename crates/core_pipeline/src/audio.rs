@@ -101,7 +101,11 @@ impl RingBuffer {
 
     pub fn new(capacity: usize) -> Self {
         // Enforce minimum capacity to prevent panic on zero-capacity (e.g., latency_ms=0).
+        // Sound is written as whole stereo frames (left, right): an even
+        // capacity keeps the number of dropped samples on overflow even, so
+        // left and right never swap.
         let capacity = capacity.max(64);
+        let capacity = capacity + (capacity % 2);
         Self {
             inner: Mutex::new(RingBufferInner {
                 buffer: vec![0i16; capacity],
@@ -113,27 +117,47 @@ impl RingBuffer {
         }
     }
 
+    /// Copy `src` into `buffer` starting at `pos`, wrapping around the end.
+    /// At most two block copies, no allocation — the audio callbacks must not
+    /// allocate.
+    fn copy_block(buffer: &mut [i16], pos: usize, src: &[i16]) {
+        let first = src.len().min(buffer.len() - pos);
+        buffer[pos..pos + first].copy_from_slice(&src[..first]);
+        if first < src.len() {
+            buffer[..src.len() - first].copy_from_slice(&src[first..]);
+        }
+    }
+
     pub fn write(&self, samples: &[i16]) -> usize {
+        let n = samples.len();
+        if n == 0 {
+            return 0;
+        }
         let mut inner = self.lock_safe();
-        let mut written = 0;
+        let avail = Self::calc_avail(inner.read_pos, inner.write_pos, self.capacity, inner.full);
+        let free = self.capacity - avail;
 
-        for sample in samples {
-            if inner.full {
-                inner.read_pos = (inner.read_pos + 1) % self.capacity;
-                inner.full = false;
-            }
-
+        if n >= self.capacity {
+            // More samples than the ring can hold: keep only the newest ones.
+            let tail = &samples[n - self.capacity..];
             let wp = inner.write_pos;
-            inner.buffer[wp] = *sample;
-            inner.write_pos = (wp + 1) % self.capacity;
-            written += 1;
-
-            if inner.write_pos == inner.read_pos {
-                inner.full = true;
+            Self::copy_block(&mut inner.buffer, wp, tail);
+            inner.read_pos = wp;
+            inner.full = true;
+        } else {
+            // Drop the oldest samples the write would otherwise overwrite.
+            let drop = n.saturating_sub(free);
+            if drop > 0 {
+                inner.read_pos = (inner.read_pos + drop) % self.capacity;
             }
+            let wp = inner.write_pos;
+            Self::copy_block(&mut inner.buffer, wp, samples);
+            inner.write_pos = (wp + n) % self.capacity;
+            inner.full = inner.write_pos == inner.read_pos;
         }
 
-        written
+        // The return value stays as before: all samples given.
+        n
     }
 
     pub fn read(&self, output: &mut [i16]) -> usize {
@@ -141,20 +165,38 @@ impl RingBuffer {
         let avail = Self::calc_avail(inner.read_pos, inner.write_pos, self.capacity, inner.full);
 
         if avail == 0 {
-            output.iter_mut().for_each(|s| *s = 0);
+            output.fill(0);
             return output.len();
         }
 
         let n = avail.min(output.len());
         let rp = inner.read_pos;
-        for i in 0..n {
-            output[i] = inner.buffer[(rp + i) % self.capacity];
+        let first = n.min(self.capacity - rp);
+        output[..first].copy_from_slice(&inner.buffer[rp..rp + first]);
+        if first < n {
+            output[first..n].copy_from_slice(&inner.buffer[..n - first]);
         }
+        // The rest of the output is silence, not whatever was in it before.
+        output[n..].fill(0);
+
         inner.read_pos = (rp + n) % self.capacity;
-        if inner.read_pos == inner.write_pos {
+        // A read that took at least one sample frees space: `full` must not
+        // survive it, or `available()` would claim the ring is full, old
+        // sound would play again, and the next write would drop a sample it
+        // need not drop.
+        if n > 0 {
             inner.full = false;
         }
         n
+    }
+
+    /// Empty the ring: it holds nothing afterwards, `available()` is 0, and
+    /// the next read gives silence. Used when a source is switched away.
+    pub fn clear(&self) {
+        let mut inner = self.lock_safe();
+        inner.read_pos = 0;
+        inner.write_pos = 0;
+        inner.full = false;
     }
 
     pub fn available(&self) -> usize {
@@ -2202,6 +2244,241 @@ mod tests {
         assert_eq!(read, 200);
         assert_eq!(&output[0..100], &batch1[..]);
         assert_eq!(&output[100..200], &batch2[..]);
+    }
+
+    /// Fills `output` with a marker so any sample the ring does not hand out
+    /// is visible as the marker still being there.
+    fn marked_output(len: usize) -> Vec<i16> {
+        vec![MARKER; len]
+    }
+
+    /// A value no real sample has, so "untouched" is easy to see.
+    const MARKER: i16 = -999;
+
+    /// Row R1 and R2: a partial read of a full buffer fills the end of the
+    /// output with silence and clears `full`, so `available()` is right and
+    /// the next read hands out only new sound, never old sound again.
+    #[test]
+    fn ring_buffer_partial_read_of_a_full_ring_clears_full_and_fills_the_tail() {
+        let rb = RingBuffer::new(64);
+        let samples: Vec<i16> = (0..64).map(|i| i as i16).collect();
+        rb.write(&samples);
+        assert_eq!(rb.available(), 64);
+
+        let mut output = marked_output(32);
+        assert_eq!(rb.read(&mut output), 32);
+        assert_eq!(&output[..32], &samples[..32]);
+
+        // The ring is no longer full: only the 32 samples still held are
+        // available, not the whole capacity.
+        assert_eq!(rb.available(), 32, "a partial read must clear full");
+
+        // The second read asks for more than is left: the rest, then silence.
+        let mut output2 = marked_output(48);
+        assert_eq!(rb.read(&mut output2), 32);
+        assert_eq!(&output2[..32], &samples[32..]);
+        assert!(
+            output2[32..].iter().all(|&s| s == 0),
+            "the end of the output must be silence, not old sound or the marker"
+        );
+    }
+
+    /// Row R3: after a partial read of a full buffer, a write that fits drops
+    /// no sample too many and keeps the order.
+    #[test]
+    fn ring_buffer_write_after_a_partial_read_drops_no_sample_too_many() {
+        let rb = RingBuffer::new(64);
+        let samples: Vec<i16> = (0..64).map(|i| i as i16).collect();
+        rb.write(&samples);
+
+        let mut output = marked_output(32);
+        assert_eq!(rb.read(&mut output), 32);
+
+        // 32 samples are held, 32 slots are free; a write of 16 fits.
+        let more: Vec<i16> = (64..80).map(|i| i as i16).collect();
+        assert_eq!(rb.write(&more), 16);
+        assert_eq!(rb.available(), 48);
+
+        let mut rest = marked_output(48);
+        assert_eq!(rb.read(&mut rest), 48);
+        let mut expected = samples[32..].to_vec();
+        expected.extend_from_slice(&more);
+        assert_eq!(rest, expected, "the write must drop nothing and keep the order");
+    }
+
+    /// Row R1: a read longer than the data fills the rest of the output with
+    /// silence, also when the data wraps around the end of the buffer.
+    #[test]
+    fn ring_buffer_read_longer_than_the_data_fills_the_tail_with_silence() {
+        // Simple case: less data than the output.
+        let rb = RingBuffer::new(64);
+        rb.write(&[7i16; 5]);
+        let mut output = marked_output(20);
+        assert_eq!(rb.read(&mut output), 5);
+        assert_eq!(&output[..5], &[7i16; 5]);
+        assert!(output[5..].iter().all(|&s| s == 0), "the tail must be silence");
+
+        // The data wraps around the end of the buffer.
+        let rb = RingBuffer::new(64);
+        rb.write(&[1i16; 60]);
+        let mut out = vec![0i16; 60];
+        assert_eq!(rb.read(&mut out), 60); // empties it; read_pos is now 60
+        rb.write(&[2i16; 8]); // wraps: positions 60..64, then 0..4
+        let mut output = marked_output(20);
+        assert_eq!(rb.read(&mut output), 8);
+        assert_eq!(&output[..8], &[2i16; 8]);
+        assert!(output[8..].iter().all(|&s| s == 0), "the tail must be silence");
+    }
+
+    /// Samples arrive as whole stereo frames, so the capacity is rounded up
+    /// to an even number: with an odd capacity the drop count on overflow is
+    /// odd and left and right swap.
+    #[test]
+    fn ring_buffer_rounds_an_odd_capacity_up_and_keeps_left_right_apart() {
+        let rb = RingBuffer::new(65);
+        assert_eq!(rb.capacity % 2, 0, "an odd capacity must be rounded up to even");
+        assert!(rb.capacity >= 64);
+
+        // Overflow the ring repeatedly with (left, right) pairs, left
+        // positive and right negative. Every read must still start with a
+        // left sample.
+        for counter in 1i16..11 {
+            let batch: Vec<i16> = (0..50).flat_map(|_| [counter, -counter]).collect();
+            rb.write(&batch); // 100 samples, more than the capacity
+        }
+        let mut output = vec![0i16; rb.capacity];
+        assert_eq!(rb.read(&mut output), rb.capacity);
+        // The capacity is even, so the samples form whole pairs.
+        for i in (0..output.len()).step_by(2) {
+            assert!(
+                output[i] > 0 && output[i + 1] < 0,
+                "left and right swapped: pair is ({}, {})",
+                output[i],
+                output[i + 1]
+            );
+        }
+    }
+
+    /// A write longer than the capacity keeps the newest samples; the return
+    /// value stays as today: all samples given.
+    #[test]
+    fn ring_buffer_write_longer_than_the_capacity_keeps_the_newest_samples() {
+        let rb = RingBuffer::new(64);
+        let samples: Vec<i16> = (0..200).map(|i| i as i16).collect();
+        assert_eq!(rb.write(&samples), 200);
+        assert_eq!(rb.available(), 64);
+
+        let mut output = marked_output(64);
+        assert_eq!(rb.read(&mut output), 64);
+        assert_eq!(output, &samples[136..200], "the newest 64 samples must stay");
+    }
+
+    /// Row R5: `clear()` empties the ring — empty, half-full, full and
+    /// wrapped alike — and the next read is silence.
+    #[test]
+    fn ring_buffer_clear_empties_the_ring() {
+        // Empty ring.
+        let rb = RingBuffer::new(64);
+        rb.clear();
+        assert_eq!(rb.available(), 0);
+
+        // Half full.
+        let rb = RingBuffer::new(64);
+        rb.write(&[1i16; 32]);
+        rb.clear();
+        assert_eq!(rb.available(), 0);
+        let mut output = marked_output(10);
+        assert_eq!(rb.read(&mut output), 10);
+        assert!(output.iter().all(|&s| s == 0), "after clear a read is silence");
+
+        // Full.
+        let rb = RingBuffer::new(64);
+        rb.write(&[3i16; 64]);
+        rb.clear();
+        assert_eq!(rb.available(), 0);
+        assert_eq!(rb.free_space(), 64);
+
+        // Wrapped: read some, write more so the positions wrap around.
+        let rb = RingBuffer::new(64);
+        rb.write(&[4i16; 60]);
+        let mut out = vec![0i16; 60];
+        rb.read(&mut out);
+        rb.write(&[5i16; 40]); // wraps around the end
+        rb.clear();
+        assert_eq!(rb.available(), 0);
+        let mut output = marked_output(10);
+        assert_eq!(rb.read(&mut output), 10);
+        assert!(output.iter().all(|&s| s == 0));
+
+        // The ring still works after clear.
+        rb.write(&[6i16; 8]);
+        let mut output = vec![0i16; 8];
+        assert_eq!(rb.read(&mut output), 8);
+        assert_eq!(output, vec![6i16; 8]);
+    }
+
+    /// A tiny fixed-seed generator (xorshift64), so the random series test is
+    /// deterministic without a new dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// Row R6: over a long pseudo-random series of writes and reads of many
+    /// lengths — 0 included — the ring gives exactly the same outputs,
+    /// return values and `available()` as a simple reference model on a
+    /// `VecDeque<i16>` that drops the oldest samples. Block copying must be
+    /// indistinguishable from sample-by-sample copying.
+    #[test]
+    fn ring_buffer_matches_a_reference_model_over_a_long_random_series() {
+        const CAP: usize = 300;
+        let rb = RingBuffer::new(CAP);
+        let mut model: std::collections::VecDeque<i16> = std::collections::VecDeque::new();
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+
+        for step in 0..20_000u64 {
+            let write = (rng.next() % 400) as usize;
+            if write > 0 {
+                let samples: Vec<i16> = (0..write)
+                    .map(|_| (rng.next() % 20_001) as i16 - 10_000)
+                    .collect();
+                assert_eq!(rb.write(&samples), write);
+                for s in &samples {
+                    model.push_back(*s);
+                }
+                // The ring holds the newest `CAP` samples; the model drops
+                // the oldest ones the same way.
+                while model.len() > CAP {
+                    model.pop_front();
+                }
+            }
+
+            let read = (rng.next() % 400) as usize; // 0 included
+            let mut output = marked_output(read);
+            let got = rb.read(&mut output);
+            // An empty ring hands out silence for the whole output (row R4),
+            // so the return value is the output length there; otherwise it is
+            // the number of samples taken.
+            let copied = model.len().min(read);
+            let want = if model.is_empty() { read } else { copied };
+            assert_eq!(got, want, "step {step}: read return value");
+            assert_eq!(
+                &output[..copied],
+                &model.iter().take(copied).copied().collect::<Vec<_>>()[..],
+                "step {step}: read contents"
+            );
+            assert!(output[copied..].iter().all(|&s| s == 0), "step {step}: tail must be silence");
+            model.drain(..copied);
+
+            assert_eq!(rb.available(), model.len(), "step {step}: available()");
+            assert_eq!(rb.free_space(), CAP - model.len(), "step {step}: free_space()");
+        }
     }
 
     #[test]
