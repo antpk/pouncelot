@@ -720,6 +720,90 @@ fn find_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, Au
     Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
 }
 
+/// Decide whether the device with ALSA id `device_id` and description name
+/// `description_name` is the capture card the user named as `wanted`.
+///
+/// Strict by design — a restart must never open the wrong device (e.g. the
+/// microphone that happens to be the default input) — so there are no
+/// substring matches at all:
+/// - the device's ALSA id equals `wanted` exactly;
+/// - `wanted` carries a card number (`plughw:3,0`, `hw:3,0`,
+///   `plughw:CARD=3,DEV=0`) and the id equals that card's named form, the
+///   same plugin prefix with `CARD=<card 3's name>,DEV=0`, resolved through
+///   `card_name_for_index`;
+/// - `wanted` is not an ALSA name at all and equals the description's name
+///   (`DeviceDescription::name()`) exactly.
+///
+/// An empty `wanted` never matches. `card_name_for_index` maps a card index
+/// to its ALSA card name (in production [`get_card_name_for_index`]; tests
+/// pass a fake).
+fn alsa_device_matches(
+    device_id: &str,
+    description_name: &str,
+    wanted: &str,
+    card_name_for_index: impl Fn(i32) -> Option<String>,
+) -> bool {
+    if wanted.is_empty() {
+        return false;
+    }
+
+    // Exact id match: covers any exact pcm name, e.g. "plughw:CARD=UVC,DEV=0".
+    if device_id == wanted {
+        return true;
+    }
+
+    match parse_alsa_device_name(wanted) {
+        // Numeric card reference: "plughw:N,D"/"hw:N,D" parse to (N, "");
+        // "plughw:CARD=N,DEV=0" parses to (-1, "N") — a numeric card name.
+        Some((card_idx, card_name)) => {
+            let number = if card_idx >= 0 {
+                Some(card_idx)
+            } else {
+                card_name.parse::<i32>().ok()
+            };
+            match number.and_then(|idx| card_name_for_index(idx)) {
+                Some(name) => {
+                    let prefix = wanted.split(':').next().unwrap_or("");
+                    device_id == format!("{}:CARD={},DEV=0", prefix, name)
+                }
+                // The card number is unknown (the card is not in
+                // /proc/asound/cards): nothing can be confirmed, so nothing
+                // matches — a restart is not a discovery.
+                None => false,
+            }
+        }
+        // Not an ALSA name: only an exact match on the description's name.
+        None => description_name == wanted,
+    }
+}
+
+/// Find the input device whose ALSA id or description name equals `name`
+/// exactly — no substring matches, no default-input fallback. Used only by
+/// [`AudioPipeline::restart_capture`]: a lost capture card must reopen its
+/// own sound device, never the default input (which may be the user's
+/// microphone).
+fn find_strict_input_device(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
+    for device in host.input_devices().map_err(|e| {
+        AudioError::NoCaptureDevice(format!("Failed to enumerate input devices: {}", e))
+    })? {
+        // A device whose id or description cannot be read simply cannot be
+        // confirmed to match; skip it rather than guess.
+        let id = device.id().map(|id| id.1).unwrap_or_default();
+        let description_name = device
+            .description()
+            .map(|desc| desc.name().to_string())
+            .unwrap_or_default();
+        if alsa_device_matches(&id, &description_name, name, get_card_name_for_index) {
+            return Ok(device);
+        }
+    }
+
+    Err(AudioError::NoCaptureDevice(format!(
+        "Device '{}' not found",
+        name
+    )))
+}
+
 fn find_output_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
     // First try exact substring match
     for device in host.output_devices().map_err(|_| AudioError::NoPlaybackDevice)? {
@@ -851,6 +935,11 @@ pub struct AudioCaptureStream {
     active: Arc<Mutex<bool>>,
     /// Configured sample rate for this capture stream.
     config_sample_rate: u32,
+    /// True when [`AudioPipeline::stop_capture`] closed this capture's
+    /// stream because the card was lost. Cleared only when a restart
+    /// succeeds; on any restart error it stays set, so the next choice
+    /// retries instead of leaving the card silent forever.
+    stopped_pending_restart: bool,
 }
 
 impl AudioCaptureStream {
@@ -871,6 +960,7 @@ impl AudioCaptureStream {
             ring_buffer: Arc::new(RingBuffer::new(capacity)),
             active: Arc::new(Mutex::new(false)),
             config_sample_rate: sample_rate,
+            stopped_pending_restart: false,
         }
     }
 
@@ -903,6 +993,15 @@ impl AudioCaptureStream {
 
         let host = cpal::default_host();
         let device = self.select_input_device(&host)?;
+        self.start_on_device(device)
+    }
+
+    /// Builds, plays and installs the capture stream on an already-chosen
+    /// device. Split out of [`Self::start`] so
+    /// [`AudioPipeline::restart_capture`] can start on the device its strict
+    /// search found, instead of [`Self::select_input_device`], which falls
+    /// back to the default input when the named device is missing.
+    fn start_on_device(&mut self, device: cpal::Device) -> Result<(), AudioError> {
         let sample_rate = self.config_sample_rate;
         let channels = self.detect_channels(&device)?;
 
@@ -1383,6 +1482,101 @@ impl AudioPipeline {
         Ok(())
     }
 
+    /// Close one registered capture's stream — the capture card's sound was
+    /// lost with the card. The capture remembers it was stopped this way, so
+    /// [`Self::restart_capture`] reopens it only when the card is chosen
+    /// again; if it was the active device, the pipeline forgets it, so a
+    /// later [`Self::set_active_device`] with the same name really switches.
+    /// An unknown name does nothing.
+    pub fn stop_capture(&mut self, name: &str) {
+        let Some(capture) = self.captures.get_mut(name) else {
+            return;
+        };
+        let had_stream = capture
+            .stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        let _ = capture.stop();
+        if had_stream {
+            capture.stopped_pending_restart = true;
+        }
+        if self.active_device.as_deref() == Some(name) {
+            self.active_device = None;
+        }
+    }
+
+    /// Restart one registered capture's sound after its card was lost and
+    /// chosen again.
+    ///
+    /// Does something only when [`Self::stop_capture`] closed its stream, or
+    /// its stream is still there but no longer active (it died by an error);
+    /// a running capture, and one that never had a stream, are left
+    /// untouched. The capture's own named input device must be findable —
+    /// the search is exact (see [`alsa_device_matches`]) and never falls
+    /// back to the default input, which may be the user's microphone. On any
+    /// error the capture stays marked stopped, so the next choice retries,
+    /// and no stream is left open. An unknown name does nothing.
+    pub fn restart_capture(&mut self, name: &str) -> Result<(), AudioError> {
+        self.restart_capture_inner(name, find_strict_input_device)
+    }
+
+    /// The body of [`Self::restart_capture`], with the device search taken
+    /// as a parameter so tests can pass a fake search and never touch a
+    /// sound device.
+    fn restart_capture_inner(
+        &mut self,
+        name: &str,
+        find_device: impl Fn(&cpal::Host, &str) -> Result<cpal::Device, AudioError>,
+    ) -> Result<(), AudioError> {
+        let Some(capture) = self.captures.get_mut(name) else {
+            return Ok(());
+        };
+
+        // Only a capture stopped by stop_capture, or one whose stream is
+        // still there but no longer active (it died by an error), is
+        // restarted. A running capture, and one that never had a stream,
+        // stay untouched.
+        let stream_present = capture
+            .stream
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if !capture.stopped_pending_restart && !(stream_present && !capture.is_active()) {
+            return Ok(());
+        }
+
+        // From here on every error path keeps the flag set, so the next
+        // choice retries instead of leaving the card silent forever.
+        capture.stopped_pending_restart = true;
+
+        // Close what is left before searching: a stream that died by an
+        // error is still installed, and no stream may be left open on any
+        // exit path.
+        let _ = capture.stop();
+
+        // A restart must use the card's own sound device. Without a named
+        // input device there is nothing to search for — fail before any
+        // device search rather than fall back to the default input.
+        let device_name = match capture.input_device_name.as_ref() {
+            Some(device_name) => device_name.clone(),
+            None => {
+                return Err(AudioError::NoCaptureDevice(format!(
+                    "Capture '{}' has no input device name configured",
+                    name
+                )));
+            }
+        };
+
+        let host = cpal::default_host();
+        let device = find_device(&host, &device_name)?;
+        capture.start_on_device(device)?;
+
+        capture.stopped_pending_restart = false;
+        info!("[audio-pipeline] restarted capture '{}'", name);
+        Ok(())
+    }
+
     pub fn stop(&mut self) {
         for capture in self.captures.values_mut() {
             let _ = capture.stop();
@@ -1795,5 +1989,290 @@ mod tests {
         capture.stop().expect("first stop");
         assert!(dropped.load(Ordering::SeqCst));
         capture.stop().expect("second stop must be a no-op");
+    }
+
+    // ============================================================
+    // AudioPipeline::stop_capture / restart_capture (task 5, second half)
+    // No sound device: the restart's device search is injected, and the
+    // captures carry fake streams.
+    // ============================================================
+
+    /// Build a pipeline (with playback installed) whose single capture `name`
+    /// has a fake stream installed and running. Returns the pipeline and the
+    /// fake stream's drop flag. No cpal host is touched.
+    fn pipeline_with_fake_capture(
+        name: &str,
+        input_device: Option<String>,
+    ) -> (AudioPipeline, Arc<AtomicBool>) {
+        let mut pipeline = pipeline_with_playback();
+        pipeline
+            .add_capture(name, input_device)
+            .expect("capture add");
+        let (fake, dropped, _pauses) = FakeStream::new();
+        let capture = pipeline.captures.get_mut(name).expect("capture installed");
+        *capture.stream.lock().expect("stream lock") = Some(Box::new(fake));
+        *capture.active.lock().expect("active lock") = true;
+        (pipeline, dropped)
+    }
+
+    /// A device search that counts its calls and always fails: a cpal
+    /// `Device` cannot be faked, so these tests exercise every restart path
+    /// up to (but not including) the successful start.
+    fn counting_failing_search(
+        counter: &Arc<AtomicUsize>,
+    ) -> impl Fn(&cpal::Host, &str) -> Result<cpal::Device, AudioError> {
+        let counter = Arc::clone(counter);
+        move |_host: &cpal::Host, name: &str| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(AudioError::NoCaptureDevice(format!("Device '{}' not found", name)))
+        }
+    }
+
+    #[test]
+    fn stop_capture_closes_the_stream_and_clears_only_its_own_active_device() {
+        let (mut pipeline, dropped) =
+            pipeline_with_fake_capture("card-a", Some("plughw:3,0".to_string()));
+        // A second capture with its own fake stream, to check that stopping
+        // one name leaves everything else alone.
+        pipeline.add_capture("card-b", None).expect("capture add");
+        let (fake_b, dropped_b, _) = FakeStream::new();
+        let cap_b = pipeline.captures.get_mut("card-b").expect("card-b");
+        *cap_b.stream.lock().expect("stream lock") = Some(Box::new(fake_b));
+        *cap_b.active.lock().expect("active lock") = true;
+
+        pipeline.set_active_device("card-b").expect("activate card-b");
+        pipeline.stop_capture("card-a");
+
+        // card-a's stream is closed and remembered as stopped.
+        assert!(dropped.load(Ordering::SeqCst), "stop_capture must close the stream");
+        assert!(pipeline.captures["card-a"].stopped_pending_restart);
+        // The active device was card-b, not card-a: it stays, and card-b is
+        // untouched.
+        assert_eq!(pipeline.active_device_name(), Some("card-b"));
+        assert!(!dropped_b.load(Ordering::SeqCst));
+        assert!(!pipeline.captures["card-b"].stopped_pending_restart);
+
+        // Stopping the active capture clears the active device, so a later
+        // set_active_device with the same name really switches.
+        pipeline.stop_capture("card-b");
+        assert!(dropped_b.load(Ordering::SeqCst));
+        assert!(pipeline.captures["card-b"].stopped_pending_restart);
+        assert_eq!(pipeline.active_device_name(), None);
+        pipeline
+            .set_active_device("card-b")
+            .expect("re-activating the cleared name must work");
+
+        // An unknown name does nothing at all.
+        pipeline.stop_capture("missing");
+        assert_eq!(pipeline.active_device_name(), Some("card-b"));
+    }
+
+    #[test]
+    fn restart_after_stop_capture_searches_again_while_the_device_is_missing() {
+        let (mut pipeline, dropped) =
+            pipeline_with_fake_capture("card", Some("plughw:3,0".to_string()));
+        pipeline.stop_capture("card");
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let search = counting_failing_search(&searches);
+
+        let err = pipeline
+            .restart_capture_inner("card", &search)
+            .expect_err("a missing device must fail the restart");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(searches.load(Ordering::SeqCst), 1, "the search must run once");
+        // No stream left open, and the flag stays set so the next choice
+        // retries.
+        assert!(pipeline.captures["card"]
+            .stream
+            .lock()
+            .expect("stream lock")
+            .is_none());
+        assert!(pipeline.captures["card"].stopped_pending_restart);
+
+        // A second restart searches again — the failed restart is retried,
+        // not forgotten.
+        let err = pipeline
+            .restart_capture_inner("card", &search)
+            .expect_err("still missing");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+
+        // An unknown name is a no-op, never an error.
+        pipeline
+            .restart_capture_inner("missing", &search)
+            .expect("unknown name must be Ok");
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn restart_without_a_device_name_fails_before_any_search() {
+        let (mut pipeline, dropped) = pipeline_with_fake_capture("card", None);
+        pipeline.stop_capture("card");
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let search = counting_failing_search(&searches);
+
+        let err = pipeline
+            .restart_capture_inner("card", &search)
+            .expect_err("a capture without a named device must not start");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(
+            searches.load(Ordering::SeqCst),
+            0,
+            "the device search must never run"
+        );
+        assert!(dropped.load(Ordering::SeqCst), "the old stream was closed");
+    }
+
+    #[test]
+    fn restart_leaves_a_running_capture_and_a_streamless_capture_untouched() {
+        // The helper installs a running capture: stream present and active.
+        let (mut pipeline, dropped) =
+            pipeline_with_fake_capture("card", Some("plughw:3,0".to_string()));
+        // And one that was added but never started: no stream, no flag.
+        pipeline
+            .add_capture("never-started", Some("plughw:4,0".to_string()))
+            .expect("capture add");
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let search = counting_failing_search(&searches);
+
+        pipeline
+            .restart_capture_inner("card", &search)
+            .expect("a running capture must be left alone");
+        assert_eq!(searches.load(Ordering::SeqCst), 0);
+        assert!(!dropped.load(Ordering::SeqCst), "the running stream stays");
+
+        pipeline
+            .restart_capture_inner("never-started", &search)
+            .expect("a capture that never had a stream must be left alone");
+        assert_eq!(searches.load(Ordering::SeqCst), 0);
+        assert!(!pipeline.captures["never-started"].stopped_pending_restart);
+    }
+
+    #[test]
+    fn restart_replaces_a_stream_that_died_by_an_error() {
+        // A stream that died by an error is still installed but no longer
+        // active: the restart must drop the old stream and search.
+        let (mut pipeline, dropped) =
+            pipeline_with_fake_capture("card", Some("plughw:3,0".to_string()));
+        {
+            let capture = pipeline.captures.get_mut("card").expect("card");
+            *capture.active.lock().expect("active lock") = false;
+        }
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let search = counting_failing_search(&searches);
+
+        let err = pipeline
+            .restart_capture_inner("card", &search)
+            .expect_err("the search fails in this test");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(searches.load(Ordering::SeqCst), 1, "the search must run");
+        assert!(dropped.load(Ordering::SeqCst), "the dead stream must be dropped");
+        // The flag was set on the way in and kept on the error path.
+        assert!(pipeline.captures["card"].stopped_pending_restart);
+    }
+
+    #[test]
+    fn alsa_device_matches_is_exact_only() {
+        // Card lookup used by these cases: card 3 is "UVC", card 5 is
+        // "Camera"; every other index is unknown.
+        let lookup = |idx: i32| -> Option<String> {
+            match idx {
+                3 => Some("UVC".to_string()),
+                5 => Some("Camera".to_string()),
+                _ => None,
+            }
+        };
+
+        // 1. Equal id.
+        assert!(alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:CARD=UVC,DEV=0",
+            &lookup
+        ));
+        // The same id with a different wanted name does not match by id.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:CARD=OTHER,DEV=0",
+            &lookup
+        ));
+
+        // 2. Card number translated through the lookup, for all three forms.
+        assert!(alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:3,0",
+            &lookup
+        ));
+        assert!(alsa_device_matches(
+            "hw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "hw:3,0",
+            &lookup
+        ));
+        assert!(alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:CARD=3,DEV=0",
+            &lookup
+        ));
+        // A different device number does not match.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:5,0",
+            &lookup
+        ));
+
+        // 3. Card number unknown: nothing matches.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "plughw:9,0",
+            &lookup
+        ));
+
+        // 4. A description that merely contains the digit or part of the
+        //    name does NOT match.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC3,DEV=0",
+            "UVC3 Capture",
+            "plughw:3,0",
+            &lookup
+        ));
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture 1080p",
+            "UVC",
+            &lookup
+        ));
+        assert!(!alsa_device_matches(
+            "plughw:CARD=HD50,DEV=0",
+            "HD50 WebCam",
+            "plughw:5,0",
+            &lookup
+        ));
+
+        // 5. Plain (non-ALSA) wanted name: exact description-name match.
+        assert!(alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "UVC Capture",
+            &lookup
+        ));
+
+        // 6. An empty wanted name never matches.
+        assert!(!alsa_device_matches(
+            "plughw:CARD=UVC,DEV=0",
+            "UVC Capture",
+            "",
+            &lookup
+        ));
     }
 }
