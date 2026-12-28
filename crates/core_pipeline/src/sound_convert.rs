@@ -107,6 +107,8 @@ const CUTOFF_SCALE: f64 = 0.92;
 /// Above this many phases the table is interpolated between 1024 rows
 /// instead of holding one row per phase.
 const MAX_PHASE_ROWS: usize = 1024;
+/// Spare frames in the resampler's history.
+const HISTORY_SPARE: usize = 256;
 /// The widest the filter may get: 192000 Hz down to 8000 Hz needs 418
 /// taps per side; the cap only guards a table size that could not come
 /// from the checked rate range anyway.
@@ -245,40 +247,32 @@ impl ToPlayer {
         } else {
             (self.frame[0], self.frame[1])
         };
-        // The rate change: one input frame can give several output
-        // frames, so the block is flushed whenever it is full. The
-        // resampler is taken out of the struct while it runs, so its
-        // borrow of the fields does not clash with the flushes.
-        let mut resampler = self.resampler.take();
-        if let Some(resampler) = resampler.as_mut() {
-            resampler.push([left, right]);
-            while let Some(frame) = resampler.next() {
-                self.block.push(to_player_i16(frame[0]));
-                self.block.push(to_player_i16(frame[1]));
-                if self.block.len() >= BLOCK_FRAMES * usize::from(PLAYER_CHANNELS) {
-                    self.flush(&mut *out);
-                }
+        let Self { resampler, block, .. } = self;
+        let mut finish = |[left, right]: [f32; 2]| {
+            block.push(to_player_i16(left));
+            block.push(to_player_i16(right));
+            // One input frame can give several output frames, so this is
+            // checked for each of them.
+            if block.len() >= BLOCK_FRAMES * usize::from(PLAYER_CHANNELS) {
+                out(block);
+                block.clear();
             }
-        }
-        self.resampler = resampler;
-        if self.resampler.is_some() {
+        };
+        let Some(resampler) = resampler else {
+            finish([left, right]);
             return;
-        }
-        self.block.push(to_player_i16(left));
-        self.block.push(to_player_i16(right));
-        if self.block.len() >= BLOCK_FRAMES * usize::from(PLAYER_CHANNELS) {
-            self.flush(out);
+        };
+        resampler.push([left, right]);
+        while let Some(frame) = resampler.next() {
+            finish(frame);
         }
     }
 
-    /// Hands out every completed frame; a block holds at most
-    /// `BLOCK_FRAMES` frames and never a half frame.
+    /// Hands out the frames that are finished; never a half frame.
     fn flush(&mut self, mut out: impl FnMut(&[i16])) {
-        let max = BLOCK_FRAMES * usize::from(PLAYER_CHANNELS);
-        while !self.block.is_empty() {
-            let take = self.block.len().min(max);
-            out(&self.block[..take]);
-            self.block.drain(..take);
+        if !self.block.is_empty() {
+            out(&self.block);
+            self.block.clear();
         }
     }
 }
@@ -514,9 +508,8 @@ pub struct Resampler {
     exact_phases: bool,
     /// The coefficient table, row-major, `2*taps+1` f32 per phase row.
     table: Vec<f32>,
-    /// The history of input frames, double-written: new frames go in at
-    /// `write`, and when it is full the last `taps+1` frames move to the
-    /// front. Filled with silence. The equal rates use it as a one-frame
+    /// The history of input frames: new frames go in at `write`, and when
+    /// it is full the frames still needed move to the front. Filled with silence. The equal rates use it as a one-frame
     /// queue between `read` and `write`.
     history: Vec<[f32; 2]>,
     /// The next write slot in `history`.
@@ -527,7 +520,7 @@ pub struct Resampler {
     start: i64,
     /// How many input frames have been pushed.
     pushed: u64,
-    /// The history length: two halves of `taps+1` frames.
+    /// The history length: one filter width and [`HISTORY_SPARE`].
     history_len: usize,
 }
 
@@ -563,7 +556,9 @@ impl Resampler {
                 out_rate,
             );
         }
-        let history_len = 2 * (taps + 1);
+        // Room beyond one filter width, so the frames move to the front only
+        // now and then, not at every push.
+        let history_len = 2 * (taps + 1) + HISTORY_SPARE;
         Self {
             l,
             m,
@@ -652,7 +647,7 @@ impl Resampler {
             return;
         }
         if self.pushed as i64 - self.start >= self.history_len as i64 {
-            // Double-write: move the window so the frames the next
+            // Move the window so the frames the next
             // output needs stay at the front. The oldest frame any
             // future output needs is base - taps; when the lag between
             // the pushes and the output is too large to keep it (many
