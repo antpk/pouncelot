@@ -1,9 +1,10 @@
 //! Draws egui content into an offscreen texture and reads the pixels back.
 //!
-//! Shared by `tests/overlay_gpu_render.rs` and the picture tests inside the
-//! crate (`settings_snapshot_tests.rs`, `yuv_shader_tests.rs`), so that all pictures are made the same way and
-//! can be compared before and after an update of the drawing libraries.
-#![allow(dead_code)] // each of the two uses its own part
+//! Shared by the picture tests in `tests/` and inside the crate
+//! (`settings_snapshot_tests.rs`, `yuv_shader_tests.rs`), so that all pictures
+//! are made the same way and can be compared before and after an update of the
+//! drawing libraries.
+#![allow(dead_code)] // each user takes its own part
 
 use std::path::PathBuf;
 
@@ -59,7 +60,7 @@ pub fn click(pos: egui::Pos2, pass: usize) -> Vec<egui::Event> {
 /// Runs `ui` for every pass of `shot` and returns tightly packed RGBA rows.
 pub fn draw(device: &wgpu::Device, queue: &wgpu::Queue, shot: &Shot, ui: &mut dyn FnMut(&egui::Context)) -> Vec<u8> {
     let [w, h] = shot.size;
-    let ctx = egui::Context::default();
+    let ctx = windowing::egui_look::new_context();
     let screen_rect =
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32 / shot.scale, h as f32 / shot.scale));
     let mut renderer = egui_wgpu::Renderer::new(device, FORMAT, egui_wgpu::RendererOptions::default());
@@ -72,11 +73,14 @@ pub fn draw(device: &wgpu::Device, queue: &wgpu::Queue, shot: &Shot, ui: &mut dy
             ..Default::default()
         };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(shot.scale);
-        let out = ctx.run_ui(raw, |root| ui(root.ctx()));
+        let mut out = ctx.run_ui(raw, |root| ui(root.ctx()));
         // Texture uploads from every pass must be applied.
-        for (id, delta) in &out.textures_delta.set {
-            renderer.update_texture(device, queue, *id, delta);
+        for (id, deltas) in &out.textures_delta.set {
+            for delta in deltas {
+                renderer.update_texture(device, queue, *id, delta);
+            }
         }
+        out.textures_delta.clear();
         last = Some((out.shapes, out.pixels_per_point));
     }
     let (shapes, pixels_per_point) = last.expect("at least one egui pass");
@@ -161,7 +165,7 @@ pub fn render_and_read(
     let slice = staging.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    let data = slice.get_mapped_range().to_vec();
+    let data = slice.get_mapped_range().expect("the mapped picture").to_vec();
     staging.unmap();
     data
 }

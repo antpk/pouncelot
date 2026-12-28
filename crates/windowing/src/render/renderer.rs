@@ -230,7 +230,7 @@ fn create_single_texture_pipeline(
         vertex: VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
-            buffers: &[VertexBufferLayout {
+            buffers: &[Some(VertexBufferLayout {
                 array_stride: std::mem::size_of::<Vertex>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &[
@@ -245,7 +245,7 @@ fn create_single_texture_pipeline(
                         format: VertexFormat::Float32x2,
                     },
                 ],
-            }],
+            })],
             compilation_options: PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -477,6 +477,7 @@ impl Renderer {
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
             present_mode,
@@ -513,6 +514,7 @@ impl Renderer {
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format: crate::mac_gl::FORMAT,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width: width.max(1),
             height: height.max(1),
             present_mode: PresentMode::Fifo,
@@ -645,7 +647,7 @@ impl Renderer {
                 vertex: VertexState {
                     module: &yuv_shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[VertexBufferLayout {
+                    buffers: &[Some(VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &[
@@ -660,7 +662,7 @@ impl Renderer {
                                 format: VertexFormat::Float32x2,
                             },
                         ],
-                    }],
+                    })],
                     compilation_options: PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -1240,7 +1242,10 @@ impl Renderer {
         buffer_slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
 
-        let data = buffer_slice.get_mapped_range().to_vec();
+        let data = buffer_slice
+            .get_mapped_range()
+            .map_err(|e| format!("Screenshot readback failed: {e}"))?
+            .to_vec();
         staging_buffer.unmap();
 
         // Strip the row padding added for the 256-byte alignment, then move
@@ -1294,7 +1299,10 @@ impl Renderer {
         buffer_slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
 
-        let data = buffer_slice.get_mapped_range().to_vec();
+        let data = buffer_slice
+            .get_mapped_range()
+            .map_err(|e| format!("Screenshot readback failed: {e}"))?
+            .to_vec();
         staging_buffer.unmap();
 
         // Strip padding, then encode + write off the event loop.
@@ -1766,7 +1774,7 @@ mod tests {
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let raw = slice.get_mapped_range().to_vec();
+        let raw = slice.get_mapped_range().expect("the mapped picture").to_vec();
         staging.unmap();
         let data = strip_row_padding(&raw, WIDTH, HEIGHT);
 

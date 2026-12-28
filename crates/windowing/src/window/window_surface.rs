@@ -57,10 +57,10 @@ impl WindowSurface {
         }
     }
 
-    /// Show a picture from [`WindowSurface::acquire`], after its submit.
-    pub fn present(&self, picture: WindowPicture) {
+    /// Show a picture from [`WindowSurface::acquire`], after its submit to `queue`.
+    pub fn present(&self, queue: &wgpu::Queue, picture: WindowPicture) {
         match picture {
-            WindowPicture::Wgpu(texture) => texture.present(),
+            WindowPicture::Wgpu(texture) => queue.present(texture),
             #[cfg(target_os = "macos")]
             WindowPicture::OpenGl(_) => {
                 if let Self::OpenGl(window) = self {

@@ -1094,10 +1094,12 @@ pub fn render_capture_editor(
             let mut text = dev.audio_input_device.clone().unwrap_or_default();
             if ui
                 .add(
-                    egui::TextEdit::singleline(&mut text)
-                        .id(egui::Id::new("source-editor-audio-device"))
-                        .hint_text("default")
-                        .desired_width(280.0 * s),
+                    crate::egui_look::text_field(
+                        egui::TextEdit::singleline(&mut text)
+                            .id(egui::Id::unique("source-editor-audio-device"))
+                            .hint_text("default")
+                            .desired_width(280.0 * s),
+                    ),
                 )
                 .changed()
             {
@@ -1268,10 +1270,12 @@ pub fn render_kvm_block(
             let mut port_text = kvm.serial_port.clone().unwrap_or_default();
             if ui
                 .add(
-                    egui::TextEdit::singleline(&mut port_text)
-                        .id(egui::Id::new("source-editor-kvm-port-text"))
-                        .hint_text("/dev/ttyUSB0")
-                        .desired_width(280.0 * s),
+                    crate::egui_look::text_field(
+                        egui::TextEdit::singleline(&mut port_text)
+                            .id(egui::Id::unique("source-editor-kvm-port-text"))
+                            .hint_text("/dev/ttyUSB0")
+                            .desired_width(280.0 * s),
+                    ),
                 )
                 .changed()
             {
@@ -2161,13 +2165,13 @@ mod tests {
     /// panel applies, on a tall screen so nothing scrolls out of sight, and
     /// return every painted text with its smallest font size.
     fn painted_texts_with(mut f: impl FnMut(&mut egui::Ui)) -> Vec<(String, f32)> {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1920.0, 4000.0));
         let mut texts = Vec::new();
         // Twice: some widgets only know their size in the second frame.
         for _ in 0..2 {
             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let output = ctx.run_ui(input, |ui| {
+            let output = crate::egui_look::run_frame(&ctx, input, |ui| {
                 crate::settings_sections::apply_form_style(ui, 1.0);
                 f(ui);
             });

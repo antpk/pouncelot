@@ -68,10 +68,12 @@ pub fn render_vnc_editor(
                 ui.label(egui::RichText::new("Host").size(20.0 * s));
                 if ui
                     .add(
-                        egui::TextEdit::singleline(&mut vnc.host)
-                            .id(egui::Id::new("vnc-editor-host-field"))
-                            .hint_text("hostname or IP address")
-                            .desired_width(380.0 * s),
+                        crate::egui_look::text_field(
+                            egui::TextEdit::singleline(&mut vnc.host)
+                                .id(egui::Id::unique("vnc-editor-host-field"))
+                                .hint_text("hostname or IP address")
+                                .desired_width(380.0 * s),
+                        ),
                     )
                     .changed()
                 {
@@ -107,10 +109,12 @@ pub fn render_vnc_editor(
                     ui.label(egui::RichText::new("User").size(20.0 * s));
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut vnc.user)
-                                .id(egui::Id::new("vnc-editor-user-field"))
-                                .hint_text("macOS account name")
-                                .desired_width(380.0 * s),
+                            crate::egui_look::text_field(
+                                egui::TextEdit::singleline(&mut vnc.user)
+                                    .id(egui::Id::unique("vnc-editor-user-field"))
+                                    .hint_text("macOS account name")
+                                    .desired_width(380.0 * s),
+                            ),
                         )
                         .changed()
                     {
@@ -189,7 +193,7 @@ mod tests {
 
     /// Renders the password section headlessly and collects every text shape.
     fn rendered_password_texts(dev: &mut ConfigDevice) -> Vec<String> {
-        let ctx = egui::Context::default();
+        let ctx = crate::egui_look::new_context();
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -200,7 +204,7 @@ mod tests {
         };
         let mut editor = PasswordEditor::default();
         let mut store = SecretStoreKind::default();
-        let output = ctx.run_ui(raw, move |ui| {
+        let output = crate::egui_look::run_frame(&ctx, raw, move |ui| {
             ui.vertical(|ui| {
                 let offered = password_storage_offered(dev);
                 render_password_section(ui, 1.0, dev, &mut store, &mut editor, offered);

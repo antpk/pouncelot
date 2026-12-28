@@ -65,6 +65,7 @@ fn scroll_down(pass: usize) -> Vec<egui::Event> {
     vec![
         egui::Event::PointerMoved(Pos2::new(1400.0, 600.0)),
         egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
             unit: egui::MouseWheelUnit::Line,
             delta: Vec2::new(0.0, -20.0),
             phase: egui::TouchPhase::Move,
