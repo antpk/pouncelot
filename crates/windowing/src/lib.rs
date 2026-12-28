@@ -24,8 +24,10 @@ pub mod state_saver;
 pub mod renderer;
 pub mod window_surface;
 #[cfg(target_os = "macos")]
+#[path = "platform/mac_gl.rs"]
 mod mac_gl;
 #[cfg(target_os = "macos")]
+#[path = "platform/mac_quit.rs"]
 mod mac_quit;
 #[path = "menus/overlay.rs"]
 pub mod overlay;
@@ -33,6 +35,7 @@ pub mod overlay;
 pub mod network_status;
 #[path = "render/cursor_dot.rs"]
 pub mod cursor_dot;
+#[path = "platform/shortcut_inhibit.rs"]
 mod shortcut_inhibit;
 #[path = "render/frame_rate.rs"]
 mod frame_rate;
