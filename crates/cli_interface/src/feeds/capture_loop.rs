@@ -712,9 +712,12 @@ fn switch_audio(
         network_feed::activate_network_audio_placeholder(&mut audio, name);
         return;
     }
-    // Only a card that was lost has something to restart. When its own sound
-    // device is not there, its stream stays closed: silence.
-    if let Err(e) = audio.restart_capture(name) {
+    // A card that was lost, or one that was missing at start-up, has
+    // something to restart: its sound is searched for again — by-hand name
+    // first, then the sound card on the same USB device, then the stored
+    // name, then the old detection for a node not on USB. When its own
+    // sound device is not there, its stream stays closed: silence.
+    if let Err(e) = audio.restart_capture(name, card_path(device)) {
         warn!("No sound from '{}': {}", name, e);
     }
     if let Err(e) = audio.set_active_device(name) {

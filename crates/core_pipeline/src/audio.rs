@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -5,6 +6,8 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
+
+use crate::sound_lookup::{usb_sound_card, UsbSound};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -774,11 +777,101 @@ fn alsa_device_matches(
     }
 }
 
+/// Whether the card `wanted` names is listed in the text of
+/// `/proc/asound/cards`. The number of a card line and its trimmed id in
+/// brackets count; the matches are exact, so card 1 does not match card
+/// 10 and the id "HID" does not match the id "HID2".
+///
+/// A name that is not in ALSA form cannot be checked here — it counts as
+/// "maybe there" and the device search goes on. An empty text lists no
+/// card, so an ALSA name is not listed in it.
+fn alsa_card_is_listed(cards_text: &str, wanted: &str) -> bool {
+    let Some((card_idx, card_name)) = parse_alsa_device_name(wanted) else {
+        return true;
+    };
+    // The same number extraction as alsa_device_matches: a numeric card
+    // reference ("plughw:3,0", "plughw:CARD=3,DEV=0") names the card by
+    // number; a named one ("plughw:CARD=HID,DEV=0") by id.
+    let number = if card_idx >= 0 {
+        Some(card_idx)
+    } else {
+        card_name.parse::<i32>().ok()
+    };
+    if let Some(number) = number {
+        return cards_text
+            .lines()
+            .any(|line| cards_line_number(line) == Some(number));
+    }
+    if !card_name.is_empty() {
+        return cards_text
+            .lines()
+            .any(|line| cards_line_id(line) == Some(card_name.as_str()));
+    }
+    // An ALSA name with neither a number nor an id cannot be checked.
+    true
+}
+
+/// The card number a `/proc/asound/cards` line starts with, when the line
+/// is one of the kernel's card lines (" 0 [HID            ]: USB-Audio -
+/// USB Audio"). The whole first word must be the number, so card 1 does
+/// not match card 10.
+fn cards_line_number(line: &str) -> Option<i32> {
+    line.split_whitespace().next()?.parse::<i32>().ok()
+}
+
+/// The trimmed id in brackets of a `/proc/asound/cards` line, when the
+/// line has one (" 0 [HID            ]: USB-Audio - USB Audio" → "HID").
+fn cards_line_id(line: &str) -> Option<&str> {
+    let start = line.find('[')? + 1;
+    let end = line[start..].find(']')? + start;
+    let id = line[start..end].trim();
+    (!id.is_empty()).then_some(id)
+}
+
+/// The name a restart searches for, first match wins (plan T9 row N4):
+///
+/// 1. the input name the user set by hand;
+/// 2. the sound card on the same USB device as the video node
+///    ([`UsbSound::Name`]);
+/// 3. the name stored when the card was detected at start-up;
+/// 4. only for a video node that is not on USB, the old detection
+///    ([`auto_detect_alsa_device`]).
+///
+/// `None` means nothing was found: the restart fails — it never falls
+/// back to another input, which may be the user's microphone. The closures
+/// run only when they are needed. A name from the USB lookup or the old
+/// detection is not stored in the capture: it is looked up again next
+/// time, because the card numbers can change between plugs.
+fn restart_input_name(
+    by_hand: Option<&str>,
+    stored: Option<&str>,
+    usb: impl FnOnce() -> UsbSound,
+    detect: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(name) = by_hand {
+        return Some(name.to_string());
+    }
+    match usb() {
+        // Step 2: the sound card on the same USB device wins over stored.
+        UsbSound::Name(name) => Some(name),
+        UsbSound::NotOnUsb => {
+            // Step 3: the stored name; step 4 only when there is none.
+            match stored {
+                Some(name) => Some(name.to_string()),
+                None => detect(),
+            }
+        }
+        // On USB but no sound card yet: use the stored name if there is
+        // one, otherwise the caller retries later.
+        UsbSound::NoSoundCardYet => stored.map(|name| name.to_string()),
+    }
+}
+
 /// Find the input device whose ALSA id or description name equals `name`
 /// exactly — no substring matches, no default-input fallback. Used only by
-/// [`AudioPipeline::restart_capture`]: a lost capture card must reopen its
-/// own sound device, never the default input (which may be the user's
-/// microphone).
+/// the production search of [`AudioPipeline::restart_capture`]: a lost or
+/// missing capture card must reopen its own sound device, never the
+/// default input (which may be the user's microphone).
 fn find_strict_input_device(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
     for device in host.input_devices().map_err(|e| {
         AudioError::NoCaptureDevice(format!("Failed to enumerate input devices: {}", e))
@@ -799,6 +892,31 @@ fn find_strict_input_device(host: &cpal::Host, name: &str) -> Result<cpal::Devic
         "Device '{}' not found",
         name
     )))
+}
+
+/// The production device search of [`AudioPipeline::restart_capture`]:
+/// before the (slow) list of sound devices is read, a name in ALSA form is
+/// checked against the text of `/proc/asound/cards` — a card that is not
+/// listed is "not found" at once (row N12: a try stays cheap while the
+/// card is away). A name that is not in ALSA form, or a cards file that
+/// cannot be read (other systems), counts as "maybe there": the search
+/// goes on. The tests inject their own search, so this check does not
+/// affect them.
+fn find_strict_input_device_checked(
+    host: &cpal::Host,
+    name: &str,
+) -> Result<cpal::Device, AudioError> {
+    if parse_alsa_device_name(name).is_some() {
+        if let Ok(cards_text) = std::fs::read_to_string("/proc/asound/cards") {
+            if !alsa_card_is_listed(&cards_text, name) {
+                return Err(AudioError::NoCaptureDevice(format!(
+                    "Device '{}' not found",
+                    name
+                )));
+            }
+        }
+    }
+    find_strict_input_device(host, name)
 }
 
 fn find_output_device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
@@ -939,6 +1057,10 @@ impl StreamErrorHandler {
 pub struct AudioCaptureStream {
     card_name: String,
     input_device_name: Option<String>,
+    /// The input name the user set by hand (plan T9 row N13). It is
+    /// remembered across restarts and searched for first; `None` when no
+    /// name was set by hand.
+    by_hand_name: Option<String>,
     stream: Mutex<Option<Box<dyn RunningStream>>>,
     ring_buffer: Arc<RingBuffer>,
     active: Arc<Mutex<bool>>,
@@ -965,6 +1087,7 @@ impl AudioCaptureStream {
         Self {
             card_name,
             input_device_name,
+            by_hand_name: None,
             stream: Mutex::new(None),
             ring_buffer: Arc::new(RingBuffer::new(capacity)),
             active: Arc::new(Mutex::new(false)),
@@ -1403,11 +1526,17 @@ impl AudioPipeline {
         }
     }
 
-    pub fn add_capture(
-        &mut self,
+    /// The capture both add functions build: the same "is sound enabled"
+    /// gate and the same sample rate, channels and latency. `by_hand` is
+    /// the input name the user set by hand (plan T9 row N13); it is
+    /// remembered and searched for first when the capture restarts. Used
+    /// before the name in `per_device`, as before. Returns `None` when
+    /// audio is disabled for the device, so nothing is registered.
+    fn build_capture(
+        &self,
         device_name: &str,
-        audio_input_device: Option<String>,
-    ) -> Result<(), AudioError> {
+        by_hand: Option<String>,
+    ) -> Option<AudioCaptureStream> {
         let device_audio = self.config.per_device.get(device_name);
         let enabled = device_audio
             .and_then(|d| d.audio_enabled)
@@ -1415,24 +1544,55 @@ impl AudioPipeline {
 
         if !enabled {
             debug!("[audio-pipeline] audio disabled for device '{}'", device_name);
-            return Ok(());
+            return None;
         }
 
         let sample_rate = device_audio
             .and_then(|d| d.sample_rate)
             .unwrap_or(self.config.sample_rate);
 
-        let capture = AudioCaptureStream::new(
+        let mut capture = AudioCaptureStream::new(
             device_name.to_string(),
-            audio_input_device.or_else(|| {
+            by_hand.clone().or_else(|| {
                 device_audio.and_then(|d| d.audio_input_device.clone())
             }),
             sample_rate,
             self.config.channels,
             self.config.capture_latency_ms,
         );
+        capture.by_hand_name = by_hand;
+        Some(capture)
+    }
 
-        self.captures.insert(device_name.to_string(), capture);
+    /// Register a capture for `device_name`. `by_hand` is the input name
+    /// the user set by hand, if any (plan T9 row N13): it is remembered
+    /// and searched for first when the capture restarts. Without it, the
+    /// name from the per-device config is used, as before.
+    pub fn add_capture(
+        &mut self,
+        device_name: &str,
+        by_hand: Option<String>,
+    ) -> Result<(), AudioError> {
+        if let Some(capture) = self.build_capture(device_name, by_hand) {
+            self.captures.insert(device_name.to_string(), capture);
+        }
+        Ok(())
+    }
+
+    /// Register a capture whose card was not there at start-up (plan T9
+    /// row N1): the same gate and settings as [`Self::add_capture`], but
+    /// it starts marked stopped and with no stream. [`Self::start`] skips
+    /// it — no search, no open — and only [`Self::restart_capture`] can
+    /// give it sound, once the card is back and chosen again.
+    pub fn add_missing_capture(
+        &mut self,
+        device_name: &str,
+        by_hand: Option<String>,
+    ) -> Result<(), AudioError> {
+        if let Some(mut capture) = self.build_capture(device_name, by_hand) {
+            capture.stopped_pending_restart = true;
+            self.captures.insert(device_name.to_string(), capture);
+        }
         Ok(())
     }
 
@@ -1448,18 +1608,41 @@ impl AudioPipeline {
         self.playback = Some(playback);
 
         // Start all capture streams upfront so feed switching is instant
-        // (no stop/start gap between captures).
-        for (name, capture) in self.captures.iter_mut() {
+        // (no stop/start gap between captures). A capture marked stopped —
+        // one registered missing, or one whose card was lost — is skipped:
+        // it has no stream to start, and restart_capture serves it once
+        // the card is back.
+        self.start_captures(|capture| {
             if let Err(e) = capture.start() {
-                warn!("[audio-pipeline] failed to start capture '{}': {}", name, e);
+                warn!(
+                    "[audio-pipeline] failed to start capture '{}': {}",
+                    capture.card_name, e
+                );
             }
-        }
+        });
 
         info!(
             "[audio-pipeline] started, {} capture streams active",
             self.captures.len()
         );
         Ok(())
+    }
+
+    /// Hand every capture that is not waiting for a restart to `start_one`.
+    /// Split out of [`Self::start`] so a test can run the skip rule
+    /// without a sound device: a missing capture must never reach the
+    /// start action — no search, no open, only a debug line.
+    fn start_captures(&mut self, mut start_one: impl FnMut(&mut AudioCaptureStream)) {
+        for capture in self.captures.values_mut() {
+            if capture.stopped_pending_restart {
+                debug!(
+                    "[audio-pipeline] capture '{}' is missing: not started",
+                    capture.card_name
+                );
+                continue;
+            }
+            start_one(capture);
+        }
     }
 
     /// Switch the active audio source to the specified device.
@@ -1516,27 +1699,57 @@ impl AudioPipeline {
     }
 
     /// Restart one registered capture's sound after its card was lost and
-    /// chosen again.
+    /// chosen again, or once a card that was missing at start-up is back
+    /// and chosen ([`Self::add_missing_capture`]).
     ///
-    /// Does something only when [`Self::stop_capture`] closed its stream, or
-    /// its stream is still there but no longer active (it died by an error);
-    /// a running capture, and one that never had a stream, are left
-    /// untouched. The capture's own named input device must be findable —
-    /// the search is exact (see [`alsa_device_matches`]) and never falls
-    /// back to the default input, which may be the user's microphone. On any
-    /// error the capture stays marked stopped, so the next choice retries,
-    /// and no stream is left open. An unknown name does nothing.
-    pub fn restart_capture(&mut self, name: &str) -> Result<(), AudioError> {
-        self.restart_capture_inner(name, find_strict_input_device)
+    /// `video_path` is the card's path (the by-id link or the video node)
+    /// when it is known: the restart then finds the sound card on the same
+    /// USB device ([`usb_sound_card`]) and, for a node that is not on USB,
+    /// runs the old name detection. Without a path the USB lookup answers
+    /// "no sound card yet" and no detection runs.
+    ///
+    /// Does something only when [`Self::stop_capture`] closed its stream,
+    /// its stream is still there but no longer active (it died by an
+    /// error), or it never had one because it was registered missing. The
+    /// name searched for comes first from the by-hand name, then the USB
+    /// sound card, then the stored name, then — only for a node not on
+    /// USB — the old detection ([`restart_input_name`]). The search is
+    /// exact (see [`alsa_device_matches`]) and never falls back to the
+    /// default input, which may be the user's microphone. On any error the
+    /// capture stays marked stopped, so the next choice retries, and no
+    /// stream is left open. An unknown name does nothing.
+    pub fn restart_capture(
+        &mut self,
+        name: &str,
+        video_path: Option<&str>,
+    ) -> Result<(), AudioError> {
+        // No path: the USB lookup cannot say anything ("not yet"), and no
+        // detection runs.
+        let usb_lookup = move || match video_path {
+            Some(path) => usb_sound_card(Path::new("/sys/class"), Path::new(path)),
+            None => UsbSound::NoSoundCardYet,
+        };
+        let detect = move || match video_path {
+            Some(path) => auto_detect_alsa_device(path),
+            None => None,
+        };
+        self.restart_capture_inner(
+            name,
+            find_strict_input_device_checked,
+            usb_lookup,
+            detect,
+        )
     }
 
-    /// The body of [`Self::restart_capture`], with the device search taken
-    /// as a parameter so tests can pass a fake search and never touch a
-    /// sound device.
+    /// The body of [`Self::restart_capture`], with the device search, the
+    /// USB sound card lookup and the old detection taken as parameters so
+    /// tests can pass fakes and never touch a sound device.
     fn restart_capture_inner(
         &mut self,
         name: &str,
         find_device: impl Fn(&cpal::Host, &str) -> Result<cpal::Device, AudioError>,
+        usb_lookup: impl FnOnce() -> UsbSound,
+        detect: impl FnOnce() -> Option<String>,
     ) -> Result<(), AudioError> {
         let Some(capture) = self.captures.get_mut(name) else {
             return Ok(());
@@ -1564,18 +1777,28 @@ impl AudioPipeline {
         // exit path.
         let _ = capture.stop();
 
-        // A restart must use the card's own sound device. Without a named
-        // input device there is nothing to search for — fail before any
-        // device search rather than fall back to the default input.
-        let device_name = match capture.input_device_name.as_ref() {
-            Some(device_name) => device_name.clone(),
-            None => {
-                return Err(AudioError::NoCaptureDevice(format!(
-                    "Capture '{}' has no input device name configured",
-                    name
-                )));
-            }
-        };
+        // The name searched for comes first from the by-hand name, then
+        // the USB sound card, then the stored name, then — only for a node
+        // not on USB — the old detection. A restart must use the card's
+        // own sound device: without any of them there is nothing to search
+        // for — fail before any device search rather than fall back to the
+        // default input. A name from the USB lookup or the detection is
+        // not stored in the capture: it is looked up again next time.
+        let device_name =
+            match restart_input_name(
+                capture.by_hand_name.as_deref(),
+                capture.input_device_name.as_deref(),
+                usb_lookup,
+                detect,
+            ) {
+                Some(device_name) => device_name,
+                None => {
+                    return Err(AudioError::NoCaptureDevice(format!(
+                        "Capture '{}' has no input device name to restart with",
+                        name
+                    )));
+                }
+            };
 
         let host = cpal::default_host();
         let device = find_device(&host, &device_name)?;
@@ -2076,6 +2299,19 @@ mod tests {
         (pipeline, dropped)
     }
 
+    /// A pipeline with one capture that has a stored name — the name
+    /// detected at start-up — and no by-hand name. Used by the tests that
+    /// exercise the name order below the by-hand name.
+    fn pipeline_with_stored_capture(
+        name: &str,
+        stored: &str,
+    ) -> (AudioPipeline, Arc<AtomicBool>) {
+        let (mut pipeline, dropped) = pipeline_with_fake_capture(name, None);
+        let capture = pipeline.captures.get_mut(name).expect("capture installed");
+        capture.input_device_name = Some(stored.to_string());
+        (pipeline, dropped)
+    }
+
     /// A device search that counts its calls and always fails: a cpal
     /// `Device` cannot be faked, so these tests exercise every restart path
     /// up to (but not including) the successful start.
@@ -2139,7 +2375,7 @@ mod tests {
         let search = counting_failing_search(&searches);
 
         let err = pipeline
-            .restart_capture_inner("card", &search)
+            .restart_capture_inner("card", &search, || UsbSound::NotOnUsb, || None)
             .expect_err("a missing device must fail the restart");
         assert!(matches!(err, AudioError::NoCaptureDevice(_)));
         assert_eq!(searches.load(Ordering::SeqCst), 1, "the search must run once");
@@ -2155,14 +2391,14 @@ mod tests {
         // A second restart searches again — the failed restart is retried,
         // not forgotten.
         let err = pipeline
-            .restart_capture_inner("card", &search)
+            .restart_capture_inner("card", &search, || UsbSound::NotOnUsb, || None)
             .expect_err("still missing");
         assert!(matches!(err, AudioError::NoCaptureDevice(_)));
         assert_eq!(searches.load(Ordering::SeqCst), 2);
 
         // An unknown name is a no-op, never an error.
         pipeline
-            .restart_capture_inner("missing", &search)
+            .restart_capture_inner("missing", &search, || UsbSound::NotOnUsb, || None)
             .expect("unknown name must be Ok");
         assert_eq!(searches.load(Ordering::SeqCst), 2);
     }
@@ -2176,7 +2412,7 @@ mod tests {
         let search = counting_failing_search(&searches);
 
         let err = pipeline
-            .restart_capture_inner("card", &search)
+            .restart_capture_inner("card", &search, || UsbSound::NotOnUsb, || None)
             .expect_err("a capture without a named device must not start");
         assert!(matches!(err, AudioError::NoCaptureDevice(_)));
         assert_eq!(
@@ -2201,13 +2437,13 @@ mod tests {
         let search = counting_failing_search(&searches);
 
         pipeline
-            .restart_capture_inner("card", &search)
+            .restart_capture_inner("card", &search, || UsbSound::NotOnUsb, || None)
             .expect("a running capture must be left alone");
         assert_eq!(searches.load(Ordering::SeqCst), 0);
         assert!(!dropped.load(Ordering::SeqCst), "the running stream stays");
 
         pipeline
-            .restart_capture_inner("never-started", &search)
+            .restart_capture_inner("never-started", &search, || UsbSound::NotOnUsb, || None)
             .expect("a capture that never had a stream must be left alone");
         assert_eq!(searches.load(Ordering::SeqCst), 0);
         assert!(!pipeline.captures["never-started"].stopped_pending_restart);
@@ -2228,7 +2464,7 @@ mod tests {
         let search = counting_failing_search(&searches);
 
         let err = pipeline
-            .restart_capture_inner("card", &search)
+            .restart_capture_inner("card", &search, || UsbSound::NotOnUsb, || None)
             .expect_err("the search fails in this test");
         assert!(matches!(err, AudioError::NoCaptureDevice(_)));
         assert_eq!(searches.load(Ordering::SeqCst), 1, "the search must run");
@@ -2348,5 +2584,498 @@ mod tests {
             "",
             &lookup
         ));
+    }
+
+    // ============================================================
+    // T9 task A2 (rows N1, N4, N5, N12 first half, N13): missing
+    // captures and the restart name order. No sound device: the search,
+    // the USB lookup and the old detection are all injected.
+    // ============================================================
+
+    /// Like [`counting_failing_search`], but also records the names the
+    /// search was asked for, so a test can see which name the restart
+    /// chose to search for.
+    fn recording_failing_search(
+        counter: &Arc<AtomicUsize>,
+        names: &Arc<Mutex<Vec<String>>>,
+    ) -> impl Fn(&cpal::Host, &str) -> Result<cpal::Device, AudioError> {
+        let counter = Arc::clone(counter);
+        let names = Arc::clone(names);
+        move |_host: &cpal::Host, name: &str| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            names
+                .lock()
+                .expect("names lock")
+                .push(name.to_string());
+            Err(AudioError::NoCaptureDevice(format!(
+                "Device '{}' not found",
+                name
+            )))
+        }
+    }
+
+    /// Row N1: a capture registered as missing is skipped by `start` — no
+    /// search, no open, and the flag stays set. Tested through the small
+    /// function the loop in `start` uses, which takes the "start one
+    /// capture" action as a closure, so no real playback device is opened.
+    #[test]
+    fn start_skips_a_missing_capture_and_opens_nothing() {
+        let mut pipeline = pipeline_with_playback();
+        pipeline
+            .add_missing_capture("card", Some("plughw:3,0".to_string()))
+            .expect("missing capture add");
+
+        pipeline.start_captures(|_capture| {
+            panic!("start must not open anything for a missing capture");
+        });
+
+        let capture = &pipeline.captures["card"];
+        assert!(
+            capture.stream.lock().expect("stream lock").is_none(),
+            "a missing capture has no stream"
+        );
+        assert!(
+            capture.stopped_pending_restart,
+            "the flag stays set, so restart_capture serves it"
+        );
+    }
+
+    /// The skip is only for missing captures: a capture that is not marked
+    /// still goes through the start action.
+    #[test]
+    fn start_still_starts_a_capture_that_is_not_missing() {
+        let mut pipeline = pipeline_with_playback();
+        pipeline.add_capture("card", None).expect("capture add");
+
+        let started = Arc::new(AtomicUsize::new(0));
+        {
+            let counter = Arc::clone(&started);
+            pipeline.start_captures(move |_capture| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+
+        assert_eq!(started.load(Ordering::SeqCst), 1, "the capture was started");
+        assert!(!pipeline.captures["card"].stopped_pending_restart);
+    }
+
+    /// Row N4 step 1 / N13: the by-hand name wins, and neither the USB
+    /// lookup nor the old detection runs.
+    #[test]
+    fn restart_name_by_hand_wins_and_the_lookups_do_not_run() {
+        let usb_calls = Arc::new(AtomicUsize::new(0));
+        let detect_calls = Arc::new(AtomicUsize::new(0));
+        let name = restart_input_name(
+            Some("plughw:CARD=Hand,DEV=0"),
+            Some("plughw:CARD=Stored,DEV=0"),
+            {
+                let counter = Arc::clone(&usb_calls);
+                move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    UsbSound::NotOnUsb
+                }
+            },
+            {
+                let counter = Arc::clone(&detect_calls);
+                move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Some("detected".to_string())
+                }
+            },
+        );
+
+        assert_eq!(name.as_deref(), Some("plughw:CARD=Hand,DEV=0"));
+        assert_eq!(usb_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(detect_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Row N4 step 2: the sound card on the same USB device wins over the
+    /// stored name.
+    #[test]
+    fn restart_name_usb_sound_wins_over_the_stored_name() {
+        let name = restart_input_name(
+            None,
+            Some("plughw:CARD=Stored,DEV=0"),
+            || UsbSound::Name("plughw:CARD=Own,DEV=0".to_string()),
+            || Some("detected".to_string()),
+        );
+        assert_eq!(name.as_deref(), Some("plughw:CARD=Own,DEV=0"));
+    }
+
+    /// Row N4 step 3: the stored name is used when the USB lookup says the
+    /// sound card is not up yet, and when the node is not on USB; while a
+    /// name is stored, the old detection never runs.
+    #[test]
+    fn restart_name_stored_name_is_used_for_no_sound_card_yet_and_not_on_usb() {
+        for sound in [UsbSound::NoSoundCardYet, UsbSound::NotOnUsb] {
+            let detect_calls = Arc::new(AtomicUsize::new(0));
+            let name = restart_input_name(
+                None,
+                Some("plughw:CARD=Stored,DEV=0"),
+                move || sound.clone(),
+                {
+                    let counter = Arc::clone(&detect_calls);
+                    move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Some("detected".to_string())
+                    }
+                },
+            );
+            assert_eq!(name.as_deref(), Some("plughw:CARD=Stored,DEV=0"));
+            assert_eq!(detect_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// Row N4 step 4: the old detection runs only for a node that is not
+    /// on USB, and only when no name is stored.
+    #[test]
+    fn restart_name_old_detection_only_for_not_on_usb_without_a_stored_name() {
+        // Not on USB, nothing stored: detection runs and its name is used.
+        let name = restart_input_name(
+            None,
+            None,
+            || UsbSound::NotOnUsb,
+            || Some("detected".to_string()),
+        );
+        assert_eq!(name.as_deref(), Some("detected"));
+
+        // A USB name is used directly; detection does not run.
+        let detect_calls = Arc::new(AtomicUsize::new(0));
+        let name = restart_input_name(
+            None,
+            None,
+            || UsbSound::Name("plughw:CARD=Own,DEV=0".to_string()),
+            {
+                let counter = Arc::clone(&detect_calls);
+                move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Some("detected".to_string())
+                }
+            },
+        );
+        assert_eq!(name.as_deref(), Some("plughw:CARD=Own,DEV=0"));
+        assert_eq!(detect_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Rows N4/N7: no sound card yet and no stored name — the old detection
+    /// never runs (it is only for a node not on USB) and no name is found.
+    #[test]
+    fn restart_name_no_sound_card_yet_without_a_stored_name_finds_nothing() {
+        let detect_calls = Arc::new(AtomicUsize::new(0));
+        let name = restart_input_name(
+            None,
+            None,
+            || UsbSound::NoSoundCardYet,
+            {
+                let counter = Arc::clone(&detect_calls);
+                move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Some("detected".to_string())
+                }
+            },
+        );
+        assert_eq!(name, None);
+        assert_eq!(detect_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Row N5 / N13: a name set by hand is remembered and searched for
+    /// first; when it no longer exists the restart fails — it is never
+    /// replaced by another name (the USB lookup and the detection are not
+    /// even asked).
+    #[test]
+    fn restart_with_a_by_hand_name_that_is_gone_searches_only_that_name() {
+        let mut pipeline = pipeline_with_playback();
+        pipeline
+            .add_capture(
+                "card",
+                Some("plughw:CARD=Gone,DEV=0".to_string()),
+            )
+            .expect("capture add");
+        // The by-hand name is remembered, and it is also the input name.
+        assert_eq!(
+            pipeline.captures["card"].by_hand_name.as_deref(),
+            Some("plughw:CARD=Gone,DEV=0")
+        );
+        assert_eq!(
+            pipeline.captures["card"].input_device_name.as_deref(),
+            Some("plughw:CARD=Gone,DEV=0")
+        );
+        let (fake, dropped, _pauses) = FakeStream::new();
+        {
+            let capture = pipeline.captures.get_mut("card").expect("card");
+            *capture.stream.lock().expect("stream lock") = Some(Box::new(fake));
+            *capture.active.lock().expect("active lock") = true;
+        }
+        pipeline.stop_capture("card");
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let search = recording_failing_search(&searches, &names);
+        let usb_calls = Arc::new(AtomicUsize::new(0));
+
+        let err = pipeline
+            .restart_capture_inner(
+                "card",
+                &search,
+                {
+                    let counter = Arc::clone(&usb_calls);
+                    move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        UsbSound::Name("plughw:CARD=Late,DEV=0".to_string())
+                    }
+                },
+                || Some("detected".to_string()),
+            )
+            .expect_err("the gone name must fail the restart");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        // Row N5: the by-hand name is searched for and nothing else is
+        // asked for — no other name replaces it.
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            names.lock().expect("names lock").as_slice(),
+            ["plughw:CARD=Gone,DEV=0"]
+        );
+        assert_eq!(
+            usb_calls.load(Ordering::SeqCst),
+            0,
+            "the by-hand name wins before the USB lookup"
+        );
+        // The flag stays set: the next choice retries.
+        assert!(pipeline.captures["card"].stopped_pending_restart);
+    }
+
+    /// Row N4 step 2 through the pipeline: the USB sound card name is
+    /// searched for before the stored name.
+    #[test]
+    fn restart_uses_the_usb_sound_card_name_before_the_stored_name() {
+        let (mut pipeline, _dropped) =
+            pipeline_with_stored_capture("card", "plughw:CARD=Stored,DEV=0");
+        pipeline.stop_capture("card");
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let search = recording_failing_search(&searches, &names);
+
+        let err = pipeline
+            .restart_capture_inner(
+                "card",
+                &search,
+                || UsbSound::Name("plughw:CARD=Own,DEV=0".to_string()),
+                || None,
+            )
+            .expect_err("the search fails in this test");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(
+            names.lock().expect("names lock").as_slice(),
+            ["plughw:CARD=Own,DEV=0"]
+        );
+    }
+
+    /// Row N4 step 3 through the pipeline: the stored name is searched for
+    /// when the USB lookup finds nothing usable, and the old detection
+    /// never runs while a name is stored.
+    #[test]
+    fn restart_uses_the_stored_name_when_the_usb_lookup_finds_nothing_usable() {
+        for sound in [UsbSound::NoSoundCardYet, UsbSound::NotOnUsb] {
+            let (mut pipeline, _dropped) =
+                pipeline_with_stored_capture("card", "plughw:CARD=Stored,DEV=0");
+            pipeline.stop_capture("card");
+
+            let searches = Arc::new(AtomicUsize::new(0));
+            let names = Arc::new(Mutex::new(Vec::new()));
+            let search = recording_failing_search(&searches, &names);
+
+            let err = pipeline
+                .restart_capture_inner(
+                    "card",
+                    &search,
+                    move || sound.clone(),
+                    || Some("detected".to_string()),
+                )
+                .expect_err("the search fails in this test");
+            assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+            assert_eq!(
+                names.lock().expect("names lock").as_slice(),
+                ["plughw:CARD=Stored,DEV=0"]
+            );
+        }
+    }
+
+    /// Row N4/N7 through the pipeline: no sound card yet and no stored
+    /// name — the restart fails before any search, and the old detection
+    /// never runs.
+    #[test]
+    fn restart_without_a_name_neither_detects_nor_searches() {
+        let (mut pipeline, dropped) = pipeline_with_fake_capture("card", None);
+        pipeline.stop_capture("card");
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let search = recording_failing_search(&searches, &names);
+        let detect_calls = Arc::new(AtomicUsize::new(0));
+
+        let err = pipeline
+            .restart_capture_inner(
+                "card",
+                &search,
+                || UsbSound::NoSoundCardYet,
+                {
+                    let counter = Arc::clone(&detect_calls);
+                    move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Some("detected".to_string())
+                    }
+                },
+            )
+            .expect_err("no name at all must fail the restart");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(
+            searches.load(Ordering::SeqCst),
+            0,
+            "the device search must never run"
+        );
+        assert_eq!(
+            detect_calls.load(Ordering::SeqCst),
+            0,
+            "the old detection is only for a node not on USB"
+        );
+        assert!(pipeline.captures["card"].stopped_pending_restart);
+    }
+
+    /// Row N4: a name from the USB lookup is not stored — a second restart
+    /// looks it up again.
+    #[test]
+    fn a_name_from_the_usb_lookup_is_not_stored_and_is_looked_up_again() {
+        let (mut pipeline, _dropped) =
+            pipeline_with_stored_capture("card", "plughw:CARD=Stored,DEV=0");
+        pipeline.stop_capture("card");
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let search = recording_failing_search(&searches, &names);
+        let usb_calls = Arc::new(AtomicUsize::new(0));
+
+        let err = pipeline
+            .restart_capture_inner(
+                "card",
+                &search,
+                {
+                    let counter = Arc::clone(&usb_calls);
+                    move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        UsbSound::Name("plughw:CARD=Late,DEV=0".to_string())
+                    }
+                },
+                || None,
+            )
+            .expect_err("the search fails in this test");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(
+            names.lock().expect("names lock").as_slice(),
+            ["plughw:CARD=Late,DEV=0"]
+        );
+
+        // A second restart looks the USB name up again — the late name was
+        // not stored in the capture.
+        let err = pipeline
+            .restart_capture_inner(
+                "card",
+                &search,
+                {
+                    let counter = Arc::clone(&usb_calls);
+                    move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        UsbSound::Name("plughw:CARD=Late,DEV=0".to_string())
+                    }
+                },
+                || None,
+            )
+            .expect_err("still missing");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(usb_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(names.lock().expect("names lock").len(), 2);
+        // The stored name is untouched, and the flag stays set.
+        assert_eq!(
+            pipeline.captures["card"].input_device_name.as_deref(),
+            Some("plughw:CARD=Stored,DEV=0")
+        );
+        assert!(pipeline.captures["card"].stopped_pending_restart);
+    }
+
+    /// Row N1: a missing capture is served by the restart path — it has no
+    /// stream and the flag is set, so the restart runs and searches for the
+    /// by-hand name.
+    #[test]
+    fn restart_serves_a_missing_capture() {
+        let mut pipeline = pipeline_with_playback();
+        pipeline
+            .add_missing_capture(
+                "card",
+                Some("plughw:CARD=Own,DEV=0".to_string()),
+            )
+            .expect("missing capture add");
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let search = recording_failing_search(&searches, &names);
+
+        let err = pipeline
+            .restart_capture_inner("card", &search, || UsbSound::NoSoundCardYet, || None)
+            .expect_err("the search fails in this test");
+        assert!(matches!(err, AudioError::NoCaptureDevice(_)));
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            names.lock().expect("names lock").as_slice(),
+            ["plughw:CARD=Own,DEV=0"]
+        );
+        // Still no stream, and the flag stays set: the next try retries.
+        assert!(
+            pipeline.captures["card"].stream.lock().expect("stream lock").is_none()
+        );
+        assert!(pipeline.captures["card"].stopped_pending_restart);
+    }
+
+    /// Row N12 (first half): a name in ALSA form whose card is not listed
+    /// in /proc/asound/cards is "not found" without reading the (slow)
+    /// device list. The check runs on the file's text, so the test passes
+    /// it directly.
+    #[test]
+    fn alsa_card_is_listed_checks_number_and_id_exactly() {
+        // A multi-card file, shaped like the kernel's.
+        let cards = " 0 [HID            ]: USB-Audio - USB Audio\n\
+                      USB Audio\n\
+ 1 [CAMERA        ]: UVC - Camera\n\
+10 [OtherCard     ]: USB-Audio - Other\n";
+
+        // By number: listed cards, and card 1 against card 10 — only the
+        // exact number counts.
+        assert!(alsa_card_is_listed(cards, "plughw:0,0"));
+        assert!(alsa_card_is_listed(cards, "hw:1,0"));
+        assert!(alsa_card_is_listed(cards, "plughw:10,0"));
+        assert!(!alsa_card_is_listed(cards, "plughw:3,0"));
+        assert!(!alsa_card_is_listed(cards, "plughw:11,0"));
+        // CARD=<number> names the card by number too.
+        assert!(alsa_card_is_listed(cards, "plughw:CARD=1,DEV=0"));
+        assert!(!alsa_card_is_listed(cards, "plughw:CARD=3,DEV=0"));
+
+        // By id: the trimmed id in brackets, exactly.
+        assert!(alsa_card_is_listed(cards, "plughw:CARD=HID,DEV=0"));
+        assert!(alsa_card_is_listed(cards, "plughw:CARD=CAMERA,DEV=0"));
+        // An id that is a prefix of another id does not match the other,
+        // and an id that is not there at all is not listed.
+        assert!(!alsa_card_is_listed(cards, "plughw:CARD=HID2,DEV=0"));
+        assert!(!alsa_card_is_listed(cards, "plughw:CARD=CAMERA2,DEV=0"));
+        assert!(!alsa_card_is_listed(cards, "plughw:CARD=Gone,DEV=0"));
+
+        // A name that is not in ALSA form cannot be checked: maybe there.
+        assert!(alsa_card_is_listed(cards, "UVC Capture"));
+
+        // An empty file: no card is listed, so an ALSA name is not there;
+        // a non-ALSA name still counts as maybe there.
+        assert!(!alsa_card_is_listed("", "plughw:0,0"));
+        assert!(!alsa_card_is_listed("", "plughw:CARD=HID,DEV=0"));
+        assert!(alsa_card_is_listed("", "UVC Capture"));
     }
 }
