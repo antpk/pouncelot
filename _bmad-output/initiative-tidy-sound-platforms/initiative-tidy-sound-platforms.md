@@ -111,11 +111,15 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
 - 1.2 Owner on a Windows PC: zip on a computer without developer tools; VNC with a saved password; GameStream with sound; SPICE; RDP; restart from the settings.
 - 1.3 Friend on an Apple-processor Mac: first start; VNC to another computer (macOS asks for network access); GameStream with sound; RDP; saved passwords after a restart.
 - 1.4 README table: Incus on Windows is "no", not "not tested". 5 lines. After the tests, the rest of the table. **Incus row done 2026-12-28; the rest waits for the tests.**
-- 1.5 A real capture card on Linux, for 4.16 (T5e tested it only with a scripted card):
+- 1.5 A real capture card on Linux, for 4.16 and 4.17 (T5e and T8c tested them only with a scripted card):
   - Unplug it while its picture shows: the message names the card, the last picture is dimmed, the sound stops.
   - While it is lost: the log stays quiet and the processor use low; another source can be chosen; a second copy of Pouncelot can open the card once it is plugged in again.
-  - Plug it in and choose it again: picture and sound come back, and the sound is the card's own, never a microphone. Also with `audio_input_device` set by hand.
-  - Choose it again while it is still away: the message comes again.
+  - Plug it in: within a few seconds the picture and sound come back without a choice. The sound is the card's own, never a microphone. Also with `audio_input_device` set by hand.
+  - A very short unplug and plug-in comes back too.
+  - A loose cable (unplug and plug in four times within a minute): after three returns it stays away with "keeps disconnecting"; choosing it opens it, and it comes back by itself again.
+  - Unplug it, choose another source, plug it in again: nothing changes on screen. Choosing the card opens it.
+  - Start Pouncelot with the card unplugged, then plug it in: the picture comes back. Its sound may stay off until a restart (see `deferred-work.md`).
+  - Choose it again while it is still away: the message comes again, and it still comes back once plugged in.
   - Pull only the card's HDMI cable: that is not a lost card.
 
 ## Step 2: Tidy the repository
@@ -184,7 +188,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
   - Decided by the owner on 2026-12-27, because a limit that works again would hold back a faster source: a source's own rate wins when it is higher than `pipeline.fps`. GameStream: its `fps`. Capture cards: `target_fps`, only if it is set. VNC, SPICE and RDP follow `pipeline.fps`. The limit is that of the source on screen.
   - Decided by the owner on 2026-12-27: a new source is saved without a `target_fps` ("Auto" in the settings) instead of 60, a rate nobody chose. Cards are still opened at 60. Sources already saved keep what they have.
 - 4.16 Found by T5d (O1 in `review-t3-t4-t5c.md`), by reading; owner's yes on 2026-12-27. Eleven read errors in a row, for example after a capture card is unplugged, end the capture thread for good: the last picture stays, there is no message, and no source can be chosen until a restart. New: the reason is shown, the thread goes on, every source can be chosen, and choosing the card again opens it. Built in T5e, before T6. **Done 2026-12-28.**
-- 4.17 A lost capture card (4.16) comes back by itself when it is plugged in again, as long as the user has not chosen another source. It needs a limit, so that a loose cable does not make it flicker. The approach is under "Answer for the owner" in `plan-t5e-lost-capture-card.md`. (Owner, 2026-12-28.)
+- 4.17 A lost capture card (4.16) comes back by itself when it is plugged in again, as long as the user has not chosen another source. It needs a limit, so that a loose cable does not make it flicker. The approach is under "Answer for the owner" in `plan-t5e-lost-capture-card.md`. (Owner, 2026-12-28.) Built in T8c (`plan-t8c-capture-card-comes-back.md`); the real card is in 1.5. **Done 2026-12-28.**
 
 ## Step 5: Sound
 

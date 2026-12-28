@@ -88,8 +88,8 @@ context:
 - [x] 1. `card_watch.rs`, `monitor.rs`, `lib.rs` -- `CardWatch` and `NodeId`, checked on each pass; unit tests.
 - [x] 2. `capture_loop.rs`, `capture_start.rs`, `test_support.rs` -- preparation, no behaviour change: the setup value (watch, delay) into the loop, message clearing in the callers, "in use" told apart.
 - [x] 3. `loop_tests.rs`, `capture_loop.rs` -- the return (A to K, N, O) and the two new texts.
-- [ ] 4. `capture_loop.rs`, `loop_tests.rs` -- the limit (L, M).
-- [ ] 5. Docs: tick 4.17, real-card list in 1.5, `deferred-work.md` if anything is left.
+- [x] 4. `capture_loop.rs`, `loop_tests.rs` -- the limit (L, M).
+- [x] 5. Docs: tick 4.17, real-card list in 1.5, `deferred-work.md` if anything is left.
 
 **Acceptance Criteria:**
 - WHEN the chosen card gets a new device node while lost, the system shall open it without a command.
