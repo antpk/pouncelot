@@ -746,6 +746,159 @@ impl Resampler {
         }
         Some(frame)
     }
+
+    /// How many input frames the next `output_frames` outputs need
+    /// before they can be produced. The last of them sits at input
+    /// position (pos + (output_frames - 1) * M) / L, and `next` needs
+    /// the pushes to reach base + taps + 1 for it, so the answer is
+    /// that position plus the filter's window, less what is already
+    /// pushed. The equal-rate queue serves one output per push, so
+    /// there the answer is the number itself. Callers pull exactly
+    /// this many frames, so nothing old is left to play and no delay
+    /// builds up.
+    pub fn input_needed(&self, output_frames: usize) -> usize {
+        if self.taps == 0 {
+            // Equal rates: one frame in, one frame out.
+            return output_frames;
+        }
+        if output_frames == 0 {
+            return 0;
+        }
+        let base_last = (self.pos + (output_frames as u64 - 1) * self.m) / self.l;
+        let reach = base_last + self.taps as u64 + 1;
+        reach.saturating_sub(self.pushed) as usize
+    }
+}
+
+/// The frames one pull of a [`FromPlayer`] takes at a time. The
+/// callback may need more and pulls as many blocks as it needs; the
+/// buffer is made in `new`, so a fill never allocates.
+const PULL_BLOCK_FRAMES: usize = 512;
+
+/// The largest f32 below 1.0. The conversions to the integer sample
+/// types assume `-1.0 <= s < 1.0` and the 24-bit types wrap above it,
+/// so [`FromPlayer`] limits every value to this range first.
+const MAX_BELOW_ONE: f32 = 1.0 - f32::EPSILON / 2.0;
+
+/// The way from the player's 48 kHz 16-bit stereo ring to a device's
+/// format (row F6): the rate change through the [`Resampler`], the
+/// channel mapping and the conversion to the device's sample type.
+/// Everything is made in `new`; `fill` never allocates.
+///
+/// **Usage:** hand `fill` the device's buffer and a closure that
+/// reads whole stereo frames (interleaved i16) out of the ring and
+/// fills the slice completely — the ring does, with silence at the
+/// end. The closure is called with at most `PULL_BLOCK_FRAMES` frames
+/// at a time, as many times as the output needs.
+pub struct FromPlayer {
+    /// The device's channel count, 1..=64.
+    channels: u16,
+    /// 48000 Hz to the device's rate; equal rates pass through.
+    resampler: Resampler,
+    /// One pull block: `PULL_BLOCK_FRAMES` stereo frames, interleaved.
+    pull_buf: Vec<i16>,
+}
+
+impl FromPlayer {
+    /// Builds the converter for `channels` channels at `rate` Hz,
+    /// both within the SoundFormat limits (row F1); anything else is
+    /// a `SoundFormatError` naming the bad value.
+    pub fn new(channels: u16, rate: u32) -> Result<Self, SoundFormatError> {
+        if !(MIN_CHANNELS..=MAX_CHANNELS).contains(&channels) {
+            return Err(SoundFormatError::new(format!(
+                "channels {channels} is not in {MIN_CHANNELS}..={MAX_CHANNELS}"
+            )));
+        }
+        if !(MIN_RATE..=MAX_RATE).contains(&rate) {
+            return Err(SoundFormatError::new(format!(
+                "rate {rate} is not in {MIN_RATE}..={MAX_RATE}"
+            )));
+        }
+        Ok(Self {
+            channels,
+            resampler: Resampler::new(PLAYER_RATE, rate),
+            pull_buf: vec![0i16; PULL_BLOCK_FRAMES * PLAYER_CHANNELS as usize],
+        })
+    }
+
+    /// Fills `output` with the next samples of the ring in the
+    /// device's format. The device gets `channels` samples per frame:
+    /// the average of the two sides for one channel, left and right as
+    /// they are for two, and left, right, then equilibrium for more.
+    /// A tail of `output` shorter than one frame stays silence.
+    ///
+    /// It pulls exactly the frames this output needs —
+    /// [`Resampler::input_needed`] says how many — and keeps nothing
+    /// beyond the resampler's own history, so nothing old plays after a
+    /// source change and no delay builds up.
+    pub fn fill<S>(&mut self, output: &mut [S], mut pull: impl FnMut(&mut [i16]))
+    where
+        S: cpal::SizedSample + cpal::FromSample<f32>,
+    {
+        let ch = self.channels as usize;
+        let total = output.len() / ch;
+        let need = self.resampler.input_needed(total);
+        let mut written = 0usize;
+        let mut want = 0usize;
+        while want < need {
+            let block = PULL_BLOCK_FRAMES.min(need - want);
+            pull(&mut self.pull_buf[..block * PLAYER_CHANNELS as usize]);
+            want += block;
+            for frame in 0..block {
+                // The ring is i16; 32768.0 brings it to -1.0..1.0
+                // without rounding (32768 is a power of two).
+                let left = self.pull_buf[frame * 2] as f32 / 32768.0;
+                let right = self.pull_buf[frame * 2 + 1] as f32 / 32768.0;
+                self.resampler.push([left, right]);
+                while written < total {
+                    match self.resampler.next() {
+                        Some([left, right]) => {
+                            write_frame(output, written * ch, ch, left, right);
+                            written += 1;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        // The tail shorter than one frame: the device's silence.
+        for slot in &mut output[total * ch..] {
+            *slot = <S as cpal::Sample>::EQUILIBRIUM;
+        }
+    }
+}
+
+/// Writes one stereo frame at `at` in `output`, mapped to `ch`
+/// channels. Every value is limited first, because the conversions to
+/// the integer sample types assume -1.0 <= s < 1.0 and the 24-bit
+/// types wrap outside it.
+fn write_frame<S>(output: &mut [S], at: usize, ch: usize, left: f32, right: f32)
+where
+    S: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let left = limit_device_f32(left);
+    let right = limit_device_f32(right);
+    match ch {
+        1 => output[at] = S::from_sample((left + right) / 2.0),
+        _ => {
+            output[at] = S::from_sample(left);
+            output[at + 1] = S::from_sample(right);
+            // More than two channels: the rest is silence.
+            for slot in &mut output[at + 2..at + ch] {
+                *slot = <S as cpal::Sample>::EQUILIBRIUM;
+            }
+        }
+    }
+}
+
+/// Limits one value for the conversion to the device's sample type:
+/// NaN becomes 0, everything else stays within -1.0..=1.0 (below it).
+fn limit_device_f32(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(-1.0, MAX_BELOW_ONE)
+    }
 }
 
 /// The Bessel function I0 by its series; beta is at most 9, so it
@@ -781,6 +934,8 @@ fn sample_bits(sample: cpal::SampleFormat) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The EQUILIBRIUM constants of I24 and U24 live on the Sample trait.
+    use cpal::Sample as _;
 
     /// A valid format or the test fails at once.
     fn format_of(sample: SampleKind, channels: u16, rate: u32) -> SoundFormat {
@@ -1650,5 +1805,480 @@ mod tests {
             count += 1;
         }
         assert!(count > 0);
+    }
+
+    // --- F6: FromPlayer, the player's ring to the device ---
+
+    /// A fake ring: stereo i16 frames handed out in order, silence past
+    /// the end (the way `RingBuffer::read` fills the tail), and a count
+    /// of the frames `fill` pulled from it.
+    struct FakeRing {
+        frames: Vec<[i16; 2]>,
+        pos: usize,
+        pulled: usize,
+    }
+
+    impl FakeRing {
+        fn new(frames: Vec<[i16; 2]>) -> Self {
+            Self { frames, pos: 0, pulled: 0 }
+        }
+
+        /// Hands out the next frames, whole stereo frames at a time;
+        /// the rest of `out` stays silence. Callers hand it a whole
+        /// number of frames.
+        fn pull(&mut self, out: &mut [i16]) {
+            let mut i = 0;
+            while i + 1 < out.len() {
+                let frame = self.frames.get(self.pos).copied().unwrap_or([0, 0]);
+                out[i] = frame[0];
+                out[i + 1] = frame[1];
+                self.pos += 1;
+                i += 2;
+            }
+            self.pulled += out.len() / 2;
+        }
+    }
+
+    /// Fills `output` from the ring through `FromPlayer`.
+    fn fill_with<S>(from: &mut FromPlayer, ring: &mut FakeRing, output: &mut [S])
+    where
+        S: cpal::SizedSample + cpal::FromSample<f32>,
+    {
+        from.fill(output, |buf| ring.pull(buf));
+    }
+
+    /// `frames` stereo frames of a deterministic pattern; the same
+    /// frames every time, so the split tests compare exact streams.
+    fn pattern_frame_vec(frames: usize) -> Vec<[i16; 2]> {
+        let mut state = 0x1234_5678u32;
+        let mut out = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let left = ((state >> 16) as u16) as i16;
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let right = ((state >> 16) as u16) as i16;
+            out.push([left, right]);
+        }
+        out
+    }
+
+    /// The output lengths of a split test: a few fixed ones and random
+    /// ones, summing to exactly `total`.
+    fn split_lengths(total: usize, rng: &mut Rng, spread: usize) -> Vec<usize> {
+        let mut lengths: Vec<usize> = vec![1, 7, 480, 4096];
+        let mut sum: usize = lengths.iter().sum();
+        while sum < total {
+            let room = total - sum;
+            let len = (1 + rng.below(spread as u64) as usize).min(room);
+            lengths.push(len);
+            sum += len;
+        }
+        lengths
+    }
+
+    /// The input frames the next `n` outputs of a resampler at state
+    /// (`pos`, `pushed`) need: the last output sits at input position
+    /// (pos + (n-1)*M) / L and the filter reads up to base + taps.
+    /// The split tests use it to say exactly how much `fill` must pull.
+    fn expected_pulls(pos: u64, pushed: u64, l: u64, m: u64, taps: usize, n: usize) -> u64 {
+        if n == 0 {
+            return 0;
+        }
+        let base_last = (pos + (n as u64 - 1) * m) / l;
+        base_last + taps as u64 + 1 - pushed
+    }
+
+    #[test]
+    fn every_i16_value_passes_through_48_khz_stereo_bit_for_bit() {
+        // The common case: a 48 kHz stereo i16 device plays the ring
+        // unchanged (row F8 on the device side).
+        let mut from = FromPlayer::new(2, 48_000).expect("valid format");
+        let frames: Vec<[i16; 2]> = (i16::MIN..=i16::MAX).map(|v| [v, v]).collect();
+        let mut ring = FakeRing::new(frames.clone());
+        let mut output = vec![0i16; frames.len() * 2];
+        fill_with(&mut from, &mut ring, &mut output);
+
+        let expected: Vec<i16> = frames.iter().flat_map(|f| [f[0], f[1]]).collect();
+        assert_eq!(output, expected);
+        // Equal rates: exactly as many frames are pulled as the output
+        // holds, nothing more and nothing less.
+        assert_eq!(ring.pulled, frames.len());
+    }
+
+    #[test]
+    fn mono_is_the_average_of_the_two_sides() {
+        let mut from = FromPlayer::new(1, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(vec![[8000, 12000], [1000, -3000], [-32768, -32768]]);
+        let mut out = [0i16; 3];
+        fill_with(&mut from, &mut ring, &mut out);
+        // (8000 + 12000) / 2 = 10000; (1000 - 3000) / 2 = -1000;
+        // the last frame is the lower limit and stays -32768.
+        assert_eq!(out, [10000, -1000, -32768]);
+
+        // The same through an f32 device.
+        let mut from = FromPlayer::new(1, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(vec![[8000, 12000]]);
+        let mut out = [0f32; 1];
+        fill_with(&mut from, &mut ring, &mut out);
+        assert_eq!(out, [(8000.0 + 12000.0) / 2.0 / 32768.0]);
+    }
+
+    #[test]
+    fn six_channels_are_left_right_then_silence() {
+        let mut from = FromPlayer::new(6, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(vec![[100, 200]]);
+        // Two frames: the ring only holds one, the second is silence.
+        let mut out = [0i16; 12];
+        fill_with(&mut from, &mut ring, &mut out);
+        assert_eq!(out, [100, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        // Through an f32 device, the extra channels are 0.0.
+        let mut from = FromPlayer::new(6, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(vec![[16384, -16384]]);
+        let mut out = [0f32; 6];
+        fill_with(&mut from, &mut ring, &mut out);
+        assert_eq!(out, [0.5, -0.5, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_1_khz_tone_keeps_its_pitch_and_level_from_48000_to_44100() {
+        // The ring holds a 1 kHz tone at 48 kHz; the device runs at
+        // 44.1 kHz. The kernel sits centred on the output position, so
+        // output frame n is the input signal at time n / 44100.
+        let out_rate = 44_100u32;
+        // The ring holds more than the one second of output: the filter
+        // reads up to taps frames past the last output position, and
+        // the ring hands out silence past its end only if it runs out.
+        let ring_frames = 52_000usize;
+        let input: Vec<[i16; 2]> = (0..ring_frames)
+            .map(|n| {
+                let t = n as f64 / 48_000.0;
+                let v = (2.0 * std::f64::consts::PI * 1000.0 * t).sin();
+                let s = (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                [s, s]
+            })
+            .collect();
+        let mut from = FromPlayer::new(2, out_rate).expect("valid format");
+        let mut ring = FakeRing::new(input);
+        let out_frames = 44_100usize;
+        let mut output = vec![0i16; out_frames * 2];
+        fill_with(&mut from, &mut ring, &mut output);
+
+        // Skip the filter's start-up: it lasts taps input frames, which
+        // is taps * out/in output frames.
+        let taps = Resampler::taps_per_side(48_000, out_rate);
+        let skip = taps * out_rate as usize / 48_000 + 8;
+        let mut err = 0.0f64;
+        let mut sig = 0.0f64;
+        let mut peak = 0.0f32;
+        for n in skip..out_frames {
+            let t = n as f64 / out_rate as f64;
+            let want = (2.0 * std::f64::consts::PI * 1000.0 * t).sin() as f32;
+            let got = output[n * 2] as f32 / 32768.0;
+            err += (got - want) as f64 * (got - want) as f64;
+            sig += want as f64 * want as f64;
+            peak = peak.max(got.abs());
+        }
+        let db = (10.0 * (err / sig).log10()) as f32;
+        assert!(db < -55.0, "tone error {db} dB");
+        // The level survives: the tone still reaches full scale.
+        assert!(peak > 0.9, "peak {peak}");
+    }
+
+    #[test]
+    fn many_output_lengths_give_the_same_stream_at_equal_rates() {
+        // One long fill and many short ones give the same stream, and
+        // every fill pulls exactly its output frames (48 kHz device).
+        let total = 20_000usize;
+        let ring_frames = pattern_frame_vec(total);
+
+        let mut from = FromPlayer::new(2, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(ring_frames.clone());
+        let mut one_shot = vec![0i16; total * 2];
+        fill_with(&mut from, &mut ring, &mut one_shot);
+        assert_eq!(ring.pulled, total);
+
+        let mut rng = Rng(0xC0FF_EE00_1234_5678);
+        let lengths = split_lengths(total, &mut rng, 997);
+        let mut from = FromPlayer::new(2, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(ring_frames);
+        let mut many = Vec::with_capacity(total * 2);
+        for &len in &lengths {
+            // Equal rates: the fill pulls exactly its output frames.
+            let before = ring.pulled;
+            let mut block = vec![0i16; len * 2];
+            fill_with(&mut from, &mut ring, &mut block);
+            assert_eq!(ring.pulled - before, len, "a {len}-frame fill pulled the wrong count");
+            many.extend_from_slice(&block);
+        }
+        assert_eq!(many.len(), one_shot.len());
+        assert_eq!(many, one_shot);
+        // The splits cover the whole ring: the counts agree, so the
+        // pulls are exactly what input_needed said.
+        assert_eq!(ring.pulled, total);
+    }
+
+    #[test]
+    fn many_output_lengths_give_the_same_stream_when_resampling() {
+        // A 44.1 kHz device: the splits give the same stream as one
+        // long fill, and the pulled frames are exactly what a mirror
+        // resampler's input_needed said for the same lengths.
+        let out_rate = 44_100u32;
+        let total = 30_000usize;
+        let ring_frames = pattern_frame_vec(48_000);
+
+        let mut from = FromPlayer::new(2, out_rate).expect("valid format");
+        let mut ring = FakeRing::new(ring_frames.clone());
+        let mut one_shot = vec![0i16; total * 2];
+        fill_with(&mut from, &mut ring, &mut one_shot);
+        let one_shot_len = one_shot.len();
+
+        // The formula, kept here on its own so the test does not ask
+        // FromPlayer for the number it must then verify: 48000 to 44100
+        // is L = 147 output frames per M = 160 input frames.
+        let g = gcd(48_000, out_rate as u64);
+        let (l, m) = (out_rate as u64 / g, 48_000u64 / g);
+        assert_eq!((l, m), (147, 160));
+        let taps = Resampler::taps_per_side(48_000, out_rate) as u64;
+
+        let mut rng = Rng(0xA717_7234_0DEA_0DEB);
+        let lengths = split_lengths(total, &mut rng, 1500);
+        let mut from = FromPlayer::new(2, out_rate).expect("valid format");
+        let mut ring = FakeRing::new(ring_frames);
+        let mut many = Vec::with_capacity(one_shot_len);
+        // The resampler state the formula needs: pos advances by M per
+        // output frame, pushed by the pulls; FromPlayer starts fresh.
+        let mut pos = 0u64;
+        let mut pushed = 0u64;
+        let mut out_frames = 0usize;
+        for &len in &lengths {
+            let want = expected_pulls(pos, pushed, l, m, taps as usize, len);
+            let before = ring.pulled;
+            let mut block = vec![0i16; len * 2];
+            fill_with(&mut from, &mut ring, &mut block);
+            assert_eq!(
+                ring.pulled - before,
+                want as usize,
+                "a {len}-frame fill pulled the wrong count"
+            );
+            many.extend_from_slice(&block);
+            pos += len as u64 * m;
+            pushed += want;
+            out_frames += len;
+        }
+        assert_eq!(many.len(), one_shot_len);
+        assert_eq!(many, one_shot);
+
+        // Zero drift over the run: the pulled frames stay within the
+        // filter's window of the ideal n * 48000 / 44100.
+        let ideal = out_frames as f64 * 48_000.0 / out_rate as f64;
+        let window = taps as f64 + 2.0;
+        assert!(
+            (ring.pulled as f64 - ideal).abs() <= window,
+            "pulled {} vs ideal {ideal}",
+            ring.pulled
+        );
+    }
+
+    #[test]
+    fn input_needed_follows_the_integer_position() {
+        // Equal rates: the number itself.
+        let r = Resampler::new(48_000, 48_000);
+        assert_eq!(r.input_needed(0), 0);
+        assert_eq!(r.input_needed(1), 1);
+        assert_eq!(r.input_needed(512), 512);
+
+        // Resampling: output n sits at input position n*M/L, and the
+        // filter reads up to base + taps, so the first fill of n
+        // outputs needs floor((n-1)*M/L) + taps + 1 frames.
+        for (in_rate, out_rate) in [(48_000, 44_100), (44_100, 48_000), (48_000, 8_000), (96_000, 48_000)] {
+            let g = gcd(in_rate as u64, out_rate as u64);
+            let (l, m) = (out_rate as u64 / g, in_rate as u64 / g);
+            let taps = Resampler::taps_per_side(in_rate, out_rate) as u64;
+            let mut r = Resampler::new(in_rate, out_rate);
+            let mut pos = 0u64;
+            let mut pushed = 0u64;
+            for n in [1usize, 7, 512, 4096] {
+                let want = expected_pulls(pos, pushed, l, m, taps as usize, n);
+                assert_eq!(r.input_needed(n) as u64, want, "{in_rate} to {out_rate}, n={n}");
+                // Push and drain the way FromPlayer does, one frame
+                // at a time: pushing too far ahead in one batch loses
+                // the frames the drain still needs (push's own comment
+                // says so), and the resampler assumes its caller keeps
+                // the two close together. (One more output may already
+                // be producible when the rate goes up; it belongs to
+                // the next fill, so the drain stops at n.)
+                let mut drained = 0usize;
+                for _ in 0..want {
+                    r.push([0.0; 2]);
+                    while drained < n && r.next().is_some() {
+                        drained += 1;
+                    }
+                }
+                assert_eq!(drained, n, "the outputs must be there");
+                pos += n as u64 * m;
+                pushed += want;
+            }
+        }
+
+        // After a drain the position has moved on: the next call asks
+        // for the frames from there, not from the start again, and the
+        // answer follows the same formula.
+        let mut r = Resampler::new(48_000, 44_100);
+        let first = r.input_needed(100) as u64;
+        for _ in 0..first {
+            r.push([0.0; 2]);
+        }
+        for _ in 0..100 {
+            r.next();
+        }
+        let second = r.input_needed(100) as u64;
+        let want_second = expected_pulls(100 * 160, first, 147, 160, Resampler::taps_per_side(48_000, 44_100), 100);
+        assert_eq!(second, want_second, "the second call must pick up where the first ended");
+    }
+
+    #[test]
+    fn u8_silence_is_128_and_f32_silence_is_zero() {
+        // An empty ring: the pull hands out silence (0), which must
+        // come out as the device's equilibrium value.
+        let mut from = FromPlayer::new(2, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(vec![]);
+        let mut out = [0u8; 8];
+        fill_with(&mut from, &mut ring, &mut out);
+        assert_eq!(out, [128u8; 8]);
+
+        let mut from = FromPlayer::new(2, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(vec![]);
+        let mut out = [0f32; 8];
+        fill_with(&mut from, &mut ring, &mut out);
+        assert_eq!(out, [0f32; 8]);
+    }
+
+    #[test]
+    fn the_24_bit_types_do_not_wrap_at_full_scale() {
+        // A full-scale square wave through the resampler overshoots
+        // past 1.0; the conversion limits it first, so I24 and U24
+        // stay inside their range instead of wrapping.
+        let mut from = FromPlayer::new(2, 44_100).expect("valid format");
+        let frames: Vec<[i16; 2]> = (0..20_000u32)
+            .map(|n| {
+                let v: i16 = if n % 2 == 0 { i16::MIN } else { i16::MAX };
+                [v, v]
+            })
+            .collect();
+        let mut ring = FakeRing::new(frames.clone());
+        let mut out = vec![cpal::I24::EQUILIBRIUM; 20_000 * 2];
+        fill_with(&mut from, &mut ring, &mut out);
+        for s in &out {
+            assert!(
+                s.inner() >= -(1 << 23) && s.inner() < (1 << 23),
+                "I24 wrapped to {}",
+                s.inner()
+            );
+        }
+
+        let mut from = FromPlayer::new(2, 44_100).expect("valid format");
+        let mut ring = FakeRing::new(frames);
+        let mut out = vec![cpal::U24::EQUILIBRIUM; 20_000 * 2];
+        fill_with(&mut from, &mut ring, &mut out);
+        for s in &out {
+            assert!(s.inner() >= 0 && s.inner() < (1 << 24), "U24 wrapped to {}", s.inner());
+        }
+    }
+
+    #[test]
+    fn values_are_limited_before_the_conversion_to_the_device_type() {
+        // The resampler's overshoot and NaN never reach the conversion:
+        // an f32 device takes them as they are (limited), and the
+        // integer types do not wrap.
+        let mut from = FromPlayer::new(2, 44_100).expect("valid format");
+        // A square wave at the limits makes the filter overshoot.
+        let frames: Vec<[i16; 2]> = (0..4000u32)
+            .map(|n| {
+                let v: i16 = if n % 2 == 0 { i16::MIN } else { i16::MAX };
+                [v, v]
+            })
+            .collect();
+        let mut ring = FakeRing::new(frames);
+        let mut out = vec![0f32; 4000 * 2];
+        fill_with(&mut from, &mut ring, &mut out);
+        for v in &out {
+            assert!((-1.0..=0.99999994f32).contains(v), "value {v} is not limited");
+            assert!(!v.is_nan());
+        }
+    }
+
+    #[test]
+    fn a_short_output_leaves_its_tail_silence() {
+        // The output is not a whole number of frames: the rest stays
+        // the device's equilibrium value.
+        let mut from = FromPlayer::new(6, 48_000).expect("valid format");
+        // 5120 and 10240 are 0.15625 and 0.3125 of full scale: in u8
+        // they are 148 and 168 (256 i16 counts per u8 step), far
+        // from the 128 silence. The second frame comes from the empty
+        // ring: silence, which is 128 here too but a different path.
+        let mut ring = FakeRing::new(vec![[5120, 10240]]);
+        let mut out = [0u8; 13]; // two frames of 6 plus one sample
+        out[12] = 99; // a marker that must be overwritten
+        fill_with(&mut from, &mut ring, &mut out);
+        assert_eq!(out, [148, 168, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn new_rejects_formats_outside_the_sound_format_limits() {
+        assert!(FromPlayer::new(0, 48_000).is_err());
+        assert!(FromPlayer::new(65, 48_000).is_err());
+        assert!(FromPlayer::new(2, 7_999).is_err());
+        assert!(FromPlayer::new(2, 192_001).is_err());
+        assert!(FromPlayer::new(1, 8_000).is_ok());
+        assert!(FromPlayer::new(64, 192_000).is_ok());
+    }
+
+    #[test]
+    fn every_pcm_sample_type_converts() {
+        // The same ring through every PCM type cpal names: the output
+        // follows the input, and silence is the type's equilibrium.
+        // i16 is covered bit for bit above; here the rest convert.
+        let ring_frames = vec![[16384i16, -16384], [0, 32767]];
+
+        let mut from = FromPlayer::new(2, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(ring_frames.clone());
+        let mut out = vec![0i32; 4];
+        fill_with(&mut from, &mut ring, &mut out);
+        assert_eq!(out[0], 16384 * 65536); // 0.5 of 2^31
+        assert_eq!(out[1], -16384 * 65536);
+
+        let mut from = FromPlayer::new(2, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(ring_frames.clone());
+        let mut out = vec![0u16; 4];
+        fill_with(&mut from, &mut ring, &mut out);
+        // f32 to u16 goes through i16 and adds the 32768 origin.
+        assert_eq!(out, [
+            (16384i32 + 32768) as u16,
+            (-16384i32 + 32768) as u16,
+            32768u16,
+            (32767i32 + 32768) as u16,
+        ]);
+
+        let mut from = FromPlayer::new(2, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(ring_frames.clone());
+        let mut out = vec![0i64; 4];
+        fill_with(&mut from, &mut ring, &mut out);
+        // Half of 2^63, exactly.
+        assert_eq!(out[0], 4_611_686_018_427_387_904i64);
+        assert_eq!(out[1], -4_611_686_018_427_387_904i64);
+
+        let mut from = FromPlayer::new(2, 48_000).expect("valid format");
+        let mut ring = FakeRing::new(ring_frames);
+        let mut out = vec![0f64; 4];
+        fill_with(&mut from, &mut ring, &mut out);
+        assert_eq!(out[0], 0.5);
+        assert_eq!(out[1], -0.5);
+        assert_eq!(out[2], 0.0);
+        assert_eq!(out[3], 32767.0 / 32768.0);
     }
 }
