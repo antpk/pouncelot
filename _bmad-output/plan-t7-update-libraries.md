@@ -65,9 +65,9 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 
 **Execution:**
 - [x] `Cargo.lock` -- `cargo update` inside present limits (3.1) -- drops old quick-xml 0.39.4; keep IronRDP pins and vnc-rs patch; check bindgen builds with the new syn
-- [ ] `crates/input_forwarder/Cargo.toml`, `crates/core_pipeline/Cargo.toml`, `crates/core_pipeline/src/telemetry.rs` -- remove chrono (3.4): delete the unused dep, replace :173 with a hand-written UTC formatter, unit-test against known epoch values
-- [ ] member `Cargo.toml`s -- dirs 7, signal-hook 0.4, png 0.18 (3.5 group A); expect no code change (Cursor satisfies the new Decoder bounds)
-- [ ] `crates/windowing/Cargo.toml` -- notify 9 (3.5 group B); config_watch.rs should compile as-is; run windowing tests
+- [x] `crates/input_forwarder/Cargo.toml`, `crates/core_pipeline/Cargo.toml`, `crates/core_pipeline/src/telemetry.rs` -- remove chrono (3.4): delete the unused dep, replace :173 with a hand-written UTC formatter, unit-test against known epoch values
+- [x] member `Cargo.toml`s -- dirs 7, signal-hook 0.4, png 0.18 (3.5 group A); expect no code change (Cursor satisfies the new Decoder bounds)
+- [x] `crates/windowing/Cargo.toml` -- notify 9 (3.5 group B); config_watch.rs should compile as-is; run windowing tests
 - [ ] member `Cargo.toml`s + rcgen/rand sites -- rcgen 0.14, tokio-tungstenite 0.30, rand 0.10, quick-xml 0.43 (3.5 group C): rename `key_pair` to `signing_key` at the three rcgen sites; `use rand::RngCore` to `use rand::Rng` (methods unchanged)
 - [ ] `crates/device_manager/Cargo.toml` -- secret-service 6 and zss store 2 (3.5 group D), keep `features = ["crypto-rust"]`; test SEC-1 in a container with a throwaway D-Bus session and keyring (old build saves, new build reads)
 - [ ] `Dockerfile` , `.github/workflows/build.yml`, `docs/` -- toolchain 1.95 to 1.101.0 (3.2), in the image and in the Windows and Mac jobs; rustup itself stays unless the toolchain needs a newer one; fix new clippy errors. Built in `pouncelot-build-t7`, never over the shared images
@@ -87,6 +87,8 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 - Approval: the planning thread's brief (owner asleep, "continue with the tasks") stands for checkpoint 1. Easy-to-undo choices are listed in the report.
 - Images: `pouncelot-build-public` before task 7, `pouncelot-build-t7` from task 7 on. Take commands from `make -n`.
 - Tests at the start: 1847 passed, 57 ignored.
+- The two new timestamp tests (3.4) are behind the `telemetry` feature, so `cargo test --all` does not run them; `cargo test -p core_pipeline --all-features` does (120 passed).
+- png 0.18 made `output_buffer_size` optional: one small change in `welcome.rs`.
 - `cargo deny` and `cargo audit` are neither installed nor in the image, so there is no before/after comparison.
 - 3.3, read before planning: the library's new server identity check runs only when `expectedServerId` is set. With null the pairing state machine and the stored host certificate are as before (`Pairing.c` gains 461 lines and loses 2). So 3.3 stays in; using the check is an open question for the owner.
 

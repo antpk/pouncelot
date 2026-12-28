@@ -32,7 +32,7 @@ zeroize = "1.9"
 # OS file notifications for the config watcher (ticket 12): inotify on Linux,
 # FSEvents on macOS. Watching the config directory (saves are tmp + rename),
 # no polling timer.
-notify = "8"
+notify = "9"
 # Plan 4 (clipboard): the settings panel and welcome page paste/copy/cut via
 # the system clipboard. `wayland-data-control` is the native Wayland path;
 # default features (image clipboard) are off because only text is used.
