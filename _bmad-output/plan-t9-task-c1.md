@@ -10,6 +10,8 @@ route_source: pinned
 risk: medium
 review: none
 review_source: pinned
+lenses_ran: []
+followup_review_recommended: false
 plan: _bmad-output/plan-t9-sound-player.md
 ---
 
@@ -78,4 +80,28 @@ only `RingBuffer` and its tests.
 
 Status: built
 
-Task C1 done: rows R1 to R6 covered by tests seen failing first, then fixed. Committed locally.
+Summary: `RingBuffer` fixed — `read` fills the tail of the output with silence and clears
+`full` whenever it takes at least one sample; `new` rounds the capacity up to an even number so
+overflow never swaps left and right; `read`/`write` copy in blocks without allocation; a write
+longer than the capacity keeps the newest samples; new `clear()` empties the ring.
+
+Files changed:
+- `crates/core_pipeline/src/audio.rs` — the `RingBuffer` fixes above plus 7 new tests and the
+  fixed reference-model test (rows R1 to R6).
+- `_bmad-output/plan-t9-task-c1.md` — this task plan.
+
+Review: none, no lenses launched.
+
+Verification (all in the container, via the container helper):
+- Ring-buffer filtered run: 13 passed, 0 failed (the 5 behavioural tests were seen failing first,
+  for the right reasons).
+- Full five-group run (core_pipeline + cli_interface): all exit 0 — core 156+1 passed, cards1 15,
+  cards2 24, loop 28, rest 124, integ 2+3; 0 failed.
+- `cargo clippy --locked -p core_pipeline --all-targets --all-features`: no error; no new warning
+  on the changed lines (the two the new tests first raised were removed; the rest is pre-existing
+  backlog).
+- `cargo check --locked -p cli_interface --no-default-features`: passes.
+
+Residual risks: none known. The capacity can now be one sample larger than requested (odd
+requests round up); callers only ever ask through `available()`/`free_space()`, so nothing else
+notices.
