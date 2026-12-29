@@ -13,16 +13,13 @@
 //! The reasons in [`files`] and the errors in [`api`] never carry a
 //! server name, an address, file contents or a server's answer; the
 //! caller names the server in any message that mentions it.
-//! [`bridge`] carries one console's websockets over a private local
-//! socket for the SPICE driver.
+//! [`bridge`] carries one console's websockets over a private local socket
+//! on Unix, or over ready socket pairs on Windows, for the SPICE driver.
 
 pub mod api;
 pub mod bridge;
 pub mod files;
 pub mod tls;
 
-// The exclusive socket pairs for the Windows bridge (T13 task B1a). Nothing
-// uses it yet; the bridge takes it in task B3.
 #[cfg(windows)]
-#[allow(dead_code)]
 mod socket_pair;
