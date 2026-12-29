@@ -1123,6 +1123,12 @@ impl WindowManager {
             }
             self.release_egui_buttons();
         }
+        // Focus gained: if control is on and the settings are closed, grab
+        // the pointer again (the system may have dropped the grab while the
+        // window was unfocused).
+        if focused && self.kvm_active_state() && !self.settings_panel.is_open() {
+            self.capture_pointer();
+        }
         self.sync_shortcut_inhibit();
     }
 
@@ -1710,6 +1716,11 @@ impl WindowManager {
 
     /// Capture cursor to window during KVM Active so mouse input reaches target.
     fn capture_pointer(&mut self) {
+        // Only capture when the window has focus: an unfocused window cannot
+        // receive mouse input, so capturing would just confuse the state.
+        if !self.focused {
+            return;
+        }
         self.pointer_captured = true;
         if let Some(ref window) = self.window {
             // winit pins a hidden confined pointer to the middle of the window

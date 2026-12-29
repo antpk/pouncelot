@@ -5005,7 +5005,9 @@ fn wm_two_targets_control_on_first() -> (WindowManager, RecordingSink, Recording
     wm.set_app_config(two_source_config());
     wm.set_device_names(vec!["A".into(), "B".into()]);
     // Both targets are Passive (with_sinks starts Passive); taking control on
-    // the active one must capture the pointer for real.
+    // the active one must capture the pointer for real. Focus first so the
+    // capture succeeds (capture_pointer is gated on focus).
+    wm.set_focused(true);
     wm.set_kvm_state(KvmState::Active);
     assert!(wm.pointer_captured, "control is on: the pointer must be captured");
     // Empty both sinks: the helper's own SetForwarding(true) is not the test's.
@@ -5332,6 +5334,8 @@ fn wm_two_targets_kvm_named() -> (WindowManager, RecordingSink, RecordingSink) {
     cfg.devices[1].kvm = Some(b_kvm());
     wm.set_app_config(cfg);
     wm.set_device_names(vec!["A".into(), "B".into()]);
+    // Focus first so the capture succeeds (capture_pointer is gated on focus).
+    wm.set_focused(true);
     wm.set_kvm_state(KvmState::Active);
     assert!(wm.pointer_captured, "control is on: the pointer must be captured");
     sink_a.take();
@@ -5403,9 +5407,10 @@ fn a_changed_list_lands_the_pointer_on_the_new_sources_control() {
 /// state, so the transitions have to run here.
 fn wm_controlled() -> (WindowManager, RecordingSink) {
     let (mut wm, sink) = wm_with_fake_sink();
+    // Focus first so the capture succeeds (capture_pointer is gated on focus).
+    wm.set_focused(true);
     wm.set_kvm_state(KvmState::Passive);
     wm.set_kvm_state(KvmState::Active);
-    wm.set_focused(true);
     sink.take();
     (wm, sink)
 }
@@ -5430,6 +5435,56 @@ fn wait_ends_with(end_the_wait: impl FnOnce(&mut WindowManager, &RecordingSink, 
     wm.poll_control_connection(t0 + Duration::from_secs(6));
     assert_eq!(wm.get_kvm_state(), KvmState::Passive, "control stays off after the source returns");
     assert_eq!(sink.take(), vec![], "and the sink sees nothing");
+}
+
+#[test]
+fn switching_to_a_source_left_in_control_while_unfocused_does_not_capture_until_focus() {
+    // Build a WindowManager with two sources, both Passive initially.
+    let (sink_a, sink_b) = (RecordingSink::default(), RecordingSink::default());
+    let mut wm = WindowManager::new(
+        WindowConfig::default(),
+        AppConfig::default(),
+        device_manager::YuvColorRange::default(),
+        0.0,
+        1.0,
+        2,
+    );
+    wm.set_kvm_manager(KvmManager::with_sinks(vec![
+        Box::new(sink_a.clone()),
+        Box::new(sink_b.clone()),
+    ]));
+    wm.set_app_config(two_source_config());
+    wm.set_device_names(vec!["A".into(), "B".into()]);
+
+    // The window starts unfocused (WindowManager::new sets focused=false).
+    assert!(!wm.is_focused());
+
+    // Leave B in control: switch to B, then set its manager state to Active.
+    wm.switch_feed(2); // Now B is the active feed.
+    set_kvm(&mut wm, true); // B's manager state is now Active.
+
+    // The pointer is NOT captured because the window is unfocused.
+    assert!(
+        !wm.pointer_captured,
+        "unfocused: no capture even if a source is in control"
+    );
+
+    // Now switch away and back to B to trigger sync_pointer_to_control.
+    wm.switch_feed(1); // Switch to A (Passive).
+    wm.switch_feed(2); // Switch back to B (Active).
+
+    // Still not captured because unfocused.
+    assert!(
+        !wm.pointer_captured,
+        "switching to a controlled source while unfocused does not capture"
+    );
+
+    // Focus returns: the pointer is captured.
+    wm.set_focused(true);
+    assert!(
+        wm.pointer_captured,
+        "focus returns: the pointer is captured again"
+    );
 }
 
 #[test]
