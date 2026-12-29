@@ -43,4 +43,4 @@ pub mod target;
 
 pub use core_pipeline::{SoundEvent, SoundSink};
 pub use provider::{SpiceErrorHandle, SpiceProvider};
-pub use target::{Endpoint, SpiceError, SpiceTarget};
+pub use target::{Endpoint, SocketSource, SpiceError, SpiceTarget};
