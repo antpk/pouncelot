@@ -67,7 +67,7 @@ Common fields:
 | `yuv_color_matrix` | enum | `bt601` | `bt601` or `bt709` |
 | `brightness_offset` | float | none | Brightness correction, read from the first active source only |
 | `contrast` | float | none | Contrast correction (`0.0`–`4.0`), read from the first active source only |
-| `audio_enabled` | bool | none (treated as `true`) | Per-device audio capture toggle |
+| `audio_enabled` | bool | none (treated as `true`) | Per-device sound toggle (capture cards, SPICE and Incus sources) |
 | `audio_input_device` | string | none | ALSA device name (auto-detected if omitted) |
 | `controls` | object | none | Optional `brightness`, `contrast`, `saturation`, `hue` (integers) |
 

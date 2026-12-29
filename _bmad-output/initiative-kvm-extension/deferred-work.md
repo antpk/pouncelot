@@ -165,3 +165,9 @@
 - source_plan: `_bmad-output/plan-t9-sound-player.md`
   summary: Searching for a card's sound reads the list of sound devices on the capture thread, so the picture can hitch for a moment.
   evidence: Found by the T9 review. `restart_capture` runs in the capture loop, at a switch and at up to four tries after it. A card that is away is ruled out before the list is read. How long the list takes on a real computer is not measured.
+- source_plan: `_bmad-output/plan-t10-spice-sound.md`
+  summary: GameStream sound ignores a source's `audio_enabled` and `audio.per_device`.
+  evidence: Found by reading. `Config::audio_enabled_for` is asked for capture cards and SPICE sources; `gamestream_feed.rs` hands out its sound without asking. Only the global `audio.enabled` silences it, because no player is opened then.
+- source_plan: `_bmad-output/plan-t10-spice-sound.md`
+  summary: SPICE sound does not report its delay to the server, so lip sync with video streams is not adjusted.
+  evidence: `spice_playback_channel_set_delay` is not called, because it moves the clock the video streams are timed with. To be judged when a real VM is listened to.

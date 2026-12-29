@@ -126,6 +126,16 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
   - A capture card with mono or 44.1 kHz sound plays at the right pitch and speed, on both sides.
   - Switching sources is silent at once, and no old sound comes back later.
   - Ready sound from a source is heard; the first real ones are SPICE (T10) and RDP (T11).
+  - A SPICE VM and an Incus VM (5.6, 5.7, 5.10), which nothing has tried yet:
+    - A tone of known pitch, for example 440 Hz: right pitch, left and right the right way round, heard once, not twice.
+    - The volume slider and mute inside the VM change what is heard.
+    - One hour of sound: does the delay to the picture grow, does it click? Also watch a video for lip sync.
+    - Switch to another source and back: silent at once, nothing old comes back.
+    - Cut the connection and let it come back: the sound returns without old sound.
+    - Pause the VM and resume it.
+    - `audio_enabled: false` on the source: silent, and no playback channel.
+    - A VM without a sound device works as before.
+    - In a native Linux build with a guest agent, check that the desktop shows no microphone in use when the VM connects.
   - A card whose sound appears later than its picture gets its sound within a few seconds. A card whose sound is never found stays silent, and the log says so once.
 
 ## Step 2: Tidy the repository
@@ -203,11 +213,12 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 5.3 Too little sound in the buffer: `RingBuffer::read` leaves the end of the output untouched. Prove with a test whether old sound can be heard, then fill with silence. 30 lines. **Done 2026-12-29.** Old sound could be heard; the rest is now silence.
 - 5.4 A source can hand over ready sound, not only GameStream's Opus. `source_driver.rs`, `network_feed.rs`, `capture_loop.rs`. 150 lines. **Done 2026-12-29.** `SoundFeed` in `core_pipeline/src/sound_feed.rs`; only a test source uses it until T10 and T11.
 - 5.5 Convert mono and other rates to 48 kHz stereo; also used when a device cannot play 48 kHz. 180 lines. **Done 2026-12-29.**
-- 5.6 SPICE: collect the sound. Turn it on, keep the playback channel, connect the data signal by hand (the Rust library leaves it out). 200 lines. Check that spice-gtk does not also play it itself.
-- 5.7 SPICE and Incus: connect it to the player. 80 lines.
+- 5.6 SPICE: collect the sound. Turn it on, keep the playback channel, connect the data signal by hand (the Rust library leaves it out). 200 lines. Check that spice-gtk does not also play it itself. **Done 2026-12-29.** spice-gtk could also open the microphone by itself (found by reading, not reproduced); that is blocked now.
+- 5.7 SPICE and Incus: connect it to the player. 80 lines. **Done 2026-12-29.** Not tried on a real VM yet (1.6).
 - 5.8 RDP: add `ironrdp-rdpsnd` 0.12, whose requirements match our pinned versions, uncompressed sound only. 200 lines.
 - 5.9 RDP: connect it to the player; silence on switch and reconnect. 100 lines.
 - 5.10 One hour of sound from each kind: does the delay grow, does it click? Only then decide whether clock correction is needed.
+  - SPICE, in made-up time (`sound_feed.rs` tests): a source whose clock is fast makes the delay grow until the ring is full (about 190 to 200 ms) and then loses the excess; a slow one keeps no delay and leaves short gaps. At 0.01 % difference that is 360 ms of drift per hour. Open until a real VM was listened to (1.6).
 - 5.11 A capture card that was missing when Pouncelot started, or whose sound was, gets its sound when it is plugged in, without a restart. Built in T9 before 5.1 (`plan-t9-sound-player.md`). **Done 2026-12-29.**
   - Decided by the owner on 2026-12-28: Pouncelot never opens the computer's default input for a card, because that can be a microphone. When a card's sound is not found, it stays silent, and one line in the log names the card and says how to set its sound by hand. Names set by hand (`audio_input_device`) that work today keep working. Someone who got a card's sound through the default input has to set the device once.
 
