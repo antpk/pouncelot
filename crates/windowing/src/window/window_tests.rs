@@ -4940,6 +4940,43 @@ fn triple_right_ctrl_still_switches_off_after_the_source_stops_taking_input() {
     assert_eq!(fake.take(), vec![]);
 }
 
+#[test]
+fn triple_right_ctrl_does_not_start_control_when_a_list_is_open() {
+    let (mut wm, _fake) = wm_with_fake_sink();
+    // Start Passive so the gesture would reach Active if allowed.
+    set_kvm(&mut wm, false);
+
+    // Open a list (feeds or apps) — control must not start behind it.
+    use crate::feed_menu::{ListAction, ListKind};
+    wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+
+    // The triple-Ctrl gesture completes but must not start control.
+    assert!(!wm.triple_ctrl_press());
+    assert!(!wm.triple_ctrl_press());
+    assert!(wm.triple_ctrl_press());
+
+    // Control stays Passive because the list is open.
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+}
+
+#[test]
+fn sync_pointer_to_control_turns_control_off_when_a_list_is_open() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    // Control is Active from the helper.
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+
+    // Open a list — sync_pointer_to_control should turn control off.
+    use crate::feed_menu::{ListAction, ListKind};
+    wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+
+    // Force a sync (as happens after a source switch or list change).
+    wm.sync_pointer_to_control();
+
+    // Control is now Passive because a list is open.
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(!wm.pointer_captured);
+}
+
 // --- Control ("KVM Active") is per source: the pointer must follow it ---
 //
 // The pointer (confined + hidden) used to stay captured when a source change

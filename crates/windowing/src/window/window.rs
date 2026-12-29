@@ -1739,9 +1739,10 @@ impl WindowManager {
     }
 
     /// Control is kept per source: after a change of source the pointer follows
-    /// the new one's state. While the settings are open nothing is controlled.
+    /// the new one's state. While the settings are open or a list is open,
+    /// nothing is controlled.
     fn sync_pointer_to_control(&mut self) {
-        if self.settings_panel.is_open() {
+        if self.settings_panel.is_open() || self.list_open() {
             self.set_kvm_state(KvmState::Passive);
         }
         let active = self.kvm_active_state();
@@ -1836,6 +1837,10 @@ impl WindowManager {
         if new_state == KvmState::Active && !self.can_control() {
             // Nothing to take control of; make sure the pointer is free.
             self.release_pointer();
+            return true;
+        }
+        if new_state == KvmState::Active && self.list_open() {
+            // Don't start control behind an open list; stopping stays allowed.
             return true;
         }
         self.set_kvm_state(new_state);
