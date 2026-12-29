@@ -239,15 +239,24 @@ fn stream_answers_sound_and_ends_on_the_closed_connection() {
             SOUND_CHANNEL,
             &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]),
         );
+        let broken_device = server_frame(
+            DEVICE_CHANNEL,
+            &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]),
+        );
         let good = server_frame(SOUND_CHANNEL, &format_message());
 
-        // The fake server: one broken sound chunk, then a good format
-        // message, then it waits for the client's reply and closes.
+        // The fake server: one broken sound chunk, one broken device
+        // chunk, then a good format message, then it waits for the
+        // client's reply and closes.
         let server = async {
             let (stream, _) = listener.accept().await.expect("accept");
             let tls = acceptor.accept(stream).await.expect("the handshake");
             let mut framed = TokioFramed::new(tls);
             framed.write_all(&broken).await.expect("the broken chunk writes");
+            framed
+                .write_all(&broken_device)
+                .await
+                .expect("the broken device chunk writes");
             framed.write_all(&good).await.expect("the format message writes");
             let replied = read_until_sound_reply(&mut framed).await;
             let mut inner = framed.into_inner_no_leftover();

@@ -13,18 +13,18 @@
 
 mod arrow;
 mod certificate;
-// The RDPDR device channel (plan T11b task A1); the driver wires it in
-// beside the sound channel (task B).
+// The RDPDR device channel; the driver attaches it beside the sound
+// channel when sound is on.
 mod devices;
 mod driver;
 mod error;
 mod input;
-// The capturing logger for this crate's unit tests (plan T11b task C).
+// The capturing logger for this crate's unit tests.
 #[cfg(test)]
 mod log_capture_tests;
 mod login_log;
-// The RDPSND sound handler and channel (plan T11 task B1); the driver
-// wires it in through [`RdpProvider::connect_with_sound`] (task B2).
+// The RDPSND sound handler and channel; the driver wires it in through
+// [`RdpProvider::connect_with_sound`].
 mod sound;
 
 use std::sync::{Arc, Mutex, PoisonError};

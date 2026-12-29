@@ -329,37 +329,69 @@ fn from_session(error: ironrdp_session::SessionError) -> RdpError {
 
 /// The ids of the two static channels the session answers itself: the
 /// sound channel and the device channel. A broken or oversize frame on
-/// either is dropped instead of ending the session.
+/// either is dropped instead of ending the session. A channel id of 0
+/// means no channel, so it never lands here.
 #[derive(Debug, Default)]
 struct ChannelPair {
     sound: Option<u16>,
     device: Option<u16>,
 }
 
+/// Which of the session's two channels a frame is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelKind {
+    Sound,
+    Device,
+}
+
+impl ChannelKind {
+    /// The prefix its log lines carry.
+    fn prefix(self) -> &'static str {
+        match self {
+            ChannelKind::Sound => "RDP sound:",
+            ChannelKind::Device => "RDP device channel:",
+        }
+    }
+}
+
 impl ChannelPair {
-    /// Whether an MCS send data indication names one of the two channels.
-    fn on_one_of_them(&self, pdu: &[u8]) -> bool {
-        ironrdp_pdu::mcs::decode_send_data_indication(pdu).is_ok_and(|ctx| {
-            Some(ctx.channel_id) == self.sound || Some(ctx.channel_id) == self.device
+    /// Which of the two channels an MCS send data indication names, if
+    /// one of the two.
+    fn which(&self, pdu: &[u8]) -> Option<ChannelKind> {
+        ironrdp_pdu::mcs::decode_send_data_indication(pdu).ok().and_then(|ctx| {
+            if Some(ctx.channel_id) == self.sound {
+                Some(ChannelKind::Sound)
+            } else if Some(ctx.channel_id) == self.device {
+                Some(ChannelKind::Device)
+            } else {
+                None
+            }
         })
     }
 }
 
 /// A fault on one of the session's channels is warned about once per
-/// session, not once per broken frame; the frame itself is still dropped.
+/// channel per session, not once per broken frame; the frame itself is
+/// still dropped.
 #[derive(Debug, Default)]
 struct ChannelFault {
-    warned: bool,
+    sound_warned: bool,
+    device_warned: bool,
 }
 
 impl ChannelFault {
-    fn warn_once(&mut self, error: &ironrdp_session::SessionError) {
-        if self.warned {
+    fn warn_once(&mut self, channel: ChannelKind, error: &ironrdp_session::SessionError) {
+        let warned = match channel {
+            ChannelKind::Sound => &mut self.sound_warned,
+            ChannelKind::Device => &mut self.device_warned,
+        };
+        if *warned {
             return;
         }
-        self.warned = true;
+        *warned = true;
         warn!(
-            "ignoring a broken sound or device message; the session goes on: {}",
+            "{} ignoring a broken message; the session goes on: {}",
+            channel.prefix(),
             describe(error)
         );
     }
@@ -386,8 +418,8 @@ fn process_server_pdu(
         Ok(outputs) => Ok(outputs),
         Err(error) => {
             if let ironrdp_pdu::Action::X224 = action {
-                if channels.on_one_of_them(pdu) {
-                    channel_fault.warn_once(&error);
+                if let Some(channel) = channels.which(pdu) {
+                    channel_fault.warn_once(channel, &error);
                     return Ok(Vec::new());
                 }
             }
@@ -452,7 +484,7 @@ where
     // The check `process_server_pdu` makes: a send data indication on one
     // of the session's channels is not activation traffic, so the sequence
     // must not see it.
-    if channels.on_one_of_them(&pdu) {
+    if channels.which(&pdu).is_some() {
         // The caller's timeout only ends a read that waits, and a frame
         // that is already there never does.
         if tokio::time::Instant::now() >= deadline {
@@ -503,7 +535,8 @@ struct Session {
     /// The sound and device channel ids, remembered at login; None when
     /// sound is off.
     channels: ChannelPair,
-    /// A fault on one of the two channels is warned about once per session.
+    /// A fault on one of the two channels is warned about once per
+    /// channel per session.
     channel_fault: ChannelFault,
 }
 
@@ -525,26 +558,29 @@ impl Session {
     ) -> Result<Self, RdpError> {
         let DesktopSize { width, height } = connection.desktop_size;
         info!("RDP desktop is {width}x{height}");
-        // The ids have to be read before the set moves into the stage.
+        // The ids have to be read before the set moves into the stage. A
+        // channel id of 0 means no channel, so it is filtered out here.
         let channels = ChannelPair {
-            sound: connection.static_channels.get_channel_id_by_type::<SoundChannel>(),
-            device: connection.static_channels.get_channel_id_by_type::<DeviceChannel>(),
+            sound: connection
+                .static_channels
+                .get_channel_id_by_type::<SoundChannel>()
+                .filter(|&id| id != 0),
+            device: connection
+                .static_channels
+                .get_channel_id_by_type::<DeviceChannel>()
+                .filter(|&id| id != 0),
         };
         // Sound is on: say how far the two channels got, once per
         // connection; a machine with no sound must be explainable from
         // the log. The client name and the host stay out of these lines.
         if connection.static_channels.get_by_type::<SoundChannel>().is_some() {
             match channels.sound {
-                Some(id) if id != 0 => {
-                    info!("RDP sound: the server opened the sound channel");
-                }
-                _ => warn!("RDP sound: the server gave the sound channel no id"),
+                Some(_) => info!("RDP sound: the server opened the sound channel"),
+                None => warn!("RDP sound: the server gave the sound channel no id"),
             }
             match channels.device {
-                Some(id) if id != 0 => {
-                    info!("RDP device channel: the server opened the device channel");
-                }
-                _ => warn!("RDP device channel: the server gave the device channel no id"),
+                Some(_) => info!("RDP device channel: the server opened the device channel"),
+                None => warn!("RDP device channel: the server gave the device channel no id"),
             }
         }
         let stage = ActiveStageBuilder {
@@ -1003,6 +1039,53 @@ mod tests {
         .build()
     }
 
+    /// A broken frame is warned about once per channel, and the line says
+    /// which channel it is on.
+    #[test]
+    fn a_broken_frame_is_warned_once_per_channel() {
+        crate::log_capture_tests::install();
+        // Lines earlier tests left on this thread must not count.
+        crate::log_capture_tests::take_lines();
+
+        let mut stage = sound_stage();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+        let mut fault = ChannelFault::default();
+        let channels = ChannelPair { sound: Some(1004), device: Some(1006) };
+        let broken_sound =
+            server_frame(1004, &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]));
+        let broken_device =
+            server_frame(1006, &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]));
+
+        // Two broken frames on each channel; each gets one warning.
+        for _ in 0..2 {
+            for broken in [&broken_sound, &broken_device] {
+                process_server_pdu(
+                    &mut stage,
+                    &mut image,
+                    &channels,
+                    &mut fault,
+                    Action::X224,
+                    broken,
+                    None,
+                )
+                .expect("a broken frame never ends the session");
+            }
+        }
+
+        let lines = crate::log_capture_tests::take_lines();
+        let count = |needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
+        assert_eq!(
+            count("RDP sound: ignoring"),
+            1,
+            "the sound warning exactly once: {lines:?}"
+        );
+        assert_eq!(
+            count("RDP device channel: ignoring"),
+            1,
+            "the device channel warning exactly once: {lines:?}"
+        );
+    }
+
     /// Rows D1 and D2 of T11b: with a sink the connector plays the audio
     /// on this machine and announces the `rdpsnd` and `rdpdr` static
     /// channels; without one, nothing about the connector changes.
@@ -1021,11 +1104,17 @@ mod tests {
                 .is_some(),
             "the channel is named rdpsnd"
         );
-        assert!(
-            with.static_channels
-                .get_by_channel_name(&ChannelName::from_static(b"rdpdr\0\0\0"))
-                .is_some(),
-            "the channel is named rdpdr"
+        let (_, device) = with
+            .static_channels
+            .get_by_channel_name(&ChannelName::from_static(b"rdpdr\0\0\0"))
+            .expect("the channel is named rdpdr");
+        let device = device
+            .channel_processor_downcast_ref::<DeviceChannel>()
+            .expect("the rdpdr channel carries the device channel");
+        assert_eq!(
+            device.client_name(),
+            with.config.client_name,
+            "the device channel carries the connector's client name"
         );
         assert!(
             !with.config.enable_audio_capture,
@@ -1070,7 +1159,8 @@ mod tests {
         )
         .expect("a sound fault never ends the session");
         assert!(outputs.is_empty(), "the broken chunk produces no outputs");
-        assert!(fault.warned, "the fault is warned about");
+        assert!(fault.sound_warned, "the sound fault is warned about");
+        assert!(!fault.device_warned, "the device channel is not warned about");
 
         let good = server_frame(1004, &format_message());
         let outputs = process_server_pdu(
@@ -1311,8 +1401,8 @@ mod tests {
             .expect_err("with sound off the sequence takes the frame and fails as today");
             assert!(matches!(error, RdpError::Protocol(_)), "{error}");
             assert!(
-                !fault.warned,
-                "a frame that went to the sequence is not the sound fault"
+                !fault.sound_warned && !fault.device_warned,
+                "a frame that went to the sequence is not a channel fault"
             );
         });
     }
@@ -1341,8 +1431,8 @@ mod tests {
         .expect_err("a broken chunk on another channel ends the session");
         assert!(matches!(error, RdpError::Protocol(_)), "{error}");
         assert!(
-            !fault.warned,
-            "a fault that is not on a channel of the session is not the channel fault"
+            !fault.sound_warned && !fault.device_warned,
+            "a fault that is not on a channel of the session is not a channel fault"
         );
 
         // The same broken frame on the sound channel, but with no channels
@@ -1400,7 +1490,8 @@ mod tests {
         )
         .expect("a device fault never ends the session");
         assert!(outputs.is_empty(), "the broken chunk produces no outputs");
-        assert!(fault.warned, "the fault is warned about");
+        assert!(fault.device_warned, "the device fault is warned about");
+        assert!(!fault.sound_warned, "the sound channel is not warned about");
 
         let oversize = server_frame(1006, &chunk(ChannelControlFlags::FLAG_FIRST, 1 << 30, &[7; 8]));
         let outputs = process_server_pdu(

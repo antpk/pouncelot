@@ -3,7 +3,7 @@ title: 'T11b: RDP sound needs the device channel'
 type: bugfix
 ticket: ''
 created: '2026-12-29'
-status: in-review
+status: built
 baseline_revision: '1bec069'
 route: full
 route_source: pinned
@@ -115,6 +115,14 @@ FreeRDP at 6484471, IronRDP at a0d1161, Microsoft Open Specifications as publish
 ## Auto Run Result
 
 Status: built
+
+- Summary: review fixes only, no behaviour change beyond the two the review asked for. (1) A channel id of 0 means no channel: `Session::new` filters it out at the two lookups, so `ChannelPair` never holds 0 and the log match is a plain `Some`/`None`. (2) The broken-frame warning now says which channel it is on: `ChannelPair::which` names the channel a frame is on, `ChannelFault` keeps one warned flag per channel, and the line starts with "RDP sound:" or "RDP device channel:" -- still once per channel per session, so a broken device frame no longer hides a later broken sound frame. (3) The `add_sound` test now asserts the attached device channel carries the connector's client name, through a test-only accessor on `DeviceChannel`. (4) A test pins that after a server announce of version 1.5 the capability response carries minor 5. (5) The first stream test also sends a broken chunk on the device channel, so `Session::stream` is shown to survive it. (6) Stale comments cleaned: the `devices.rs` header and the `lib.rs` module comments describe what is there now, and `sound.rs` ends with a newline.
+- Files changed: `crates/rdp_client/src/driver.rs` (the 0-id filter, `ChannelKind`, `ChannelPair::which`, per-channel `ChannelFault` flags, the new warn-once test, the client-name assertion); `crates/rdp_client/src/devices.rs` (the test-only `client_name` accessor, the capability-minor test, the header comment); `crates/rdp_client/src/driver_sound_tests.rs` (the broken device chunk in the first test); `crates/rdp_client/src/lib.rs` (module comments); `crates/rdp_client/src/sound.rs` (trailing newline); this plan file.
+- Review: none, no lenses launched (route `none`).
+- Verification: tests written first and seen red -- `a_broken_frame_is_warned_once_per_channel` failed with 0 matching lines against the pre-fix code (the shared flag warned once for the session and the line named neither channel), and `add_sound_sets_up_the_sink_and_leaves_everything_else_alone` failed with "wrong-name" against a temporary other name in `add_sound`, then was put back. The capability-minor test passed immediately: it pins behaviour the clamp already had. `podman run ... pouncelot-build-t8 cargo test -p rdp_client -- --test-threads=1` -- 45 lib tests passed, 0 failed (2 new); `certificate` 7 passed; `sound_announce` 2 passed; `windows` 6 ignored. `cargo clippy -p rdp_client --all-targets` in the same image: 99 warnings, the same as the baseline, so no new warning.
+- Residual risks: the owner's manual check on a real Windows machine remains the only way to confirm sound arrives end to end. The repository's formatting backlog is untouched (no whole-file `cargo fmt`, per the boundaries).
+
+## Previous Auto Run Result (C)
 
 - Summary: task C only. A silent machine is now explainable from the log. With sound on, `Session::new` says once whether the server opened the sound and device channels (or gave either no id, as a warning). The sound channel says once what the server offered and what is accepted (`tag/rate/channels/bits`, at most 8 each; the old "no playable format" warning stays, prefixed and once), and once when the first sound arrives (rate and channels only). The device channel says once that the server started it and nothing is shared, once that the answer was an empty device list, and warns once when the server asks for a device although none is shared. Every line is once per connection at most (`Cell<bool>` flags on the channel structs; `Session::new` runs once per connection), and no line carries a host, user, computer or client name, or sound data.
 - Files changed: `crates/rdp_client/src/sound.rs` (the two flags, `format_list`, the offer/first-sound lines, the L1 test); `crates/rdp_client/src/devices.rs` (the three flags, the three lines, the `io_request` test helper, the L1 test); `crates/rdp_client/src/driver.rs` (`Session::new` logs the two channel states when a `SoundChannel` is present); `crates/rdp_client/src/lib.rs` (declare the test-only capturing logger); `crates/rdp_client/src/log_capture_tests.rs` (new, test code only: a per-thread capturing logger behind a `Once`); `crates/rdp_client/src/driver_sound_tests.rs` (login-line assertions in the existing stream test); this plan file (C ticked, notes and result).

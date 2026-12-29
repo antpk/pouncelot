@@ -1,11 +1,12 @@
-//! The RDPDR device channel (plan T11b task A1): the static `rdpdr`
-//! channel, which answers the start of the channel and shares nothing.
+//! The RDPDR device channel: the static `rdpdr` channel, which answers
+//! the start of the channel and shares nothing.
 //!
 //! Windows sends nothing on the sound channel unless `rdpdr` is announced
-//! and its start is completed ([MS-RDPEA] Appendix A). The channel keeps
-//! no devices: the device list is empty and every device request is
+//! and its start is completed ([MS-RDPEA] Appendix A). The driver
+//! attaches it beside the sound channel when sound is on. The channel
+//! keeps no devices: the device list is empty and every device request is
 //! refused with a failure status, and nothing on this computer is ever
-//! read, written or opened. Task B wires it in beside the sound channel.
+//! read, written or opened.
 //!
 //! The wire format is [MS-RDPEFS] section 2.2, checked byte for byte
 //! against it: a 4-byte shared header (component and packet id, each a
@@ -76,6 +77,12 @@ impl DeviceChannel {
             device_list_logged: Cell::new(false),
             refused_logged: Cell::new(false),
         }
+    }
+
+    /// The client name the channel sends; tests only.
+    #[cfg(test)]
+    pub(crate) fn client_name(&self) -> &str {
+        &self.client_name
     }
 }
 
@@ -379,6 +386,24 @@ mod tests {
             vec![CLIENT_CAPABILITY.to_vec()],
             "the general set only, whatever the server offered"
         );
+    }
+
+    /// P2 after an announce of version 1.5: the capability response
+    /// carries the server's minor version, 5.
+    #[test]
+    fn p2_the_capability_response_carries_the_server_minor() {
+        let mut channel = new_channel();
+        let announce = [
+            0x72, 0x44, 0x6E, 0x49, 0x01, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        channel.process(&announce).expect("the announce is answered");
+        let replies = encoded(&channel.process(&SERVER_CAPABILITY).unwrap());
+        // The general set of CLIENT_CAPABILITY, with the protocol minor
+        // 5 in place of 13: bytes 26 and 27 of the response.
+        let mut expected = CLIENT_CAPABILITY.to_vec();
+        expected[26] = 0x05;
+        expected[27] = 0x00;
+        assert_eq!(replies, vec![expected], "the response carries minor 5");
     }
 
     /// P3: the client ID confirm gets the device list announce with
