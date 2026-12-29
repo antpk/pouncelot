@@ -17,7 +17,7 @@ use ironrdp_connector::{
     AudioPlaybackMode, BitmapConfig, ClientConnector, Config, ConnectionOutcome, ConnectionResult,
     ConnectorError, ConnectorErrorExt as _, ConnectorResult, Credentials, DesktopSize,
 };
-use ironrdp_core::WriteBuf;
+use ironrdp_core::{MonotonicInstant, WriteBuf};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
@@ -321,6 +321,58 @@ fn from_session(error: ironrdp_session::SessionError) -> RdpError {
     RdpError::Protocol(describe(&error))
 }
 
+/// A sound fault is warned about once per session, not once per broken
+/// frame; the frame itself is still dropped.
+#[derive(Debug, Default)]
+struct SoundFault {
+    warned: bool,
+}
+
+impl SoundFault {
+    fn warn_once(&mut self, error: &ironrdp_session::SessionError) {
+        if self.warned {
+            return;
+        }
+        self.warned = true;
+        warn!(
+            "ignoring a broken sound message; the session goes on: {}",
+            describe(error)
+        );
+    }
+}
+
+/// The session's answer to one server PDU.
+///
+/// `ActiveStage::process` fails on a broken or oversize chunk on a static
+/// channel, and an error there ends the session. That is right for every
+/// channel but the sound one: a fault in the sound stream must never end
+/// a session. So a failure on a frame that names the sound channel is
+/// warned about once and dropped; every other error is returned as before.
+fn process_server_pdu(
+    stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    sound_channel: Option<u16>,
+    sound_fault: &mut SoundFault,
+    action: ironrdp_pdu::Action,
+    pdu: &[u8],
+    received_at: Option<MonotonicInstant>,
+) -> Result<Vec<ActiveStageOutput>, RdpError> {
+    match stage.process(image, action, pdu, received_at) {
+        Ok(outputs) => Ok(outputs),
+        Err(error) => {
+            if let (Some(channel_id), ironrdp_pdu::Action::X224) = (sound_channel, action) {
+                let on_the_sound_channel = ironrdp_pdu::mcs::decode_send_data_indication(pdu)
+                    .is_ok_and(|ctx| ctx.channel_id == channel_id);
+                if on_the_sound_channel {
+                    sound_fault.warn_once(&error);
+                    return Ok(Vec::new());
+                }
+            }
+            Err(from_session(error))
+        }
+    }
+}
+
 /// What woke the session up.
 enum Event {
     Server(std::io::Result<(ironrdp_pdu::Action, Vec<u8>)>),
@@ -345,6 +397,10 @@ struct Session {
     dirty: bool,
     /// The server has drawn something; before that the image is only black.
     drawn: bool,
+    /// The sound channel's id, remembered at login; None when sound is off.
+    sound_channel: Option<u16>,
+    /// A sound fault is warned about once per session.
+    sound_fault: SoundFault,
 }
 
 /// A black screen of the server's size. The library takes up to 32766 on each
@@ -365,6 +421,10 @@ impl Session {
     ) -> Result<Self, RdpError> {
         let DesktopSize { width, height } = connection.desktop_size;
         info!("RDP desktop is {width}x{height}");
+        // The id has to be read before the set moves into the stage.
+        let sound_channel = connection
+            .static_channels
+            .get_channel_id_by_type::<SoundChannel>();
         let stage = ActiveStageBuilder {
             static_channels: connection.static_channels,
             user_channel_id: connection.user_channel_id,
@@ -389,6 +449,8 @@ impl Session {
             interval: Duration::from_secs(1) / max_fps.clamp(1, 120),
             dirty: false,
             drawn: false,
+            sound_channel,
+            sound_fault: SoundFault::default(),
         })
     }
 
@@ -455,10 +517,15 @@ impl Session {
                 Event::Server(pdu) => {
                     let (action, pdu) = pdu.map_err(|e| from_io(&e))?;
                     let received_at = self.reader.last_read_at();
-                    let outputs = self
-                        .stage
-                        .process(&mut self.image, action, &pdu, received_at)
-                        .map_err(from_session)?;
+                    let outputs = process_server_pdu(
+                        &mut self.stage,
+                        &mut self.image,
+                        self.sound_channel,
+                        &mut self.sound_fault,
+                        action,
+                        &pdu,
+                        received_at,
+                    )?;
                     // The set-up of a new desktop can take seconds.
                     tokio::select! {
                         biased;
@@ -666,11 +733,118 @@ fn takes_input(flags: InputFlags) -> bool {
 mod tests {
     use super::*;
     use core_pipeline::SoundSink;
+    use ironrdp_core::{encode_vec, impl_as_any};
     use ironrdp_pdu::gcc::ChannelName;
+    use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
+    use ironrdp_pdu::x224::X224;
+    use ironrdp_pdu::{Action, PduResult};
+    use ironrdp_rdpsnd::pdu::{
+        AudioFormat, ServerAudioFormatPdu, ServerAudioOutputPdu, Version, WaveFormat,
+    };
+    use ironrdp_svc::{StaticChannelSet, SvcClientProcessor, SvcMessage, SvcProcessor};
+    use std::any::TypeId;
+    use std::borrow::Cow;
 
     /// A sink that does nothing.
     fn sink() -> SoundSink {
         Box::new(|_| {})
+    }
+
+    /// A second static channel, so that S2 can break a chunk on a channel
+    /// that is not the sound one.
+    #[derive(Debug)]
+    struct OtherChannel;
+
+    impl_as_any!(OtherChannel);
+
+    impl SvcProcessor for OtherChannel {
+        fn channel_name(&self) -> ChannelName {
+            ChannelName::from_static(b"other\0\0\0")
+        }
+
+        fn process(&mut self, _payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl SvcClientProcessor for OtherChannel {}
+
+    /// One server frame: X224 carrying an MCS Send Data Indication for
+    /// `channel_id`, whose user data is `chunk` — a channel PDU header
+    /// and its bytes, as the library's own encoders make them. The
+    /// initiator id is the user channel id, as in a real session; MCS
+    /// encodes it relative to 1001, so it must not be zero.
+    fn server_frame(channel_id: u16, chunk: &[u8]) -> Vec<u8> {
+        let indication = ironrdp_pdu::mcs::SendDataIndication {
+            initiator_id: 1003,
+            channel_id,
+            user_data: Cow::Owned(chunk.to_vec()),
+        };
+        encode_vec(&X224(indication)).expect("the frame encodes")
+    }
+
+    /// One channel chunk as the server sends it: a channel PDU header
+    /// declaring `length` bytes with `flags`, followed by `data`.
+    fn chunk(flags: ChannelControlFlags, length: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = encode_vec(&ChannelPduHeader { length, flags }).expect("the header encodes");
+        out.extend_from_slice(data);
+        out
+    }
+
+    /// A complete server format message: one RDPSND AudioFormat PDU in a
+    /// single first-and-last fragment.
+    fn format_message() -> Vec<u8> {
+        let format = AudioFormat {
+            format: WaveFormat::PCM,
+            n_channels: 2,
+            n_samples_per_sec: 48_000,
+            n_avg_bytes_per_sec: 48_000 * 2 * 2,
+            n_block_align: 4,
+            bits_per_sample: 16,
+            data: None,
+        };
+        let pdu = ServerAudioOutputPdu::AudioFormat(ServerAudioFormatPdu {
+            version: Version::V8,
+            formats: vec![format],
+        });
+        let data = encode_vec(&pdu).expect("the format PDU encodes");
+        let length = u32::try_from(data.len()).expect("the format PDU fits in a u32");
+        chunk(
+            ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+            length,
+            &data,
+        )
+    }
+
+    /// A real stage with the sound channel at 1004 and a stub channel at
+    /// 1005, the way a connected session would have them.
+    fn sound_stage() -> ActiveStage {
+        let mut static_channels = StaticChannelSet::new();
+        static_channels.insert(SoundChannel::new(sink()));
+        // The attach returns the previous id, none on the first attach;
+        // the lookup below is the one the session itself uses.
+        static_channels.attach_channel_id(TypeId::of::<SoundChannel>(), 1004);
+        assert_eq!(
+            static_channels.get_channel_id_by_type::<SoundChannel>(),
+            Some(1004)
+        );
+        static_channels.insert(OtherChannel);
+        static_channels.attach_channel_id(TypeId::of::<OtherChannel>(), 1005);
+        assert_eq!(
+            static_channels.get_channel_id_by_type::<OtherChannel>(),
+            Some(1005)
+        );
+        ActiveStageBuilder {
+            static_channels,
+            user_channel_id: 1003,
+            io_channel_id: 1002,
+            message_channel_id: None,
+            share_id: 0,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build()
     }
 
     /// Row D2 of T11-B2: with a sink the connector plays the audio on this
@@ -709,5 +883,135 @@ mod tests {
         assert!(without.static_channels.is_empty(), "no static channel");
         assert!(!without.config.enable_audio_capture);
         assert!(!without.config.redirect_multiple_audio_devices);
+    }
+
+    /// Row S1 of T11-B3: a broken chunk on the sound channel — a last
+    /// fragment with no first fragment before it — is warned about once
+    /// and dropped; the session goes on, and a good message on the
+    /// channel is still answered.
+    #[test]
+    fn s1_a_broken_chunk_on_the_sound_channel_never_ends_the_session() {
+        let mut stage = sound_stage();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+        let mut fault = SoundFault::default();
+
+        let broken = server_frame(1004, &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]));
+        let outputs = process_server_pdu(
+            &mut stage,
+            &mut image,
+            Some(1004),
+            &mut fault,
+            Action::X224,
+            &broken,
+            None,
+        )
+        .expect("a sound fault never ends the session");
+        assert!(outputs.is_empty(), "the broken chunk produces no outputs");
+        assert!(fault.warned, "the fault is warned about");
+
+        let good = server_frame(1004, &format_message());
+        let outputs = process_server_pdu(
+            &mut stage,
+            &mut image,
+            Some(1004),
+            &mut fault,
+            Action::X224,
+            &good,
+            None,
+        )
+        .expect("the channel still works after a fault");
+        assert!(
+            outputs
+                .iter()
+                .any(|output| matches!(output, ActiveStageOutput::ResponseFrame(_))),
+            "the format message is answered: {outputs:?}"
+        );
+    }
+
+    /// Row M1 of T11-B3: a first fragment that declares 1 GiB is refused
+    /// by the channel's own message limit and keeps nothing; the session
+    /// goes on, and a good, complete format message is still answered.
+    /// Without the SoundChannel's max_message_size this test fails: the
+    /// declaration would open a sequence that the good message then
+    /// trips over.
+    #[test]
+    fn m1_an_oversize_first_fragment_is_refused_and_keeps_nothing() {
+        let mut stage = sound_stage();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+        let mut fault = SoundFault::default();
+
+        let oversize = server_frame(1004, &chunk(ChannelControlFlags::FLAG_FIRST, 1 << 30, &[7; 8]));
+        let outputs = process_server_pdu(
+            &mut stage,
+            &mut image,
+            Some(1004),
+            &mut fault,
+            Action::X224,
+            &oversize,
+            None,
+        )
+        .expect("an oversize sound fragment never ends the session");
+        assert!(outputs.is_empty(), "the oversize fragment produces no outputs");
+
+        let good = server_frame(1004, &format_message());
+        let outputs = process_server_pdu(
+            &mut stage,
+            &mut image,
+            Some(1004),
+            &mut fault,
+            Action::X224,
+            &good,
+            None,
+        )
+        .expect("the channel still works after the refusal");
+        assert!(
+            outputs
+                .iter()
+                .any(|output| matches!(output, ActiveStageOutput::ResponseFrame(_))),
+            "the format message is answered: {outputs:?}"
+        );
+    }
+
+    /// Row S2 of T11-B3: the same broken chunk is still an error when it
+    /// is not on the sound channel — on another channel, or when the
+    /// session has no sound channel at all.
+    #[test]
+    fn s2_a_broken_chunk_elsewhere_is_still_an_error() {
+        let mut stage = sound_stage();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+        let mut fault = SoundFault::default();
+
+        // A broken chunk on the other channel: the session ends.
+        let broken = server_frame(1005, &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]));
+        let error = process_server_pdu(
+            &mut stage,
+            &mut image,
+            Some(1004),
+            &mut fault,
+            Action::X224,
+            &broken,
+            None,
+        )
+        .expect_err("a broken chunk on another channel ends the session");
+        assert!(matches!(error, RdpError::Protocol(_)), "{error}");
+        assert!(
+            !fault.warned,
+            "a fault that is not on the sound channel is not the sound fault"
+        );
+
+        // The same broken frame on the sound channel, but with no sound
+        // channel in the session: the session ends as before.
+        let broken = server_frame(1004, &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]));
+        let error = process_server_pdu(
+            &mut stage,
+            &mut image,
+            None,
+            &mut fault,
+            Action::X224,
+            &broken,
+            None,
+        )
+        .expect_err("without a sound channel the session ends as before");
+        assert!(matches!(error, RdpError::Protocol(_)), "{error}");
     }
 }
