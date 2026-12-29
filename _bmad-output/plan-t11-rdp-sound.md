@@ -3,7 +3,7 @@ title: 'T11: RDP sound'
 type: feature
 ticket: ''
 created: '2026-12-29'
-status: built
+status: in-review
 baseline_revision: '35f988f'
 route: full
 route_source: pinned
