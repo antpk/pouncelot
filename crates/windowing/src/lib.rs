@@ -50,6 +50,8 @@ pub mod egui_look;
 pub mod cursor_dot;
 #[path = "platform/shortcut_inhibit.rs"]
 mod shortcut_inhibit;
+#[path = "platform/hook_logic.rs"]
+mod hook_logic;
 #[path = "render/frame_rate.rs"]
 mod frame_rate;
 #[path = "render/video_rect.rs"]
