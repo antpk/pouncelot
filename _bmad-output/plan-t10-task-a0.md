@@ -118,8 +118,9 @@ helper, repo at `/app`):
   plugins-base/good), so in the test image `autoaudiosrc`/`autoaudiosink`
   and all four decoders are absent: G1b's null checks pass vacuously
   there and its decoder part prints why it skips; G1a carries the real
-  removal proof. On a system with the plugins (AppImage bundle, desktop)
-  the decoder assertions are live.
+  removal proof. On a system with the plugins (a native build on a desktop)
+  the decoder assertions are live. (The review later found that another
+  test removed the elements first; G1b moved to `tests/gst_elements.rs`.)
 - `thread_body` ignores the `bool` result on purpose: a GStreamer that
   cannot start is logged (one `log::warn!`) and the thread and the session
   go on — a sound fault never ends a session.
