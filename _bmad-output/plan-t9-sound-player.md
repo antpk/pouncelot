@@ -178,7 +178,7 @@ Rows are grouped by item. "Loop test" means a test in `loop_tests.rs` through th
 
 ## Review Triage Log
 
-Helium: blind hunter (BH), edge cases (EC), verification gaps (nothing found), intent alignment (IA), each on the whole branch.
+Helium: blind hunter (BH), edge cases (EC), verification gaps (nothing found), intent alignment (IA), each on the whole branch. Qwen: edge cases (QE) on the conversion and `SoundFeed`.
 
 | Finding | Claim | Verdict | Evidence | Route |
 |---|---|---|---|---|
@@ -202,6 +202,8 @@ Helium: blind hunter (BH), edge cases (EC), verification gaps (nothing found), i
 | EC14 | `SoundFeed::start` returns no `Result` | false | `SoundFormat` cannot be made with unusable values, so nothing can fail. | reject |
 | IA2 | `Opus` with a config has no test | low | The code around it was rewritten. | patch: `an_opus_session_with_a_config_is_registered_until_it_ends` |
 | IA3 | real streams are never opened in tests | low | Required by the constraints; the listening list is 1.6 of the initiative. | reject |
+| QE1 | the plan says `SoundFeed::start` returns a `Result` | false | As EC14. | reject |
+| QE2 | the chosen format differs from the old search when a device lists float before 16-bit | false | Meant (row F7): the old search ignored the sample type. | reject |
 
 ## Design Notes
 
