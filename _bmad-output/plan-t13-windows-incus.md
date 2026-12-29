@@ -3,7 +3,7 @@ title: 'T13: Incus virtual machines from Windows'
 type: feature
 ticket: '6.3 (epic-windows-app tickets 5 and 6)'
 created: '2026-12-29'
-status: in-review
+status: done
 baseline_revision: '9264ed5'
 route: full
 route_source: pinned
@@ -230,3 +230,15 @@ Main question: "No, not without administrator or kernel-level rights", with ever
 ### Found by the thread while fixing
 
 The bridge test `input_arrives_while_pictures_wait` failed on Windows after many good runs: the last input was lost. Windows resets a TCP connection that is closed with unread bytes, and the other end loses what it has not read yet; Unix sockets do not. For a person: a key that stays pressed in the VM after the source ends. **high, patched:** on ready sockets the session first ends only the sending of the inputs channel and waits, for at most 300 ms, until the bridge has read everything and closes (`finish_sending`). The bridge closes its end before it waits for the server's answer. Test `u4_...` fails without the fix; the bridge test passed 40 times in a row on Windows, before it failed in the first or second round. TCP and Unix sessions end as before.
+
+### Qwen
+
+Read 94234e8, so also the fix above. Main question: "No, not even for a moment, on the steps this branch controls."
+
+| # | Finding | Verdict and what was done |
+|---|---|---|
+| M1 | The only test of `finish_sending` needs QEMU, so GitHub does not run it | medium, patched: `the_sending_ends_before_the_ready_socket_closes` runs everywhere |
+| L1 | The drop of the handle waits 300 ms and can return before a slow end is done | low, patched as a comment: it takes a few milliseconds, and the end goes on by itself |
+| L2 | If the server reads nothing for about a second while the source closes, the last input can be lost | low, rejected: the same limits as on Linux (O8) |
+| L3 | `socket_open` in `carry` has no effect | false: after the first failed write nothing more is written (`&&`) |
+| L4 | A debug line names the Incus folder, so the home folder | false for this branch: older than it, debug level, local log |

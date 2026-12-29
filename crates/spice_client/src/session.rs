@@ -1322,7 +1322,9 @@ fn close(id: u64, done: mpsc::Sender<()>) {
     });
 }
 
-/// How long the other end of a ready socket gets to read the last input.
+/// How long the other end of a ready socket gets to read the last input. It
+/// takes a few milliseconds; if it ever takes this long, the drop of the
+/// handle returns before the end, which goes on by itself.
 const LAST_INPUT_WAIT: Duration = Duration::from_millis(300);
 
 /// Ends only the sending on the channel's ready socket and waits until the
@@ -2051,6 +2053,52 @@ mod tests {
         );
         drop(handle);
         drop(server);
+    }
+
+    /// `finish_sending` ends only the sending: the server reads the end, can
+    /// still write, and closes; then the library has let go of the socket.
+    #[test]
+    fn the_sending_ends_before_the_ready_socket_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let (linked_tx, linked) = mpsc::channel();
+        let (open_tx, still_open) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut header = [0u8; 16];
+            stream.read_exact(&mut header).expect("the link header");
+            let _ = linked_tx.send(());
+            let mut rest = Vec::new();
+            let ended = stream.read_to_end(&mut rest).is_ok();
+            // A closed connection answers the first byte with a reset, so
+            // the second one fails.
+            let first = stream.write_all(&[0]).is_ok();
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = open_tx.send(ended && first && stream.write_all(&[0]).is_ok());
+        });
+        let source = counting_source(port, Arc::new(AtomicUsize::new(0)));
+        let handle = open_sockets(source, |_error| {});
+        let id = handle.id;
+        linked.recv_timeout(WAIT).expect("the link message");
+        let (gone_tx, gone) = mpsc::channel();
+        on_thread(move || {
+            let inner = SESSIONS.with(|sessions| sessions.borrow().get(&id).cloned());
+            let inner = inner.expect("the session runs");
+            // As in `close`: the end that follows is ours.
+            mark_closed(&inner);
+            let channel = inner.channels.borrow()[0].clone();
+            glib::spawn_future_local(async move {
+                let had_one = ChannelExt::socket(&channel).is_some();
+                finish_sending(&channel).await;
+                let _ = gone_tx.send(had_one && ChannelExt::socket(&channel).is_none());
+                step(id);
+            });
+        });
+        assert!(still_open.recv_timeout(WAIT).expect("the server reads the end"));
+        assert!(gone.recv_timeout(WAIT).expect("the wait ends"), "the socket was still there");
+        assert!(eventually(|| entry_gone(id), WAIT), "the entry stayed");
+        server.join().expect("the server");
+        drop(handle);
     }
 
     /// Case C5 and C8: a channel that asks for a second socket, and one that
