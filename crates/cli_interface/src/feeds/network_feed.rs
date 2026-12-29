@@ -910,6 +910,48 @@ mod tests {
         assert!(heard(&pipeline, want.len()).iter().all(|&s| s == 0));
     }
 
+    /// Row W4: GameStream's Opus session is registered once its config is
+    /// there, stays registered while it is the same, and is gone with the
+    /// session.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn an_opus_session_with_a_config_is_registered_until_it_ends() {
+        let pipeline = test_pipeline();
+        let mut state = None;
+        let (_tx, rx) = crossbeam::channel::unbounded::<Vec<u8>>();
+        let mut config: moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION =
+            unsafe { std::mem::zeroed() };
+        config.sampleRate = 48_000;
+        config.channelCount = 2;
+        config.streams = 1;
+        config.coupledStreams = 1;
+        config.samplesPerFrame = 240;
+        config.mapping[1] = 1;
+
+        for _ in 0..2 {
+            sync_network_audio(
+                Some(StreamAudio {
+                    name: "game",
+                    sound: StreamSound::Opus { packets: rx.clone(), config: Some(config) },
+                }),
+                &mut state,
+                &pipeline,
+            );
+            assert!(state.as_ref().is_some_and(|st| st.worker.is_some()));
+            assert_eq!(
+                pipeline.lock().expect("the pipeline is not poisoned").active_device_name(),
+                Some("game")
+            );
+        }
+
+        sync_network_audio(None, &mut state, &pipeline);
+        assert!(state.is_none());
+        assert_eq!(
+            pipeline.lock().expect("the pipeline is not poisoned").active_device_name(),
+            None
+        );
+    }
+
     /// Rows W4, W7: an unchanged ready session does nothing — no lock
     /// taken on the pipeline and no re-registration: the feed's unread
     /// sound survives many turns.

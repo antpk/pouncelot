@@ -28,12 +28,14 @@ struct CardEntry {
 
 /// The by-hand name of a device: `audio_input_device` when it has text,
 /// `None` when it is unset, empty or only spaces — a blank name must not
-/// end in a search for an empty name.
+/// end in a search for an empty name. Spaces around a name do not count.
 fn by_hand_name(device: &ConfigDevice) -> Option<String> {
     device
         .audio_input_device
-        .clone()
-        .filter(|s| !s.trim().is_empty())
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
 /// Whether the card at `device` is missing at start-up: it has a path
@@ -408,6 +410,15 @@ mod tests {
         // A name set by hand ends the resolution: no detection at all.
         assert_eq!(entries[1].input.as_deref(), Some("plughw:3,0"));
         assert_eq!(detect.calls(), 0);
+    }
+
+    /// The start-up search ignores spaces around a name; the search after
+    /// a card came back is exact, so the spaces must be gone before it.
+    #[test]
+    fn spaces_around_a_by_hand_name_do_not_count() {
+        let mut device = ConfigDevice::with_defaults("card", "/dev/none");
+        device.audio_input_device = Some("  plughw:CARD=HID,DEV=0 ".to_string());
+        assert_eq!(by_hand_name(&device).as_deref(), Some("plughw:CARD=HID,DEV=0"));
     }
 
     #[test]

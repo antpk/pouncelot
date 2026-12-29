@@ -1484,7 +1484,7 @@ pub(crate) fn spawn_capture_thread(
                                 pending_sound = None;
                             }
                             Err(e) => match pending_sound.take().and_then(|pending| {
-                                pending.failed(&sound_retry.waits, now)
+                                pending.failed(&sound_retry.waits, std::time::Instant::now())
                             }) {
                                 Some(next) => {
                                     debug!("No sound from '{}' yet: {}", device.name, e);

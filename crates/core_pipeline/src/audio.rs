@@ -1003,29 +1003,17 @@ fn alsa_device_matches(
 /// "maybe there" and the device search goes on. An empty text lists no
 /// card, so an ALSA name is not listed in it.
 fn alsa_card_is_listed(cards_text: &str, wanted: &str) -> bool {
-    let Some((card_idx, card_name)) = parse_alsa_device_name(wanted) else {
+    let Some(card) = alsa_card_text(wanted) else {
         return true;
     };
-    // The same number extraction as alsa_device_matches: a numeric card
-    // reference ("plughw:3,0", "plughw:CARD=3,DEV=0") names the card by
-    // number; a named one ("plughw:CARD=HID,DEV=0") by id.
-    let number = if card_idx >= 0 {
-        Some(card_idx)
-    } else {
-        card_name.parse::<i32>().ok()
-    };
-    if let Some(number) = number {
-        return cards_text
+    // A numeric card reference ("plughw:3,0", "plughw:CARD=3,DEV=0") names
+    // the card by number; a named one ("sysdefault:CARD=HID") by id.
+    match card.parse::<i32>() {
+        Ok(number) => cards_text
             .lines()
-            .any(|line| cards_line_number(line) == Some(number));
+            .any(|line| cards_line_number(line) == Some(number)),
+        Err(_) => cards_text.lines().any(|line| cards_line_id(line) == Some(card)),
     }
-    if !card_name.is_empty() {
-        return cards_text
-            .lines()
-            .any(|line| cards_line_id(line) == Some(card_name.as_str()));
-    }
-    // An ALSA name with neither a number nor an id cannot be checked.
-    true
 }
 
 /// The card number a `/proc/asound/cards` line starts with, when the line
@@ -1123,7 +1111,7 @@ fn find_strict_input_device_checked(
     host: &cpal::Host,
     name: &str,
 ) -> Result<cpal::Device, AudioError> {
-    if parse_alsa_device_name(name).is_some() {
+    if alsa_card_text(name).is_some() {
         if let Ok(cards_text) = std::fs::read_to_string("/proc/asound/cards") {
             if !alsa_card_is_listed(&cards_text, name) {
                 return Err(AudioError::NoCaptureDevice(format!(
@@ -1523,7 +1511,9 @@ impl AudioCaptureStream {
         info!(
             "[audio-capture {}] started: device={:?}, rate={}Hz, channels={}, sample_type={}",
             self.card_name,
-            self.input_device_name,
+            // The device that was opened: a restart may have found another
+            // name than the stored one.
+            device.id().map(|id| id.id().to_string()).ok(),
             chosen.rate,
             offers[chosen.index].channels,
             offers[chosen.index].sample
@@ -2052,14 +2042,15 @@ impl AudioPipeline {
         // it has no stream to start, and restart_capture serves it once
         // the card is back.
         self.start_captures(|capture| {
-            if let Err(e) = capture.start() {
+            let started = capture.start();
+            if let Err(e) = &started {
                 // One warning per card at start (plan T9 row N3): when
                 // the sound device was not found, plain words that name
                 // the card and say how to set the name by hand; other
                 // errors keep the old line. select_input_device only
                 // debugs its miss, so this stays the card's one warning
                 // at start.
-                match card_sound_not_found_warning(&capture.card_name, &e) {
+                match card_sound_not_found_warning(&capture.card_name, e) {
                     Some(warning) => warn!("{}", warning),
                     None => warn!(
                         "[audio-pipeline] failed to start capture '{}': {}",
@@ -2067,6 +2058,7 @@ impl AudioPipeline {
                     ),
                 }
             }
+            started
         });
 
         info!(
@@ -2079,8 +2071,13 @@ impl AudioPipeline {
     /// Hand every capture that is not waiting for a restart to `start_one`.
     /// Split out of [`Self::start`] so a test can run the skip rule
     /// without a sound device: a missing capture must never reach the
-    /// start action — no search, no open, only a debug line.
-    fn start_captures(&mut self, mut start_one: impl FnMut(&mut AudioCaptureStream)) {
+    /// start action — no search, no open, only a debug line. A capture that
+    /// fails to start waits for a restart too, so choosing its card tries
+    /// again.
+    fn start_captures(
+        &mut self,
+        mut start_one: impl FnMut(&mut AudioCaptureStream) -> Result<(), AudioError>,
+    ) {
         for capture in self.captures.values_mut() {
             if capture.stopped_pending_restart {
                 debug!(
@@ -2089,7 +2086,11 @@ impl AudioPipeline {
                 );
                 continue;
             }
-            start_one(capture);
+            if start_one(capture).is_err() {
+                // Searched for again when the card is chosen, like a
+                // missing one: its sound may only have been late.
+                capture.stopped_pending_restart = true;
+            }
         }
     }
 
@@ -2170,7 +2171,8 @@ impl AudioPipeline {
     ///
     /// Does something only when [`Self::stop_capture`] closed its stream,
     /// its stream is still there but no longer active (it died by an
-    /// error), or it never had one because it was registered missing. The
+    /// error), or it never had one because it was registered missing or
+    /// failed to start. The
     /// name searched for comes first from the by-hand name, then the USB
     /// sound card, then the stored name, then — only for a node not on
     /// USB — the old detection ([`restart_input_name`]). The search is
@@ -2217,8 +2219,8 @@ impl AudioPipeline {
 
         // Only a capture stopped by stop_capture, or one whose stream is
         // still there but no longer active (it died by an error), is
-        // restarted. A running capture, and one that never had a stream,
-        // stay untouched.
+        // restarted; one registered missing or that failed to start is
+        // marked the same way. A running capture stays untouched.
         let stream_present = capture
             .stream
             .lock()
@@ -3954,11 +3956,35 @@ mod tests {
             let counter = Arc::clone(&started);
             pipeline.start_captures(move |_capture| {
                 counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
             });
         }
 
         assert_eq!(started.load(Ordering::SeqCst), 1, "the capture was started");
         assert!(!pipeline.captures["card"].stopped_pending_restart);
+    }
+
+    /// A card that was there at start but got no sound — its sound card
+    /// was not up yet, or the device could not be opened — is searched for
+    /// again when the card is chosen, like one that was missing.
+    #[test]
+    fn a_capture_that_failed_at_start_is_searched_for_again() {
+        let mut pipeline = pipeline_with_playback();
+        pipeline
+            .add_capture("card", Some("plughw:CARD=HID,DEV=0".to_string()))
+            .expect("capture add");
+        pipeline.start_captures(|_capture| {
+            Err(AudioError::NoCaptureDevice("not up yet".to_string()))
+        });
+
+        let searches = Arc::new(AtomicUsize::new(0));
+        let search = counting_failing_search(&searches);
+        for tries in 1..=2 {
+            pipeline
+                .restart_capture_inner("card", &search, || UsbSound::NoSoundCardYet, || None)
+                .expect_err("the sound is still not there");
+            assert_eq!(searches.load(Ordering::SeqCst), tries, "every try searches");
+        }
     }
 
     /// Row N4 step 1 / N13: the by-hand name wins, and neither the USB
@@ -4370,6 +4396,10 @@ mod tests {
         assert!(!alsa_card_is_listed(cards, "plughw:CARD=HID2,DEV=0"));
         assert!(!alsa_card_is_listed(cards, "plughw:CARD=CAMERA2,DEV=0"));
         assert!(!alsa_card_is_listed(cards, "plughw:CARD=Gone,DEV=0"));
+        // A name without a device number names its card all the same.
+        assert!(alsa_card_is_listed(cards, "sysdefault:CARD=HID"));
+        assert!(!alsa_card_is_listed(cards, "sysdefault:CARD=Gone"));
+        assert!(!alsa_card_is_listed(cards, "hw:3"));
 
         // A name that is not in ALSA form cannot be checked: maybe there.
         assert!(alsa_card_is_listed(cards, "UVC Capture"));
