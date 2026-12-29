@@ -342,7 +342,6 @@ mod tests {
     fn after_stop_the_ring_stays_empty_while_a_writer_goes_on() {
         const WRITES_BEFORE_STOP: usize = 1_000;
         const WRITES_AFTER_STOP: usize = 64;
-        const SAFETY_BOUND: usize = 1_000_000;
 
         let feed = Arc::new(SoundFeed::new());
         feed.start(player_format());
@@ -358,7 +357,8 @@ mod tests {
             let stopped = Arc::clone(&stopped);
             std::thread::spawn(move || {
                 let bytes = stereo_bytes(4);
-                let mut done = 0;
+                // No limit on the writes before the stop: on a busy computer
+                // the stop may have to wait for its turn.
                 loop {
                     feed.write(&bytes);
                     writes.fetch_add(1, Ordering::SeqCst);
@@ -368,18 +368,14 @@ mod tests {
                             break;
                         }
                     }
-                    done += 1;
-                    if done >= SAFETY_BOUND {
-                        break;
-                    }
-                    std::hint::spin_loop();
+                    std::thread::yield_now();
                 }
             })
         };
 
         // Wait for the writer to get going, then stop — no sleeping.
         while writes.load(Ordering::SeqCst) < WRITES_BEFORE_STOP {
-            std::hint::spin_loop();
+            std::thread::yield_now();
         }
         feed.stop();
         stopped.store(true, Ordering::SeqCst);
@@ -409,5 +405,4 @@ mod tests {
         feed.stop();
         assert_eq!(feed.ring_buffer().available(), 0);
     }
-
 }
