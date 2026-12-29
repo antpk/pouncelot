@@ -93,7 +93,7 @@ FreeRDP at 6484471, IronRDP at a0d1161, Microsoft Open Specifications as publish
 
 **Execution** (one Qwen task each, tests first):
 - [x] A1 `devices.rs`, `lib.rs` -- the channel and its start, P1-P4, P7 -- Windows needs it for sound
-- [ ] A2 `devices.rs` -- refusals and broken input, P5, P6 -- nothing is ever served
+- [x] A2 `devices.rs` -- refusals and broken input, P5, P6 -- nothing is ever served
 - [ ] B `driver.rs`, `driver_sound_tests.rs`, `tests/sound_announce.rs` -- wire it in, S1, S2, D1
 - [ ] C `sound.rs`, `devices.rs`, `driver.rs` -- log lines, L1
 - [ ] D `README.md`, `docs/configuration.md`, `plan-t11-rdp-sound.md` -- one sentence: the channel is announced with nothing shared; short correction of finding 5 (the thread itself)
@@ -107,11 +107,20 @@ FreeRDP at 6484471, IronRDP at a0d1161, Microsoft Open Specifications as publish
 
 - Investigation and plan by the thread itself; the protocol points were to be checked there anyway.
 - Plan approved by the brief from the planning thread, which carries the owner's decision; no open questions.
-- A1 (this commit): `DeviceChannel` in `crates/rdp_client/src/devices.rs` answers the start of the channel (P1 announce reply + client name, P2 general capability set only, P3 empty device list, P4 silence for everything else, P7 repeatable) with hand-written byte tests; declared in `lib.rs` behind `#[allow(dead_code)]` for task B. Minor-version clamp: the announce reply and the capability response both carry `min(13, server minor)`, defaulting to 13 before any announce, so a capability request that arrives first is answered with the version this client implements. The client id is always echoed (the plan's choice), not re-randomised for old servers. A2's refusal arms go on the same `(component, packet id)` match.
+- A2 (this commit): the device I/O refusal arm goes on the same `(component, packet id)` match in `crates/rdp_client/src/devices.rs`: a core `0x4952` request whose body holds at least the 20 bytes of its five numbers gets exactly one completion -- component `0x4472`, packet id `0x4943`, the same DeviceId and CompletionId, IoStatus `0xC0000001`, then zero bytes, 5 for create `0x00`, write `0x04` and lock control `0x11` and 4 for every other value including unknown ones; a request cut short of its 20 body bytes gets no reply. The completion body carries no FileId, matching IronRDP 0.10.0's `DeviceIoResponse` (DeviceId, CompletionId, IoStatus). Tests first, seen red against the pre-A2 code: a 15-row major-function table compared byte for byte, every truncation of a request from 0 to 23 bytes, and a loop over every packet id `0..=0xFFFF` on the core and another component with a junk body asserting no panic, no error and at most two replies. The matrix audit covers P5 and P6 (this task); P1-P4 and P7 stay covered by the A1 tests, and S1, S2, D1, L1 belong to tasks B, C and D.
+- A1: `DeviceChannel` in `crates/rdp_client/src/devices.rs` answers the start of the channel (P1 announce reply + client name, P2 general capability set only, P3 empty device list, P4 silence for everything else, P7 repeatable) with hand-written byte tests; declared in `lib.rs` behind `#[allow(dead_code)]` for task B. Minor-version clamp: the announce reply and the capability response both carry `min(13, server minor)`, defaulting to 13 before any announce, so a capability request that arrives first is answered with the version this client implements. The client id is always echoed (the plan's choice), not re-randomised for old servers. A2's refusal arms go on the same `(component, packet id)` match.
 
 ## Auto Run Result
 
 Status: built
+
+- Summary: task A2 only. Every device I/O request on the core component, known or unknown major function, is refused with exactly one Device I/O Completion: the same DeviceId and CompletionId, IoStatus `0xC0000001`, then zero bytes -- 5 for create, write and lock control, 4 for every other value. Nothing on this computer is read, written or opened. A request whose body is shorter than its 20 bytes gets no reply; no input of any length or content panics, errors, or answers more than twice per message. The channel is still not attached to any connection until task B.
+- Files changed: `crates/rdp_client/src/devices.rs` (the refusal arm, `device_io_completion`, and the three new tests); this plan file (A2 ticked, notes and result).
+- Review: none, no lenses launched (route `none`).
+- Verification: tests written first and seen failing against the pre-A2 code (`p5_device_io_requests_get_one_unsuccessful_completion` red), then `podman run ... pouncelot-build-t8 cargo test -p rdp_client -- --test-threads=1` -- 39 lib tests passed, 0 failed, including the 3 new `devices::tests`. `cargo clippy -p rdp_client --all-targets` in the same image: no findings on `devices.rs` (the two rdp_client warnings are the existing `driver.rs` backlog).
+- Residual risks: tasks B, C and D are not done (B: wiring in `driver.rs`; C: log lines; D: docs). The 5-versus-4 zero-byte rule follows the task brief and IronRDP's `DeviceIoCompletion::Padded`; a real Windows machine is the only way to confirm it matters (task C's manual check). The completion carries no FileId, as IronRDP's does not.
+
+## Previous Auto Run Result (A1)
 
 - Summary: task A1 only. The static `rdpdr` channel `DeviceChannel` now answers the start of the channel byte for byte from MS-RDPEFS 2.2: the server announce is answered with the announce reply (version 1, minor clamped to 13, the server's client id echoed) and the client name; a capability request with any sets is answered with the general capability set only (44 bytes, version 2); the client ID confirm is answered with an empty device list; every other packet and component gets no reply, and short or cut messages get no reply and no panic. Task B wires the channel in; task A2 adds the device I/O refusals on the same `(component, packet id)` match.
 - Files changed: `crates/rdp_client/src/devices.rs` (new, the channel and its hand-written byte tests); `crates/rdp_client/src/lib.rs` (declare `mod devices;` behind `#[allow(dead_code)]`); this plan file (A1 ticked, notes and result).

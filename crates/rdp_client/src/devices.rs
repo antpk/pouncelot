@@ -4,7 +4,8 @@
 //! Windows sends nothing on the sound channel unless `rdpdr` is announced
 //! and its start is completed ([MS-RDPEA] Appendix A). The channel keeps
 //! no devices: the device list is empty and every device request is
-//! refused (task A2). Task B wires it in beside the sound channel.
+//! refused with a failure status, and nothing on this computer is ever
+//! read, written or opened. Task B wires it in beside the sound channel.
 //!
 //! The wire format is [MS-RDPEFS] section 2.2, checked byte for byte
 //! against it: a 4-byte shared header (component and packet id, each a
@@ -26,6 +27,8 @@ const PACKET_CLIENT_NAME: u16 = 0x434E;
 const PACKET_SERVER_CAPABILITY: u16 = 0x5350;
 const PACKET_CLIENT_CAPABILITY: u16 = 0x4350;
 const PACKET_DEVICE_LIST_ANNOUNCE: u16 = 0x4441;
+const PACKET_DEVICE_IO_REQUEST: u16 = 0x4952;
+const PACKET_DEVICE_IO_COMPLETION: u16 = 0x4943;
 
 /// The shared header: component and packet id.
 const HEADER_SIZE: usize = 4;
@@ -34,6 +37,15 @@ const HEADER_SIZE: usize = 4;
 /// announce reply headers: major u16, minor u16, client id u32
 /// ([MS-RDPEFS] 2.2.2.2, 2.2.2.3, 2.2.2.6).
 const VERSION_AND_ID_SIZE: usize = 8;
+
+/// The body of a device I/O request after the header: DeviceId, FileId,
+/// CompletionId, MajorFunction and MinorFunction, each a little-endian
+/// u32 ([MS-RDPEFS] Device I/O Request). Anything after it is ignored.
+const IO_REQUEST_BODY_SIZE: usize = 20;
+
+/// The status of every refused request: unsuccessful
+/// (`STATUS_UNSUCCESSFUL`, [MS-ERREF] 2.2).
+const IO_STATUS_UNSUCCESSFUL: u32 = 0xC0000001;
 
 /// The protocol version: major 1, and a minor of at most 13, the version
 /// this channel implements.
@@ -96,8 +108,6 @@ impl SvcProcessor for DeviceChannel {
         let packet_id = u16::from_le_bytes([payload[2], payload[3]]);
         let body = &payload[HEADER_SIZE..];
 
-        // Task A2 adds the refusals of device I/O requests (P5) and the
-        // handling of broken input (P6) as more arms on this pair.
         match (component, packet_id) {
             (COMPONENT_CORE, PACKET_SERVER_ANNOUNCE) if body.len() >= VERSION_AND_ID_SIZE => {
                 let minor = u16::from_le_bytes([body[2], body[3]]);
@@ -113,6 +123,20 @@ impl SvcProcessor for DeviceChannel {
             )]),
             (COMPONENT_CORE, PACKET_CLIENT_ID_CONFIRM) if body.len() >= VERSION_AND_ID_SIZE => {
                 Ok(vec![SvcMessage::from(empty_device_list())])
+            }
+            // Every device request is refused, whatever the major
+            // function and known or not: the channel has no devices.
+            // A request cut short of its five numbers gets no reply at
+            // all.
+            (COMPONENT_CORE, PACKET_DEVICE_IO_REQUEST) if body.len() >= IO_REQUEST_BODY_SIZE => {
+                let device_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                let completion_id = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
+                let major_function = u32::from_le_bytes([body[12], body[13], body[14], body[15]]);
+                Ok(vec![SvcMessage::from(device_io_completion(
+                    device_id,
+                    completion_id,
+                    major_function,
+                ))])
             }
             _ => Ok(Vec::new()),
         }
@@ -177,6 +201,23 @@ fn capability_response(server_minor: u16) -> Vec<u8> {
     body.extend_from_slice(&0u32.to_le_bytes()); // extra flags 2
     body.extend_from_slice(&0u32.to_le_bytes()); // special devices 0
     message(COMPONENT_CORE, PACKET_CLIENT_CAPABILITY, &body)
+}
+
+/// The refusal of a device I/O request: the same DeviceId and
+/// CompletionId, `0xC0000001`, then zero bytes — 5 for create, write and
+/// lock control, whose own replies are longer, 4 for every other value,
+/// unknown ones included ([MS-RDPEFS] Device I/O Completion).
+fn device_io_completion(device_id: u32, completion_id: u32, major_function: u32) -> Vec<u8> {
+    let pads = match major_function {
+        0x00 | 0x04 | 0x11 => 5,
+        _ => 4,
+    };
+    let mut body = Vec::with_capacity(12 + pads);
+    body.extend_from_slice(&device_id.to_le_bytes());
+    body.extend_from_slice(&completion_id.to_le_bytes());
+    body.extend_from_slice(&IO_STATUS_UNSUCCESSFUL.to_le_bytes());
+    body.resize(12 + pads, 0);
+    message(COMPONENT_CORE, PACKET_DEVICE_IO_COMPLETION, &body)
 }
 
 /// The device list announce: no devices at all ([MS-RDPEFS] 2.2.2.9).
@@ -371,6 +412,109 @@ mod tests {
                 channel.process(payload).unwrap().is_empty(),
                 "{payload:02X?} must get no reply"
             );
+        }
+    }
+
+    /// P5: a device I/O request, whatever the major function, gets one
+    /// Device I/O completion with the same DeviceId and CompletionId,
+    /// `0xC0000001`, then zero bytes: 5 for create, write and lock
+    /// control, 4 for every other value. Nothing is ever served.
+    #[test]
+    fn p5_device_io_requests_get_one_unsuccessful_completion() {
+        // The request: core component, I/O request id, then DeviceId,
+        // FileId, CompletionId, MajorFunction and MinorFunction, each a
+        // little-endian u32, then bytes the channel must ignore.
+        let io_request = |major: u32| -> Vec<u8> {
+            let mut request = vec![0x72, 0x44, 0x52, 0x49]; // core, 0x4952
+            request.extend_from_slice(&[0x78, 0x56, 0x34, 0x12]); // DeviceId
+            request.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]); // FileId
+            request.extend_from_slice(&[0xDE, 0xFB, 0x9A, 0x11]); // CompletionId
+            request.extend_from_slice(&major.to_le_bytes()); // MajorFunction
+            request.extend_from_slice(&[0x07, 0x00, 0x00, 0x00]); // MinorFunction
+            request.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]); // ignored
+            request
+        };
+        // The reply, byte for byte: core component, completion packet id,
+        // DeviceId, CompletionId, IoStatus 0xC0000001, then zeros.
+        let io_completion = |pads: usize| -> Vec<u8> {
+            let mut reply = vec![0x72, 0x44, 0x43, 0x49]; // core, 0x4943
+            reply.extend_from_slice(&[0x78, 0x56, 0x34, 0x12]); // DeviceId
+            reply.extend_from_slice(&[0xDE, 0xFB, 0x9A, 0x11]); // CompletionId
+            reply.extend_from_slice(&[0x01, 0x00, 0x00, 0xC0]); // IoStatus
+            reply.extend(std::iter::repeat(0u8).take(pads));
+            reply
+        };
+
+        // (major function, zero bytes): create 0x00, write 0x04 and
+        // lock control 0x11 get 5, every other value 4, unknown ones
+        // included.
+        let table: [(u32, usize); 15] = [
+            (0x00, 5),
+            (0x02, 4),
+            (0x03, 4),
+            (0x04, 5),
+            (0x05, 4),
+            (0x06, 4),
+            (0x0A, 4),
+            (0x0B, 4),
+            (0x0C, 4),
+            (0x0E, 4),
+            (0x11, 5),
+            (0x14, 4),
+            (0x15, 4),
+            (0x1B, 4),
+            (0xFFFF_FFFF, 4),
+        ];
+        let mut channel = new_channel();
+        for (major, pads) in table {
+            let replies = encoded(&channel.process(&io_request(major)).unwrap());
+            assert_eq!(
+                replies,
+                vec![io_completion(pads)],
+                "major function {major:#010X} must get one completion with {pads} zero bytes"
+            );
+        }
+    }
+
+    /// P6: a device I/O request whose body is shorter than the 20 bytes
+    /// of its five numbers gets no reply, at every length from 0 bytes
+    /// to one short of the full 24.
+    #[test]
+    fn p6_a_cut_device_io_request_gets_no_reply() {
+        let mut channel = new_channel();
+        let mut full = vec![0x72, 0x44, 0x52, 0x49]; // core, 0x4952
+        for _ in 0..5 {
+            full.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        }
+        assert_eq!(full.len(), 24);
+        for len in 0..full.len() {
+            let replies = channel.process(&full[..len]).unwrap();
+            assert!(
+                replies.is_empty(),
+                "a request cut to {len} bytes must get no reply"
+            );
+        }
+    }
+
+    /// No packet id, on the core component or another, with a junk body,
+    /// ever panics, errors or answers more than twice.
+    #[test]
+    fn no_input_ever_panics_errors_or_answers_more_than_twice() {
+        let mut channel = new_channel();
+        let junk: Vec<u8> = (0..32).map(|i| (i as u16 * 7 + 3) as u8).collect();
+        for component in [0x4472u16, 0x9999] {
+            for packet_id in 0..=u16::MAX {
+                let mut payload = Vec::with_capacity(HEADER_SIZE + junk.len());
+                payload.extend_from_slice(&component.to_le_bytes());
+                payload.extend_from_slice(&packet_id.to_le_bytes());
+                payload.extend_from_slice(&junk);
+                let replies = channel.process(&payload).unwrap();
+                assert!(
+                    replies.len() <= 2,
+                    "component {component:#06}, packet {packet_id:#06} answered {} times",
+                    replies.len()
+                );
+            }
         }
     }
 
