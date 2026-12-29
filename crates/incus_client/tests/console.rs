@@ -14,6 +14,7 @@ use fake_incus::{DataMode, FakeIncus, FakeVm};
 use futures_util::{SinkExt, StreamExt};
 use incus_client::api::{ApiError, Server};
 use incus_client::files::{Access, Remote};
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use incus_client::tls::client_config;
 use tokio_tungstenite::{tungstenite::{Bytes, Message}, WebSocketStream};

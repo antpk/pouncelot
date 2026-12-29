@@ -3,7 +3,6 @@
 //! the console is there.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,7 +12,9 @@ use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use incus_client::api::ApiError;
 use incus_client::bridge::Bridge;
 use pouncelot_types::PoolBuffer;
-use spice_client::{SpiceErrorHandle, SpiceProvider};
+use spice_client::{Endpoint, SpiceErrorHandle, SpiceProvider};
+#[cfg(windows)]
+use spice_client::SocketSource;
 use windowing::NetworkFeedStatus;
 
 use crate::driver_feed::{spice_session_end_action, DriverFeedAction};
@@ -63,7 +64,9 @@ impl Hold {
                 Duration::ZERO
             }
             // It was never asked.
-            ApiError::Files(_) | ApiError::Unsupported => Duration::ZERO,
+            // On Windows the sockets are made before the server is asked.
+            ApiError::LocalSocket if cfg!(windows) => Duration::ZERO,
+            ApiError::Files(_) => Duration::ZERO,
             ApiError::Unreachable
             | ApiError::Certificate
             | ApiError::Refused
@@ -93,13 +96,23 @@ fn may_be_ours(vm: &str) -> bool {
 
 /// An open console of a VM; dropping it closes it.
 pub trait OpenConsole: Send {
-    fn socket_path(&self) -> &Path;
+    /// Where the SPICE screen connects.
+    fn endpoint(&self) -> Endpoint;
     fn error(&self) -> Option<ApiError>;
 }
 
 impl OpenConsole for Bridge {
-    fn socket_path(&self) -> &Path {
-        Bridge::socket_path(self)
+    #[cfg(unix)]
+    fn endpoint(&self) -> Endpoint {
+        Endpoint::Unix(self.socket_path().to_path_buf())
+    }
+
+    /// The SPICE library cannot open a socket path on Windows; it gets a
+    /// ready socket for each channel.
+    #[cfg(windows)]
+    fn endpoint(&self) -> Endpoint {
+        let sockets = self.channel_sockets();
+        Endpoint::Sockets(SocketSource::new(move || sockets.take()))
     }
 
     fn error(&self) -> Option<ApiError> {
@@ -196,7 +209,7 @@ impl IncusHandle {
     }
 }
 
-type StartScreen = Box<dyn FnOnce(&Path) -> Box<dyn Screen>>;
+type StartScreen = Box<dyn FnOnce(Endpoint) -> Box<dyn Screen>>;
 
 /// The capture source of one Incus VM.
 pub struct IncusProvider {
@@ -217,7 +230,7 @@ impl IncusProvider {
     pub fn start<O, S>(vm: String, open: O, start_screen: S) -> Self
     where
         O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError> + Send + 'static,
-        S: FnOnce(&Path) -> Box<dyn Screen> + 'static,
+        S: FnOnce(Endpoint) -> Box<dyn Screen> + 'static,
     {
         Self::start_with(vm, open, start_screen, 1)
     }
@@ -226,7 +239,7 @@ impl IncusProvider {
     fn start_with<O, S>(vm: String, open: O, start_screen: S, speedup: u32) -> Self
     where
         O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError> + Send + 'static,
-        S: FnOnce(&Path) -> Box<dyn Screen> + 'static,
+        S: FnOnce(Endpoint) -> Box<dyn Screen> + 'static,
     {
         let handle = IncusHandle(Arc::new(Mutex::new(State::default())));
         let (stop, stopped) = bounded(1);
@@ -267,7 +280,7 @@ impl IncusProvider {
         match self.opened.recv_timeout(FRAME_WAIT) {
             Ok(own) => {
                 if let Some(start_screen) = self.start_screen.take() {
-                    let screen = start_screen(own.console.socket_path());
+                    let screen = start_screen(own.console.endpoint());
                     let spice = screen.handle();
                     lock(&self.handle.0).spice = Some(spice);
                     self.screen = Some(screen);
@@ -392,7 +405,7 @@ impl Opener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spice_client::{Endpoint, SpiceTarget};
+    use spice_client::SpiceTarget;
     use std::path::PathBuf;
 
     type Order = Arc<Mutex<Vec<&'static str>>>;
@@ -404,8 +417,8 @@ mod tests {
     }
 
     impl OpenConsole for FakeConsole {
-        fn socket_path(&self) -> &Path {
-            &self.path
+        fn endpoint(&self) -> Endpoint {
+            Endpoint::Unix(self.path.clone())
         }
 
         fn error(&self) -> Option<ApiError> {
@@ -467,10 +480,10 @@ mod tests {
 
     /// A screen whose SPICE handle holds an error: a target without a port
     /// fails its check and starts no session.
-    fn screen(order: &Order, ends: bool) -> impl FnOnce(&Path) -> Box<dyn Screen> + 'static {
+    fn screen(order: &Order, ends: bool) -> impl FnOnce(Endpoint) -> Box<dyn Screen> + 'static {
         let order = Arc::clone(order);
-        move |path: &Path| -> Box<dyn Screen> {
-            assert_eq!(path, Path::new("/fake/console"));
+        move |endpoint: Endpoint| -> Box<dyn Screen> {
+            assert_eq!(endpoint, Endpoint::Unix(PathBuf::from("/fake/console")));
             let failed = SpiceProvider::connect(SpiceTarget {
                 host: "fake".to_string(),
                 endpoint: Endpoint::Tcp {

@@ -165,6 +165,10 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - Back within 5 seconds: control goes on. Later: control stays off.
     - Switch source, open the settings or a list, or click another window during the wait: control does not come back.
     - On a Mac: check where the pointer goes during control (it is hidden but not held in the window).
+- 1.7 Incus on Windows (6.3). T13 tried it only in a Windows 11 VM:
+  - A real Windows computer, and Windows 10: picture, pointer, keys, sound, ending the source, closing Pouncelot. Windows Firewall asks nothing.
+  - A program of another Windows user cannot get into the connection. T13 tried it only with a program of the same user, which can do more.
+  - A computer with a security program that looks into connections: the VM opens, or the message "Windows gave no private connection inside this computer" comes, and nothing hangs.
 
 ## Step 2: Tidy the repository
 
@@ -260,7 +264,7 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
 
 - 6.1 Whatever step 1 finds.
 - 6.2 Windows: Alt+Tab and the Windows key go to the source, only while control is on and the window has focus. A keyboard hook on its own thread behind `InhibitBackend`. 200 lines, **high risk: stuck keys**. Existing ticket 2.7. **Done 2026-12-29** (`plan-t12-system-keys.md`); not tried on a real Windows computer yet (1.6).
-- 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE to work on Windows, checked in a VM first because step 1 comes later.
+- 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE to work on Windows, checked in a VM first because step 1 comes later. **Built 2026-12-29** (`plan-t13-windows-incus.md`); tried in a Windows 11 VM over SSH, so without a window. The rest is in 1.7.
 - 6.4 Capture cards on Windows and macOS: last. Without the CH9329 there, such a computer can be watched but not controlled. Existing ticket 4.1.
 - 6.5 Control when the connection is lost (owner, 2026-12-27; found by T5c). Done with T12 because it is the same code, but in its own commits and on all three systems.
   - The pointer comes back as soon as the connection to the controlled source is lost. If the source is back within 5 seconds, control goes on. If not, control switches off completely and does not come back by itself.

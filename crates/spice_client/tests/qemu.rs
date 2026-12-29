@@ -12,9 +12,9 @@
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
 use remote_input::{InputSendError, InputSlot, PointerMode, RemoteInput};
-use spice_client::{Endpoint, SpiceError, SpiceProvider, SpiceTarget};
+use spice_client::{Endpoint, SocketSource, SpiceError, SpiceProvider, SpiceTarget};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -1776,6 +1776,102 @@ impl UnixRelay {
         });
         Self { path }
     }
+}
+
+/// U3 (T13, task B4): with a ready socket for each channel, the picture,
+/// the input and the pointer channel work as over a port.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn u3_ready_sockets_carry_every_channel() {
+    let guest = Guest::start();
+    wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
+    let port = guest.spice_port;
+    let given = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&given);
+    let source = SocketSource::new(move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        TcpStream::connect(("127.0.0.1", port)).ok()
+    });
+    let slot = Arc::new(InputSlot::new());
+    let gen = slot.begin_connection();
+    let target = SpiceTarget {
+        host: "guest".to_string(),
+        endpoint: Endpoint::Sockets(source),
+        password: None,
+        ca_file: None,
+        max_fps: 30,
+    };
+    let mut provider = SpiceProvider::connect_with_input(target, Some((Arc::clone(&slot), gen)));
+    assert!(!frames_for(&mut provider, Duration::from_secs(2)).is_empty());
+    wait_online(&mut provider, &slot, gen, PointerMode::Absolute);
+    send_and_expect(&guest, &slot, gen, &[(
+        &[RemoteInput::Key { code: 0x1e, down: true }, RemoteInput::Key { code: 0x1e, down: false }],
+        &["KEY 30 1", "KEY 30 0"],
+    )]);
+    // Main, display, cursor and inputs: one socket each, no more.
+    assert_eq!(given.load(std::sync::atomic::Ordering::SeqCst), 4);
+}
+
+/// U4 (T13): on ready sockets the end of the session first ends only the
+/// sending of the inputs channel. The other end reads the releases of the
+/// held keys to the end and can still write then; after a full close at once
+/// it could not.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn u4_the_last_input_is_read_before_the_ready_socket_closes() {
+    const INPUTS: u8 = 3;
+    let guest = Guest::start();
+    wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
+    let port = guest.spice_port;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let relay = listener.local_addr().expect("the relay's address");
+    let (told, still_open) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let told = told.clone();
+            std::thread::spawn(move || {
+                let mut client = client;
+                let mut server = TcpStream::connect(("127.0.0.1", port)).expect("the guest");
+                let (mut from, mut to) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                });
+                // The channel type follows the 16 bytes of the link header
+                // and the connection id.
+                let mut start = [0u8; 21];
+                client.read_exact(&mut start).expect("the link message");
+                server.write_all(&start).expect("the guest takes it");
+                let _ = std::io::copy(&mut client, &mut server);
+                if start[20] == INPUTS {
+                    // A closed connection answers the first byte with a
+                    // reset, so the second one fails.
+                    let first = client.write_all(&[0]);
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = told.send(first.is_ok() && client.write_all(&[0]).is_ok());
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                }
+            });
+        }
+    });
+    let source = SocketSource::new(move || TcpStream::connect(relay).ok());
+    let slot = Arc::new(InputSlot::new());
+    let gen = slot.begin_connection();
+    let target = SpiceTarget {
+        host: "guest".to_string(),
+        endpoint: Endpoint::Sockets(source),
+        password: None,
+        ca_file: None,
+        max_fps: 30,
+    };
+    let mut provider = SpiceProvider::connect_with_input(target, Some((Arc::clone(&slot), gen)));
+    wait_online(&mut provider, &slot, gen, PointerMode::Absolute);
+    std::thread::sleep(KEYBOARD_SETTLE);
+    slot.try_send(gen, RemoteInput::Key { code: 0x1e, down: true }).expect("sent");
+    wait_for_serial(&guest, "KEY 30 1", Duration::from_secs(5));
+    drop(provider);
+    let open = still_open.recv_timeout(Duration::from_secs(5)).expect("the inputs channel ends");
+    assert!(open, "the socket was closed at once");
+    wait_for_serial(&guest, "KEY 30 0", Duration::from_secs(5));
 }
 
 /// U1 (plan task 3b): a SPICE session over a Unix socket against real

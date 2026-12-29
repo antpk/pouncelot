@@ -8,7 +8,9 @@
 //! once here and its bytes are handed to the library, which silently falls
 //! back to the system certificates when it cannot load the file itself.
 
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use device_manager::Password;
 use openssl::x509::X509;
@@ -33,7 +35,43 @@ pub enum Endpoint {
     /// A local Unix domain socket. [`SpiceTarget::host`] is only the
     /// name in messages then; no TLS, password or CA file goes with it.
     Unix(PathBuf),
+    /// A ready, connected socket for each channel (task B4).
+    /// [`SpiceTarget::host`] is only the name in messages; no TLS,
+    /// password or CA file goes with it.
+    Sockets(SocketSource),
 }
+
+/// The source of the ready sockets of [`Endpoint::Sockets`]: the closure
+/// gives one connected socket at a time, or `None`. It is called on the
+/// SPICE thread and must not wait.
+#[derive(Clone)]
+pub struct SocketSource(Arc<dyn Fn() -> Option<TcpStream> + Send + Sync>);
+
+impl SocketSource {
+    /// Wraps `take`, which gives one ready, connected socket or `None`.
+    pub fn new(take: impl Fn() -> Option<TcpStream> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(take))
+    }
+
+    /// Gives one ready socket on the SPICE thread; it must not wait.
+    pub(crate) fn take(&self) -> Option<TcpStream> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for SocketSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SocketSource")
+    }
+}
+
+impl PartialEq for SocketSource {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SocketSource {}
 
 /// Where to connect and how: one SPICE source (plan, Decisions).
 ///
@@ -57,19 +95,19 @@ pub struct SpiceTarget {
 }
 
 impl SpiceTarget {
-    /// The plain SPICE port; `None` for a local socket.
+    /// The plain SPICE port; `None` for a local socket or ready sockets.
     pub(crate) fn port(&self) -> Option<u16> {
         match &self.endpoint {
             Endpoint::Tcp { port, .. } => *port,
-            Endpoint::Unix(_) => None,
+            Endpoint::Unix(_) | Endpoint::Sockets(_) => None,
         }
     }
 
-    /// The TLS port; `None` for a local socket.
+    /// The TLS port; `None` for a local socket or ready sockets.
     pub(crate) fn tls_port(&self) -> Option<u16> {
         match &self.endpoint {
             Endpoint::Tcp { tls_port, .. } => *tls_port,
-            Endpoint::Unix(_) => None,
+            Endpoint::Unix(_) | Endpoint::Sockets(_) => None,
         }
     }
 }
@@ -174,12 +212,17 @@ impl SpiceTarget {
                     return Err(SpiceError::Protocol("no port is set".to_string()));
                 }
             }
+            // A local socket or ready sockets carry the channels
+            // themselves: a password or CA file is refused (task B4).
+            Endpoint::Unix(_) | Endpoint::Sockets(_)
+                if self.password.is_some() || self.ca_file.is_some() =>
+            {
+                return Err(SpiceError::Protocol(
+                    "a local socket takes no password or CA file".to_string(),
+                ));
+            }
+            Endpoint::Sockets(_) => {}
             Endpoint::Unix(path) => {
-                if self.password.is_some() || self.ca_file.is_some() {
-                    return Err(SpiceError::Protocol(
-                        "a local socket takes no password or CA file".to_string(),
-                    ));
-                }
                 // The library carries the path as a string, and a socket
                 // path fits in the OS limit of 108 bytes with room to
                 // spare (plan task 3).
@@ -291,6 +334,14 @@ mod tests {
         }
     }
 
+    /// A target on ready sockets (task B4).
+    fn sockets_target() -> SpiceTarget {
+        SpiceTarget {
+            endpoint: Endpoint::Sockets(SocketSource::new(|| None)),
+            ..target()
+        }
+    }
+
     /// A target with `password` set.
     fn with_password(text: &str) -> SpiceTarget {
         SpiceTarget {
@@ -396,6 +447,36 @@ zHePddHj7q+WuAC9Upxhug4uZQPTXPEMkLv63A==\n\
     fn unix_path(bytes: &[u8]) -> PathBuf {
         use std::os::unix::ffi::OsStringExt;
         PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+    }
+
+    /// Ready sockets carry the channels themselves (task B4): a password
+    /// or a CA file is refused with the local socket's message; without
+    /// them the target checks clean and needs no port.
+    #[test]
+    fn check_sockets_rules() {
+        let refused = Err(SpiceError::Protocol(
+            "a local socket takes no password or CA file".to_string(),
+        ));
+        let mut t = sockets_target();
+        t.password = Some(Password::new("s3cret"));
+        assert_eq!(t.check(), refused);
+        let mut t = sockets_target();
+        t.ca_file = Some(PathBuf::from("/ca.pem"));
+        assert_eq!(t.check(), refused);
+        let plain = sockets_target();
+        assert_eq!(plain.check(), Ok(None));
+        assert_eq!(plain.port(), None);
+        assert_eq!(plain.tls_port(), None);
+    }
+
+    /// The source prints only its name and compares by identity
+    /// (task B4).
+    #[test]
+    fn socket_source_debug_and_equality() {
+        let source = SocketSource::new(|| None);
+        assert_eq!(format!("{source:?}"), "SocketSource");
+        assert_eq!(source, source.clone());
+        assert_ne!(source, SocketSource::new(|| None));
     }
 
     #[test]

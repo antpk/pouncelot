@@ -6,6 +6,7 @@
 //! [`IncusPicker::poll`] drains the replies once per frame and drops those
 //! of a closed or older request.
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
@@ -19,7 +20,14 @@ type Listing = Result<Remotes, FilesError>;
 
 type Lister = Arc<dyn Fn() -> Listing + Send + Sync>;
 
-const NO_SERVERS: &str = "No Incus servers are set up on this machine.";
+/// What an empty list says, with the folder that was looked in.
+fn no_servers(folder: Option<&Path>) -> String {
+    let text = "No Incus servers are set up on this machine.";
+    match folder {
+        Some(folder) => format!("{text} Looked in {}", folder.display()),
+        None => text.to_string(),
+    }
+}
 
 /// One line of the picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,8 +108,8 @@ pub struct IncusPicker {
     message: Option<String>,
     /// Number of the newest request; older replies are dropped.
     request: u64,
-    tx: Sender<(u64, Listing)>,
-    rx: Receiver<(u64, Listing)>,
+    tx: Sender<(u64, Listing, Option<PathBuf>)>,
+    rx: Receiver<(u64, Listing, Option<PathBuf>)>,
     lister: Lister,
 }
 
@@ -167,7 +175,10 @@ impl IncusPicker {
         let spawned = std::thread::Builder::new()
             .name("incus-list".to_string())
             .spawn(move || {
-                let _ = tx.send((request, lister()));
+                let listing = lister();
+                // Looks at the disk, so it belongs on this thread.
+                let folder = incus_client::files::default_config_dir();
+                let _ = tx.send((request, listing, folder));
             });
         if let Err(error) = spawned {
             log::warn!("the Incus list worker could not start: {error}");
@@ -179,7 +190,7 @@ impl IncusPicker {
     /// Take the worker's replies. Non-blocking; true when the list changed.
     pub fn poll(&mut self, devices: &[ConfigDevice]) -> bool {
         let mut arrived = false;
-        while let Ok((request, listing)) = self.rx.try_recv() {
+        while let Ok((request, listing, folder)) = self.rx.try_recv() {
             if request != self.request {
                 continue;
             }
@@ -187,7 +198,9 @@ impl IncusPicker {
             self.loading = false;
             match listing {
                 Ok(listing) => {
-                    self.message = listing.is_empty().then(|| NO_SERVERS.to_string());
+                    self.message = listing
+                        .is_empty()
+                        .then(|| no_servers(folder.as_deref()));
                     self.rows = rows_of(listing);
                 }
                 Err(error) => {
@@ -332,7 +345,12 @@ mod tests {
     fn no_servers_and_a_damaged_file_give_a_message() {
         let picker = listed(|| Ok(Vec::new()), &[]);
         assert!(picker.rows().is_empty());
-        assert_eq!(picker.message(), Some(NO_SERVERS));
+        let message = picker.message().expect("a message");
+        assert!(message.starts_with("No Incus servers are set up on this machine."));
+        assert_eq!(
+            no_servers(Some(Path::new("/home/someone/.config/incus"))),
+            "No Incus servers are set up on this machine. Looked in /home/someone/.config/incus"
+        );
         let picker = listed(|| Err(FilesError::Damaged), &[]);
         assert_eq!(
             picker.message(),
@@ -389,10 +407,10 @@ mod tests {
         let mut picker = IncusPicker::with_lister(Arc::new(|| Ok(Vec::new())));
         picker.request = 2;
         picker.loading = true;
-        picker.tx.send((1, one_vm("old"))).expect("send");
+        picker.tx.send((1, one_vm("old"), None)).expect("send");
         assert!(!picker.poll(&[]));
         assert!(picker.is_loading() && picker.rows().is_empty());
-        picker.tx.send((2, one_vm("new"))).expect("send");
+        picker.tx.send((2, one_vm("new"), None)).expect("send");
         assert!(picker.poll(&[]));
         assert_eq!(labels(&picker), ["new on lab"]);
     }

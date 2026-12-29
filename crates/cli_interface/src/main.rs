@@ -119,7 +119,7 @@ mod spice_start_tests;
 #[cfg(test)]
 #[path = "tests/spice_e2e_tests.rs"]
 mod spice_e2e_tests;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "tests/incus_start_tests.rs"]
 mod incus_start_tests;
 #[cfg(all(test, unix))]

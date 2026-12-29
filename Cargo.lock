@@ -2437,6 +2437,7 @@ dependencies = [
  "log",
  "rcgen",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -2449,6 +2450,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
