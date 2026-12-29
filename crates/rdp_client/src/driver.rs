@@ -384,6 +384,11 @@ enum ReactivateStep {
     Sound(Vec<ActiveStageOutput>),
 }
 
+/// The reactivation took too long.
+fn no_desktop() -> RdpError {
+    RdpError::ConnectionLost("the desktop did not come back".to_string())
+}
+
 /// One step of the reactivation read: what `single_sequence_step_read`
 /// does, with one difference. A PDU that is an MCS send data indication
 /// on the sound channel is not activation traffic: the stage answers it
@@ -398,6 +403,7 @@ async fn reactivation_step_read<S>(
     sound_channel: Option<u16>,
     sound_fault: &mut SoundFault,
     buf: &mut WriteBuf,
+    deadline: tokio::time::Instant,
 ) -> Result<ReactivateStep, RdpError>
 where
     S: FramedRead,
@@ -429,6 +435,11 @@ where
             .is_ok_and(|ctx| ctx.channel_id == channel_id)
     });
     if on_the_sound_channel {
+        // The caller's timeout only ends a read that waits, and sound that
+        // is already there never does.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(no_desktop());
+        }
         let outputs = process_server_pdu(
             stage,
             image,
@@ -672,10 +683,11 @@ impl Session {
                 self.sound_channel,
                 &mut self.sound_fault,
                 &mut buffer,
+                deadline,
             );
             let step = tokio::time::timeout_at(deadline, step)
                 .await
-                .map_err(|_| RdpError::ConnectionLost("the desktop did not come back".to_string()))??;
+                .map_err(|_| no_desktop())??;
             match step {
                 // The channel answered a sound PDU; the activation state
                 // is untouched, so the loop reads on.
@@ -1067,6 +1079,45 @@ mod tests {
         );
     }
 
+    /// A deadline no test reaches.
+    fn far() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(3600)
+    }
+
+    /// Sound that keeps arriving must not hold the reactivation open: after
+    /// the deadline a sound PDU ends it like any other wait.
+    #[test]
+    fn r2_sound_does_not_extend_the_reactivation_deadline() {
+        let runtime = runtime().expect("the runtime starts");
+        runtime.block_on(async {
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            server
+                .write_all(&server_frame(1004, &format_message()))
+                .await
+                .expect("the sound frame is queued");
+            let connector = anonymous_connector(1280, 720);
+            let factory =
+                ironrdp_connector::connection_activation::ConnectionActivationFactory::new(
+                    connector.config, 1002, 1003,
+                );
+            let mut sequence = factory.create();
+            let past = tokio::time::Instant::now() - Duration::from_secs(1);
+            let error = reactivation_step_read(
+                &mut TokioFramed::new(client),
+                &mut sequence,
+                &mut sound_stage(),
+                &mut DecodedImage::new(PixelFormat::RgbA32, 64, 64),
+                Some(1004),
+                &mut SoundFault::default(),
+                &mut WriteBuf::new(),
+                past,
+            )
+            .await
+            .expect_err("sound after the deadline ends the reactivation");
+            assert!(matches!(error, RdpError::ConnectionLost(_)), "{error}");
+        });
+    }
+
     /// Row R1 of T11-B4: a sound PDU arriving while the desktop is set up
     /// again is answered by the channel and the activation sequence never
     /// sees it; the next frame, on the io channel, still goes to the
@@ -1104,6 +1155,7 @@ mod tests {
                 Some(1004),
                 &mut fault,
                 &mut buffer,
+                far(),
             )
             .await
             .expect("a sound PDU never ends the reactivation");
@@ -1150,6 +1202,7 @@ mod tests {
                 Some(1004),
                 &mut fault,
                 &mut buffer,
+                far(),
             )
             .await
             .expect("the io frame steps the sequence");
@@ -1194,6 +1247,7 @@ mod tests {
                 None,
                 &mut fault,
                 &mut buffer,
+                far(),
             )
             .await
             .expect_err("with sound off the sequence takes the frame and fails as today");

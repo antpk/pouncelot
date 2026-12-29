@@ -20,18 +20,26 @@ use ironrdp_svc::{CompressionCondition, SvcClientProcessor, SvcMessage, SvcProce
 /// so a very large offer must not grow it without end.
 const MAX_FORMATS: usize = 16;
 
+/// The usual sample rates. Any other rate is not offered: its converter needs
+/// a large table, built on the session loop each time the format changes.
+const RATES: [u32; 11] = [
+    8_000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
+];
+
 /// The rate and channels the player converts best, advertised first.
 const PREFERRED_RATE: u32 = 48_000;
 const PREFERRED_CHANNELS: u16 = 2;
 
 /// Whether one offered format is uncompressed 16-bit PCM the sink can
-/// play: PCM, 16 bits, 1 or 2 channels, 8000 to 192000 Hz, and a block
+/// play: PCM, 16 bits, 1 or 2 channels, a usual rate from 8000 to 192000
+/// Hz, no extra data, and a block
 /// align that matches the channels (`channels * 2` bytes per frame).
 fn playable(format: &AudioFormat) -> bool {
     format.format == WaveFormat::PCM
         && format.bits_per_sample == 16
         && (1..=2).contains(&format.n_channels)
-        && (8_000..=192_000).contains(&format.n_samples_per_sec)
+        && RATES.contains(&format.n_samples_per_sec)
+        && format.data.is_none()
         && format.n_block_align == format.n_channels * 2
 }
 
@@ -332,8 +340,19 @@ mod tests {
         );
 
         // More than 16 playable formats: only the first 16 are kept.
-        let many: Vec<AudioFormat> = (0..20).map(|i| pcm(1, 8_000 + i * 100)).collect();
+        let many: Vec<AudioFormat> = (0..20).map(|_| pcm(1, 8_000)).collect();
         assert_eq!(handler.choose_formats(&many).len(), MAX_FORMATS);
+
+        // An unusual rate is refused: converting from it needs a large
+        // table, which a server could make us rebuild with every wave.
+        assert!(handler.choose_formats(&[pcm(2, 191_999)]).is_empty());
+        // PCM has no extra data; echoing it back could make our reply too
+        // long to send.
+        let extra = AudioFormat {
+            data: Some(vec![0; 4]),
+            ..pcm(2, 48_000)
+        };
+        assert!(handler.choose_formats(&[extra]).is_empty());
 
         // A block align that does not match the channels is refused too.
         let broken = AudioFormat {
