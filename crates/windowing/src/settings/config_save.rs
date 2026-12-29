@@ -159,6 +159,17 @@ pub fn restart_exe(appimage: Option<OsString>, current_exe: PathBuf) -> PathBuf 
     }
 }
 
+/// The arguments a restart re-launches with: the process's own arguments
+/// without `--picked` (task G). A restart reuses the command line of a copy
+/// that may have been opened as a pick; the new process must treat it as an
+/// ordinary start-up, so the marker goes.
+pub fn restart_args(args: &[OsString]) -> Vec<OsString> {
+    args.iter()
+        .filter(|arg| arg.as_os_str() != "--picked")
+        .cloned()
+        .collect()
+}
+
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Ask the process to re-exec itself once it has shut down cleanly.
@@ -188,7 +199,9 @@ pub fn restart_if_requested() -> bool {
         }
     };
     let exe = restart_exe(std::env::var_os("APPIMAGE"), current);
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // Task G: a restart is never a pick — the reused arguments lose
+    // `--picked`, so the re-launched process does not arm the wish.
+    let args = restart_args(&std::env::args_os().skip(1).collect::<Vec<OsString>>());
     info!("Restarting: {} {:?}", exe.display(), args);
     let mut command = std::process::Command::new(&exe);
     command.args(&args);
@@ -236,6 +249,26 @@ mod tests {
             known: std::sync::Arc::new(std::sync::Mutex::new(None)),
             write_state: true,
         }
+    }
+
+    #[test]
+    fn restart_args_drop_the_picked_flag() {
+        let o = OsString::from;
+        // The pick marker goes; everything else stays, in order.
+        assert_eq!(
+            restart_args(&[o("--source"), o("Cam Link"), o("--picked")]),
+            vec![o("--source"), o("Cam Link")]
+        );
+        // A word that merely contains "picked" is not the flag.
+        assert_eq!(
+            restart_args(&[o("--picked-up"), o("--picked")]),
+            vec![o("--picked-up")]
+        );
+        // Without the flag every argument stays.
+        let args = vec![o("--source"), o("cam")];
+        assert_eq!(restart_args(&args), args);
+        // Empty in, empty out.
+        assert!(restart_args(&[]).is_empty());
     }
 
     #[test]

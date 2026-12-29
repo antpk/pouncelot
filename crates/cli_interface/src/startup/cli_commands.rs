@@ -153,6 +153,15 @@ pub(crate) fn source_flag(args: &[String]) -> Option<String> {
         .cloned()
 }
 
+/// Task G: the `--picked` flag — this copy was opened as a pick ("open in
+/// new window" from another copy's feeds list). The flag alone does
+/// nothing; `choose_feed` only counts it next to a `--source` that resolved
+/// to exactly that source. A restart strips it again (task G,
+/// `config_save::restart_args`).
+pub(crate) fn picked_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--picked")
+}
+
 /// Print a short usage summary and exit. Runs before any device or window
 /// initialization so `--help` never touches hardware or the config file.
 fn handle_help_if_requested(args: &[String]) {
@@ -309,6 +318,19 @@ mod tests {
             source_flag(&["pouncelot".into(), "--source".into(), "".into()]).as_deref(),
             Some("")
         );
+    }
+
+    // Task G: `--picked` parsing for a spawned copy. The flag is a plain
+    // marker; whether it counts is decided by choose_feed (a resolved
+    // `--source` must sit next to it).
+    #[test]
+    fn test_picked_flag() {
+        assert!(!picked_flag(&["pouncelot".into()]));
+        assert!(picked_flag(&["pouncelot".into(), "--source".into(), "cam".into(), "--picked".into()]));
+        // Alone it is still seen (and choose_feed then ignores it).
+        assert!(picked_flag(&["pouncelot".into(), "--picked".into()]));
+        // A word that merely contains "picked" is not the flag.
+        assert!(!picked_flag(&["pouncelot".into(), "--picked-up".into()]));
     }
 
 }

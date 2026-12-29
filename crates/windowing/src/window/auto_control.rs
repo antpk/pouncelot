@@ -61,6 +61,24 @@ impl WindowManager {
         });
     }
 
+    /// Task G: arm the wish for a start-up that is a pick — a new window
+    /// opened with `--picked --source <name>` whose source resolved (the
+    /// caller decides that; see `cli_interface`'s `choose_feed`). The same
+    /// rules as [`Self::arm_auto_control`] — only a marked source that can
+    /// take control, the 15 s limit, the cancel paths — but the wish starts
+    /// with `had_focus: false` (the window may not be in front yet, and the
+    /// wish waits for it) and `feed_seq` 0, so the first picture of the
+    /// start-up counts. A modal open at start-up (the welcome page) leaves
+    /// no wish, like any other arm.
+    pub fn arm_picked_start(&mut self, now: Instant) {
+        // The start-up has no switch of its own: every picture counts.
+        self.feed_seq = 0;
+        self.arm_auto_control(now);
+        if let Some(wish) = self.auto_wish.as_mut() {
+            wish.had_focus = false;
+        }
+    }
+
     /// Cancel the wish (task D2): the user did something else, so control
     /// must not start by itself any more. Every cancel path ends here; a
     /// new pick arms a fresh wish.

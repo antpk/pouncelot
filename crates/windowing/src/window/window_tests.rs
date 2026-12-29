@@ -6244,6 +6244,56 @@ fn stopped_control_stays_off_until_picked_again() {
     assert!(wm.kvm_active(), "a new pick starts control again");
 }
 
+// ============================================================
+// Task G: `--picked` — a start-up that is a pick.
+// ============================================================
+
+#[test]
+fn a_picked_start_waits_for_focus_then_the_first_picture() {
+    let (mut wm, _sink) = wm_auto_control(1); // feed 2 is the marked one
+    wm.set_initial_feed(1);
+    wm.focused = false; // the new window is not in front yet
+    let now = Instant::now();
+    wm.arm_picked_start(now);
+    assert!(wm.auto_wish.is_some(), "a picked start-up arms the wish");
+    assert!(!wm.auto_wish.as_ref().unwrap().had_focus);
+
+    // The first picture of the start-up counts (feed_seq 0), but without
+    // focus the wish waits.
+    wm.handle_frame(frame_of(0));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "an unfocused window waits");
+    assert!(wm.auto_wish.is_some(), "the wish survives the wait");
+
+    // Focus comes back: the picture already there starts control.
+    wm.focused = true;
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "focus plus the first picture starts control");
+    assert!(wm.auto_wish.is_none(), "starting consumes the wish");
+}
+
+#[test]
+fn a_picked_start_of_an_unmarked_source_arms_nothing() {
+    let (mut wm, _sink) = wm_auto_control(0); // feed 1 is marked; the start is on feed 2
+    wm.set_initial_feed(1);
+    wm.focused = false;
+    wm.arm_picked_start(Instant::now());
+    assert!(wm.auto_wish.is_none(), "an unmarked source arms nothing");
+    wm.handle_frame(frame_of(0));
+    wm.poll_auto_control(Instant::now());
+    assert!(!wm.kvm_active(), "an unmarked source never starts control");
+}
+
+#[test]
+fn a_picked_start_with_the_welcome_open_leaves_no_wish() {
+    // A welcome page at start-up (first run) is the user doing something
+    // else: the wish must not survive it.
+    let (mut wm, _sink) = wm_auto_control(0);
+    wm.show_welcome();
+    wm.arm_picked_start(Instant::now());
+    assert!(wm.auto_wish.is_none(), "the welcome page leaves no wish");
+}
+
 #[test]
 fn number_keys_and_list_rows_send_a_pick_feed() {
     use crate::feed_menu::{FeedInfo, FeedKind, ListKind};

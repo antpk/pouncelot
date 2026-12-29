@@ -21,6 +21,10 @@ pub(crate) struct FeedChoice {
     pub(crate) initial_feed: usize,
     /// `--source` was given: this window does not remember its source.
     pub(crate) source_given: bool,
+    /// Task G: this start-up is a pick — `--picked` sat next to a `--source`
+    /// that resolved to exactly that source (not the fallback to the
+    /// remembered feed). The window arms the auto-control wish for it.
+    pub(crate) picked: bool,
 }
 
 /// Resolve the config file path from environment or default.
@@ -293,17 +297,17 @@ pub(crate) fn choose_feed(args: &[String], config_path: &Path, config: &AppConfi
     // 1-based number; an unknown value warns and falls back to the
     // remembered feed.
     let source = crate::cli_commands::source_flag(args);
-    let initial_feed = match source.as_deref() {
+    let (initial_feed, source_resolved) = match source.as_deref() {
         Some(spec) => match windowing::new_window::resolve_source(&device_names, spec) {
-            Some(index) => index,
+            Some(index) => (index, true),
             None => {
                 warn!(
                     "--source {spec:?} did not match any active source; falling back to the remembered feed"
                 );
-                windowing::initial_feed_index(saved_feed, config.devices.len())
+                (windowing::initial_feed_index(saved_feed, config.devices.len()), false)
             }
         },
-        None => windowing::initial_feed_index(saved_feed, config.devices.len()),
+        None => (windowing::initial_feed_index(saved_feed, config.devices.len()), false),
     };
     info!(
         "Initial feed: {} (saved: {:?}, source: {:?}, {} active device(s))",
@@ -321,6 +325,10 @@ pub(crate) fn choose_feed(args: &[String], config_path: &Path, config: &AppConfi
         state_path,
         initial_feed,
         source_given: source.is_some(),
+        // Task G: a pick is `--picked` next to a `--source` that resolved to
+        // exactly that source. The fallback to the remembered feed, and the
+        // flag alone, are ordinary start-ups and never arm the wish.
+        picked: crate::cli_commands::picked_flag(args) && source_resolved,
     }
 }
 
@@ -474,6 +482,47 @@ mod tests {
         let choice = choose_feed(&args, &config_path, &config);
         assert_eq!(choice.initial_feed, 1);
         assert!(choice.source_given);
+    }
+
+    // Task G: a start-up is a pick only with `--picked` next to a `--source`
+    // that resolved to exactly that source. The fallback to the remembered
+    // feed, and the flag alone, are ordinary start-ups.
+    #[test]
+    fn test_picked_needs_both_flags_and_a_resolved_source() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let config_path = temp.path().join("config.yaml");
+        let config = {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&config_path).unwrap();
+            writeln!(file, "devices:").unwrap();
+            writeln!(file, "  - {{ name: One, by_id: /dev/v4l/by-id/no-such-one }}").unwrap();
+            writeln!(file, "  - {{ name: Two, by_id: /dev/v4l/by-id/no-such-two }}").unwrap();
+            drop(file);
+            device_manager::load_config(config_path.to_str().unwrap()).unwrap()
+        };
+        let args = |extra: &[&str]| -> Vec<String> {
+            let mut v = vec!["pouncelot".to_string()];
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v
+        };
+
+        // Both flags, source resolves: a pick.
+        let choice = choose_feed(&args(&["--source", "two", "--picked"]), &config_path, &config);
+        assert_eq!(choice.initial_feed, 1);
+        assert!(choice.picked, "--picked next to a resolved --source is a pick");
+
+        // `--picked` with an unknown `--source`: the fallback to the
+        // remembered feed is not the picked source, so not a pick.
+        let choice = choose_feed(&args(&["--source", "nope", "--picked"]), &config_path, &config);
+        assert!(!choice.picked, "a fallback is not a pick");
+
+        // `--picked` alone: nothing to pick, nothing happens.
+        let choice = choose_feed(&args(&["--picked"]), &config_path, &config);
+        assert!(!choice.picked, "--picked without --source does nothing");
+
+        // Neither flag: an ordinary start-up.
+        let choice = choose_feed(&args(&[]), &config_path, &config);
+        assert!(!choice.picked);
     }
 
 }
