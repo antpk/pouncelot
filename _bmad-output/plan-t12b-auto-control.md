@@ -89,7 +89,7 @@ Each task: failing test first, then code.
 - [x] D. `window/auto_control.rs` (new), `window.rs` -- the wish: armed by `WindowCommand::PickFeed`, cancelled and fulfilled as in the table.
 - [x] E. `feed_menu.rs`, `window.rs` -- row button, key C on the selected row, pinned hint.
 - [x] F. `window.rs`, `window/auto_control_save.rs` (new) -- the toggle applies in memory at once and is saved by one writer thread.
-- [ ] G. `new_window.rs`, `cli_commands.rs`/`window_start.rs`, `config_save.rs` -- `--picked`; dropped on restart.
+- [x] G. `new_window.rs`, `cli_commands.rs`/`window_start.rs`, `config_save.rs` -- `--picked`; dropped on restart.
 - [ ] H. `source_editor.rs`, snapshot tests -- switch "Take control when I pick this source".
 - [ ] I. `README.md`, `docs/configuration.md`.
 - [ ] J. `capture_loop.rs` and drivers -- item 6.7, own commit.
