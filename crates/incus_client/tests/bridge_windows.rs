@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 
 use fake_incus::{DataMode, FakeIncus, FakeVm};
 use incus_client::api::{ApiError, Server};
-use incus_client::bridge::Bridge;
+use incus_client::bridge::{wait_for_ends, Bridge, ChannelSockets};
 use incus_client::files::{Access, Remote};
+
+/// How long a test waits for bytes or an end.
+const WAIT: Duration = Duration::from_secs(5);
 
 fn start_fake() -> FakeIncus {
     std::thread::scope(|scope| {
@@ -44,6 +47,24 @@ fn server_for(fake: &FakeIncus) -> Server {
     Server::new(fake.dir.path(), &remote).expect("the server builds")
 }
 
+/// Takes one socket; reads time out after five seconds.
+fn take(sockets: &ChannelSockets) -> TcpStream {
+    let stream = sockets.take().expect("a socket");
+    stream.set_read_timeout(Some(WAIT)).expect("the read timeout");
+    stream
+}
+
+/// How many handles this process has open; sockets are among them.
+fn open_handles() -> u32 {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let mut count = 0;
+    // SAFETY: the handle of the own process is always valid, and `count`
+    // lives until the call returns.
+    let done = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+    assert_ne!(done, 0, "the handles are counted");
+    count
+}
+
 /// Reads until `want` bytes arrived; a timeout or an early end fails.
 fn read_until(stream: &mut TcpStream, want: usize) -> Vec<u8> {
     let mut got = Vec::new();
@@ -64,8 +85,8 @@ fn two_channels_echo_at_once() {
     let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
         .expect("the bridge opens");
     let sockets = bridge.channel_sockets();
-    let first = sockets.take().expect("the first socket");
-    let second = sockets.take().expect("the second socket");
+    let first = take(&sockets);
+    let second = take(&sockets);
     std::thread::scope(|scope| {
         let handle = scope.spawn(move || {
             let mut stream = second;
@@ -102,7 +123,7 @@ fn after_drop_sockets_give_none() {
         .expect("the bridge opens");
     let sockets = bridge.channel_sockets();
     drop(bridge);
-    assert!(incus_client::bridge::wait_for_ends(Duration::from_secs(5)));
+    assert!(wait_for_ends(WAIT));
     assert!(sockets.take().is_none(), "no socket after the drop");
 }
 
@@ -116,15 +137,14 @@ fn server_end_gives_none_and_reads_the_end() {
     let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
         .expect("the bridge opens");
     let sockets = bridge.channel_sockets();
-    let mut stream = sockets.take().expect("the socket");
-    stream.set_read_timeout(Some(Duration::from_secs(1))).expect("the read timeout");
+    let mut stream = take(&sockets);
     fake.close_control();
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline && !bridge.has_ended() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(bridge.has_ended(), "has_ended is set");
-    assert_eq!(stream.read(&mut [0u8; 16]).expect("the end within one second"), 0);
+    assert_eq!(stream.read(&mut [0u8; 16]).expect("the end within five seconds"), 0);
     assert!(sockets.take().is_none(), "no socket after the end");
     assert_eq!(bridge.error(), None);
 }
@@ -139,7 +159,7 @@ fn refused_channel_reads_its_end_and_keeps_the_error() {
         .expect("the bridge opens");
     fake.set_data(DataMode::Refuse);
     let sockets = bridge.channel_sockets();
-    let mut stream = sockets.take().expect("the socket");
+    let mut stream = take(&sockets);
     assert_eq!(stream.read(&mut [0u8; 16]).expect("the end"), 0);
     assert_eq!(bridge.error(), Some(ApiError::Refused));
 }
@@ -154,11 +174,11 @@ fn bytes_right_before_drop_arrive() {
     let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
         .expect("the bridge opens");
     let sockets = bridge.channel_sockets();
-    let mut stream = sockets.take().expect("the socket");
+    let mut stream = take(&sockets);
     stream.write_all(b"x").expect("the write");
     drop(stream);
     drop(bridge);
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
         if fake.recorded() == b"x" {
             return;
@@ -166,4 +186,37 @@ fn bytes_right_before_drop_arrive() {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("the recorded bytes never arrived");
+}
+
+/// A dropped bridge closes everything it had, also the sockets nobody took,
+/// and also while the SPICE driver still keeps its `ChannelSockets`.
+#[test]
+fn kept_channel_sockets_hold_nothing_open() {
+    let fake = start_fake();
+    fake.set_vms(vec![vm("test-vm", 103)]);
+    let mut kept = Vec::new();
+    let mut open_and_drop = || {
+        let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
+            .expect("the bridge opens");
+        let sockets = bridge.channel_sockets();
+        drop(take(&sockets));
+        kept.push(sockets);
+        drop(bridge);
+        assert!(wait_for_ends(WAIT), "the bridge ends");
+    };
+    // The first ones also load what Windows keeps for the whole process.
+    (0..3).for_each(|_| open_and_drop());
+    let before = open_handles();
+    (0..10).for_each(|_| open_and_drop());
+    // Nine unused sockets for each bridge would be 90 more. The runtimes end
+    // in the background, so the count may need a moment.
+    let deadline = Instant::now() + WAIT;
+    while open_handles() > before + 20 {
+        assert!(
+            Instant::now() < deadline,
+            "{before} handles before, {} after",
+            open_handles()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

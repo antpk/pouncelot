@@ -55,4 +55,4 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 
 # The S6 test asks Windows about the inherit flag of a socket handle.
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }

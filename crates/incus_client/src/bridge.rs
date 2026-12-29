@@ -14,31 +14,22 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 
-#[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-#[cfg(any(unix, windows))]
 use std::sync::{mpsc, Arc, Mutex};
-
-#[cfg(windows)]
-use std::time::Duration;
 
 use crate::api::{ApiError, Server};
 
-#[cfg(any(unix, windows))]
 use crate::api::{Console, Socket};
 
-#[cfg(any(unix, windows))]
 use tokio::io::{AsyncRead, AsyncWrite};
 
-#[cfg(any(unix, windows))]
 use tokio::sync::watch;
 
 use crate::files::Remote;
 
 /// The most bytes read from one socket connection at a time; more
 /// arrives as further websocket messages.
-#[cfg(any(unix, windows))]
 const MAX_CHUNK: usize = 64 * 1024;
 
 /// The most bytes a socket path may hold; the SPICE driver refuses
@@ -48,7 +39,6 @@ const MAX_SOCKET_PATH: usize = 100;
 
 /// How far the bridge has come on its way to the end (plan row O8).
 /// The stages only ever move forward: Run, then Finish, then Cut.
-#[cfg(any(unix, windows))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Stage {
     /// Normal: accept connections and carry them.
@@ -63,7 +53,6 @@ enum Stage {
 /// ready socket pairs on Windows. Dropping the bridge lets the connections
 /// finish what they hold, then cuts them, ends the runtime and removes the
 /// folder on Unix (plan row O8).
-#[cfg(any(unix, windows))]
 pub struct Bridge {
     #[cfg(unix)]
     socket_path: PathBuf,
@@ -91,7 +80,6 @@ pub struct Bridge {
     control_done: Option<mpsc::Receiver<()>>,
 }
 
-#[cfg(any(unix, windows))]
 impl Bridge {
     /// Opens the console of `instance` and listens on a private local
     /// socket in a new folder on Unix, or makes five ready socket pairs on
@@ -116,12 +104,11 @@ impl Bridge {
     ) -> Result<Bridge, ApiError> {
         // The end of the program waits for this one too.
         let _opening = Ending::new();
-        
+
         // On Windows, make the socket pairs first, before the runtime and
         // before asking the server.
         #[cfg(windows)]
         let pairs = {
-            const PAIR_LIMIT: Duration = Duration::from_secs(2);
             match crate::socket_pair::make_pairs(CHANNELS, PAIR_LIMIT) {
                 Ok(pairs) => pairs,
                 Err(e) => {
@@ -130,7 +117,7 @@ impl Bridge {
                 }
             }
         };
-        
+
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -149,38 +136,46 @@ impl Bridge {
         let (accept_done_tx, accept_done) = mpsc::channel::<()>();
         let (chan_done_tx, chan_done) = mpsc::channel::<()>();
         let (control_done_tx, control_done) = mpsc::channel::<()>();
-        
+
         #[cfg(windows)]
         let handle = runtime.handle().clone();
-        
+
         let started = runtime.block_on(async {
             let mut console = server.open_console(project, instance).await?;
-            
+
             #[cfg(unix)]
             let (folder, socket_path) = make_folder()?;
             #[cfg(unix)]
             let listener = tokio::net::UnixListener::bind(&socket_path)
                 .map_err(|_| ApiError::LocalSocket)?;
-            
+
             // The control task owns the control websocket; when the
             // server ends it, every channel is cut at once (plan row O7).
             let control = console.take_control();
             let console = Arc::new(console);
-            
+
             #[cfg(unix)]
             tokio::spawn(accept_loop(
                 listener,
-                Arc::clone(&console),
+                console,
                 Arc::clone(&error),
                 stage_rx.clone(),
                 Arc::clone(&running),
                 accept_done_tx,
                 chan_done_tx,
             ));
-            
+
             #[cfg(windows)]
-            let stage_rx_for_sockets = stage_rx.clone();
-            
+            let sockets = ChannelSockets(Arc::new(Mutex::new(Some(Ready {
+                pairs,
+                handle,
+                console,
+                error: Arc::clone(&error),
+                stage_rx: stage_rx.clone(),
+                running: Arc::clone(&running),
+                chan_done: chan_done_tx,
+            }))));
+
             if let Some(control) = control {
                 tokio::spawn(control_task(
                     control,
@@ -193,26 +188,17 @@ impl Bridge {
                 // Never met: a fresh console always has its control.
                 let _ = control_done_tx.send(());
             }
-            
+
             #[cfg(unix)]
             {
                 Ok::<(tempfile::TempDir, PathBuf), ApiError>((folder, socket_path))
             }
             #[cfg(windows)]
             {
-                let sockets = ChannelSockets::new(
-                    pairs,
-                    handle,
-                    Arc::clone(&console),
-                    Arc::clone(&error),
-                    stage_rx_for_sockets,
-                    Arc::clone(&running),
-                    chan_done_tx,
-                );
                 Ok::<ChannelSockets, ApiError>(sockets)
             }
         });
-        
+
         match started {
             #[cfg(unix)]
             Ok((folder, socket_path)) => Ok(Bridge {
@@ -283,32 +269,21 @@ impl Bridge {
 const ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// How long the channels get to finish what they hold (plan row O8).
-#[cfg(any(unix, windows))]
 const CHANNEL_WAIT: std::time::Duration = std::time::Duration::from_millis(650);
 
 /// How long the control websocket gets to answer its close (plan row O8).
-#[cfg(any(unix, windows))]
 const CONTROL_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How long a drop waits for the end thread (plan row O8).
-#[cfg(any(unix, windows))]
 const DROP_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
-#[cfg(any(unix, windows))]
 impl Drop for Bridge {
     fn drop(&mut self) {
-        // On Windows, take the ready sockets out first so no new channel
-        // can be started.
+        // Nobody gets a socket from here on, and the unused ones close even
+        // while the SPICE driver keeps its `ChannelSockets`. Before Finish,
+        // so that the end thread counts every channel that was started.
         #[cfg(windows)]
-        {
-            let guard = self
-                .sockets
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Drop the Ready so the pairs and the channel are gone.
-            drop(guard);
-        }
+        drop(self.sockets.close());
         // Finish first: no channel is accepted after this point, and
         // the stages never move back (plan row O8).
         self.stage_tx
@@ -375,13 +350,10 @@ impl Drop for Bridge {
 }
 
 /// Bridges being opened, and those dropped and still ending.
-#[cfg(any(unix, windows))]
 static ENDING: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(any(unix, windows))]
 struct Ending;
 
-#[cfg(any(unix, windows))]
 impl Ending {
     fn new() -> Self {
         ENDING.fetch_add(1, Ordering::SeqCst);
@@ -389,7 +361,6 @@ impl Ending {
     }
 }
 
-#[cfg(any(unix, windows))]
 impl Drop for Ending {
     fn drop(&mut self) {
         ENDING.fetch_sub(1, Ordering::SeqCst);
@@ -398,7 +369,6 @@ impl Drop for Ending {
 
 /// Waits until no bridge is opening or ending, for at most `limit`; for the
 /// end of the program, which would cut them short. False when time ran out.
-#[cfg(any(unix, windows))]
 pub fn wait_for_ends(limit: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + limit;
     while ENDING.load(Ordering::SeqCst) > 0 {
@@ -412,10 +382,8 @@ pub fn wait_for_ends(limit: std::time::Duration) -> bool {
 
 /// The runtime on its way to the end thread. If the thread never
 /// starts, dropping this shuts the runtime down without blocking.
-#[cfg(any(unix, windows))]
 struct EndingRuntime(Option<tokio::runtime::Runtime>);
 
-#[cfg(any(unix, windows))]
 impl EndingRuntime {
     /// Shuts the runtime down in the background, if it is still held.
     fn shutdown(&mut self) {
@@ -425,7 +393,6 @@ impl EndingRuntime {
     }
 }
 
-#[cfg(any(unix, windows))]
 impl Drop for EndingRuntime {
     fn drop(&mut self) {
         self.shutdown();
@@ -465,6 +432,10 @@ fn make_folder() -> Result<(tempfile::TempDir, PathBuf), ApiError> {
 /// main, display, cursor, inputs and playback.
 #[cfg(windows)]
 const CHANNELS: usize = 5;
+
+/// How long all pairs together may take (plan row S4).
+#[cfg(windows)]
+const PAIR_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Accepts connections while the bridge runs; each one gets its own
 /// task and its own data websocket. When the stage moves on, the
@@ -522,7 +493,6 @@ async fn accept_loop(
 
 /// Spawns the task that carries one connection over its own data
 /// websocket; the task counts itself down at whatever its end is.
-#[cfg(any(unix, windows))]
 fn spawn_channel<S: AsyncRead + AsyncWrite + Send + 'static>(
     stream: S,
     console: &Arc<Console>,
@@ -580,13 +550,11 @@ fn spawn_channel<S: AsyncRead + AsyncWrite + Send + 'static>(
 
 /// Counts one channel task down at its end; the last one tells the
 /// end thread that every channel is gone.
-#[cfg(any(unix, windows))]
 struct Counted {
     running: Arc<AtomicUsize>,
     chan_done: mpsc::Sender<()>,
 }
 
-#[cfg(any(unix, windows))]
 impl Drop for Counted {
     fn drop(&mut self) {
         if self.running.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -598,7 +566,6 @@ impl Drop for Counted {
 /// Owns the control websocket and reads it until it ends; when the
 /// server ends it, every channel is cut at once (plan row O7). At Cut
 /// it answers with a close frame of its own and goes.
-#[cfg(any(unix, windows))]
 async fn control_task(
     mut ws: Socket,
     stage_tx: watch::Sender<Stage>,
@@ -640,13 +607,11 @@ async fn control_task(
 }
 
 /// How long the server gets to answer the close frame.
-#[cfg(any(unix, windows))]
 const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Carries one connection both ways: socket bytes become binary messages,
 /// binary messages are written to the socket. The directions run side by
 /// side, so a slow reader on one side never holds up the other direction.
-#[cfg(any(unix, windows))]
 async fn carry<S: AsyncRead + AsyncWrite>(stream: S, channel: Socket) {
     use futures_util::future::{select, Either};
     use futures_util::{SinkExt, StreamExt};
@@ -712,25 +677,12 @@ struct Ready {
 
 #[cfg(windows)]
 impl ChannelSockets {
-    fn new(
-        pairs: Vec<crate::socket_pair::SocketPair>,
-        handle: tokio::runtime::Handle,
-        console: Arc<Console>,
-        error: Arc<Mutex<Option<ApiError>>>,
-        stage_rx: watch::Receiver<Stage>,
-        running: Arc<AtomicUsize>,
-        chan_done: mpsc::Sender<()>,
-    ) -> Self {
-        let ready = Ready {
-            pairs,
-            handle,
-            console,
-            error,
-            stage_rx,
-            running,
-            chan_done,
-        };
-        Self(Arc::new(Mutex::new(Some(ready))))
+    /// Takes everything out; later calls of `take` give nothing.
+    fn close(&self) -> Option<Ready> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// Takes one ready socket and starts carrying the other end. Returns
@@ -746,19 +698,13 @@ impl ChannelSockets {
             return None;
         }
         let pair = ready.pairs.pop()?;
-        let ours = match pair.ours.set_nonblocking(true) {
-            Ok(()) => pair.ours,
-            Err(_) => return None,
-        };
-        let tokio_stream = {
-            let _guard = ready.handle.enter();
-            match tokio::net::TcpStream::from_std(ours) {
-                Ok(stream) => stream,
-                Err(_) => return None,
-            }
-        };
+        let ours = pair.ours;
+        ours.set_nonblocking(true).ok()?;
+        // Both the stream and its task belong to the bridge's runtime.
+        let _entered = ready.handle.enter();
+        let ours = tokio::net::TcpStream::from_std(ours).ok()?;
         spawn_channel(
-            tokio_stream,
+            ours,
             &ready.console,
             &ready.error,
             &ready.stage_rx,
