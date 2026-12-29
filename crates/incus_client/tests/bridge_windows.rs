@@ -1,15 +1,16 @@
-//! Bridge tests for Windows (task B3); nothing here touches a real Incus
+//! What the bridge does on Windows only: it hands out ready sockets (T13,
+//! task B3). The tests for every system are in `bridge.rs`. Nothing here touches a real Incus
 //! server or the real config folder.
 #![cfg(windows)]
 
 mod fake_incus;
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use fake_incus::{DataMode, FakeIncus, FakeVm};
-use incus_client::api::{ApiError, Server};
+use fake_incus::{FakeIncus, FakeVm};
+use incus_client::api::Server;
 use incus_client::bridge::{wait_for_ends, Bridge, ChannelSockets};
 use incus_client::files::{Access, Remote};
 
@@ -65,41 +66,6 @@ fn open_handles() -> u32 {
     count
 }
 
-/// Reads until `want` bytes arrived; a timeout or an early end fails.
-fn read_until(stream: &mut TcpStream, want: usize) -> Vec<u8> {
-    let mut got = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    while got.len() < want {
-        let read = stream.read(&mut chunk).expect("the read within five seconds");
-        assert!(read > 0, "the stream ended after {} bytes", got.len());
-        got.extend_from_slice(&chunk[..read]);
-    }
-    got
-}
-
-/// Two channels carry different bytes at once; each gets only its own.
-#[test]
-fn two_channels_echo_at_once() {
-    let fake = start_fake();
-    fake.set_vms(vec![vm("test-vm", 103)]);
-    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
-        .expect("the bridge opens");
-    let sockets = bridge.channel_sockets();
-    let first = take(&sockets);
-    let second = take(&sockets);
-    std::thread::scope(|scope| {
-        let handle = scope.spawn(move || {
-            let mut stream = second;
-            stream.write_all(b"second").expect("the write");
-            assert_eq!(read_until(&mut stream, 6).as_slice(), b"second");
-        });
-        let mut stream = first;
-        stream.write_all(b"first!").expect("the write");
-        assert_eq!(read_until(&mut stream, 6).as_slice(), b"first!");
-        handle.join().expect("the second channel");
-    });
-}
-
 /// Five `take()` calls give a socket; the sixth gives None.
 #[test]
 fn five_sockets_then_none() {
@@ -147,45 +113,6 @@ fn server_end_gives_none_and_reads_the_end() {
     assert_eq!(stream.read(&mut [0u8; 16]).expect("the end within five seconds"), 0);
     assert!(sockets.take().is_none(), "no socket after the end");
     assert_eq!(bridge.error(), None);
-}
-
-/// `DataMode::Refuse`: the taken socket reads its end (0 bytes) and
-/// `error()` gives the error.
-#[test]
-fn refused_channel_reads_its_end_and_keeps_the_error() {
-    let fake = start_fake();
-    fake.set_vms(vec![vm("test-vm", 103)]);
-    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
-        .expect("the bridge opens");
-    fake.set_data(DataMode::Refuse);
-    let sockets = bridge.channel_sockets();
-    let mut stream = take(&sockets);
-    assert_eq!(stream.read(&mut [0u8; 16]).expect("the end"), 0);
-    assert_eq!(bridge.error(), Some(ApiError::Refused));
-}
-
-/// Bytes written right after `take()`, then the bridge dropped at once:
-/// with `DataMode::Record { delay: 0 }` all bytes reach `fake.recorded()`.
-#[test]
-fn bytes_right_before_drop_arrive() {
-    let fake = start_fake();
-    fake.set_vms(vec![vm("test-vm", 103)]);
-    fake.set_data(DataMode::Record { delay: Duration::ZERO });
-    let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
-        .expect("the bridge opens");
-    let sockets = bridge.channel_sockets();
-    let mut stream = take(&sockets);
-    stream.write_all(b"x").expect("the write");
-    drop(stream);
-    drop(bridge);
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline {
-        if fake.recorded() == b"x" {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("the recorded bytes never arrived");
 }
 
 /// A dropped bridge closes everything it had, also the sockets nobody took,

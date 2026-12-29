@@ -1,13 +1,16 @@
 //! Bridge tests (story 2, tasks 2a and 2b) against the fake server;
 //! nothing here ever touches a real Incus server or the real config
-//! folder. The bridge exists on Unix only.
-#![cfg(unix)]
+//! folder. On Unix a client connects to the bridge's socket, on Windows
+//! it takes a ready one; what only Windows has is in `bridge_windows.rs`.
 
 mod fake_incus;
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
-use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
+#[cfg(windows)]
+use std::net::{TcpListener as Listener, TcpStream as Stream};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use fake_incus::{DataMode, FakeIncus, FakeVm};
@@ -49,17 +52,31 @@ fn server_for(fake: &FakeIncus) -> Server {
     Server::new(fake.dir.path(), &remote).expect("the server builds")
 }
 
-/// Connects to the bridge's socket; reads time out after five seconds.
-fn connect(bridge: &Bridge) -> UnixStream {
-    let stream = UnixStream::connect(bridge.socket_path()).expect("the bridge socket");
+/// One connection to the bridge; reads time out after five seconds.
+fn connect(bridge: &Bridge) -> Stream {
+    #[cfg(unix)]
+    let stream = Stream::connect(bridge.socket_path()).expect("the bridge socket");
+    #[cfg(windows)]
+    let stream = bridge.channel_sockets().take().expect("a ready socket");
     stream
         .set_read_timeout(Some(WAIT))
         .expect("the read timeout");
     stream
 }
 
+/// The private folder of the bridge; Windows has none.
+fn folder_of(bridge: &Bridge) -> Option<PathBuf> {
+    #[cfg(unix)]
+    return bridge.socket_path().parent().map(PathBuf::from);
+    #[cfg(windows)]
+    {
+        let _ = bridge;
+        None
+    }
+}
+
 /// Reads until `want` bytes arrived; a timeout or an early end fails.
-fn read_until(stream: &mut UnixStream, want: usize) -> Vec<u8> {
+fn read_until(stream: &mut Stream, want: usize) -> Vec<u8> {
     let mut got = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     while got.len() < want {
@@ -114,8 +131,10 @@ fn a_mebibyte_flows_both_ways_and_comes_back_the_same() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn the_folder_is_private() {
+    use std::os::unix::fs::PermissionsExt;
     let fake = start_fake();
     fake.set_vms(vec![vm("test-vm", 103)]);
     let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
@@ -179,6 +198,7 @@ fn a_stopped_vm_gives_stopped() {
     assert_eq!(error, ApiError::Stopped);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_folder_is_gone_after_the_bridge_is_dropped() {
     let fake = start_fake();
@@ -257,11 +277,9 @@ fn a_stuck_client_does_not_stop_the_drop() {
     fake.set_vms(vec![vm("test-vm", 103)]);
     let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
         .expect("the bridge opens");
-    let folder = bridge
-        .socket_path()
-        .parent()
-        .expect("the folder")
-        .to_path_buf();
+    let folder = folder_of(&bridge);
+    let folder_exists = || folder.as_ref().is_some_and(|folder| folder.exists());
+    assert_eq!(folder_exists(), cfg!(unix), "only Unix has a folder");
     let client = connect(&bridge);
     let started = Instant::now();
     drop(bridge);
@@ -270,11 +288,11 @@ fn a_stuck_client_does_not_stop_the_drop() {
         "the drop returns"
     );
     let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline && (fake.console_open() || folder.exists()) {
+    while Instant::now() < deadline && (fake.console_open() || folder_exists()) {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!fake.console_open(), "the console is let go");
-    assert!(!folder.exists(), "the folder is gone");
+    assert!(!folder_exists(), "the folder is gone");
     drop(client);
 }
 
@@ -323,10 +341,21 @@ fn input_arrives_while_pictures_wait() {
     fake.set_vms(vec![vm("test-vm", 103)]);
     let bridge = Bridge::open_console(server_for(&fake), "default", "test-vm")
         .expect("the bridge opens");
+    #[cfg(unix)]
     let folder = tempfile::tempdir().expect("temp dir");
-    let path = folder.path().join("machine");
-    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
-    fake.set_data(DataMode::Unix(path));
+    #[cfg(unix)]
+    let listener = {
+        let path = folder.path().join("machine");
+        let listener = Listener::bind(&path).expect("bind");
+        fake.set_data(DataMode::Unix(path));
+        listener
+    };
+    #[cfg(windows)]
+    let listener = {
+        let listener = Listener::bind("127.0.0.1:0").expect("bind");
+        fake.set_data(DataMode::Tcp(listener.local_addr().expect("the port").port()));
+        listener
+    };
     let mut client = connect(&bridge);
     client.write_all(b"hello").expect("the write");
     let (mut machine, _) = listener.accept().expect("the machine side");
