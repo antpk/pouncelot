@@ -1344,6 +1344,25 @@ impl WindowManager {
                     self.active_feed,
                     live,
                 );
+                // Task E: stamp the auto-control button state from the
+                // running config. The running list holds the enabled
+                // sources in order, so a feed number indexes it; the
+                // match is by name, like [`Self::toggle_auto_control`],
+                // so a stale table can never mislabel a row. A source
+                // that cannot take control gets no button at all.
+                let runtime = crate::live_apply::runtime_devices(&self.running_config);
+                let feeds = self.feed_table.feeds();
+                for section in &mut sections {
+                    for row in &mut section.rows {
+                        if let Some(number) = row.number {
+                            row.auto_control = feeds.get(number - 1).and_then(|feed| {
+                                runtime.iter().find(|device| device.name == feed.name)
+                            }).and_then(|device| {
+                                device.can_take_control().then_some(device.auto_control)
+                            });
+                        }
+                    }
+                }
                 // Last row: opens the settings panel on Sources.
                 sections.push(feed_menu::settings_section());
                 sections
@@ -1446,8 +1465,32 @@ impl WindowManager {
                 let selected = self.list_menu.selected();
                 self.pick_new_window_row(selected);
             }
+            ListAction::ToggleAutoControl => {
+                // Task E: the plain C key toggles the selected source's
+                // auto-control setting. The helper does nothing outside
+                // the feeds list or on a row without the button — the key
+                // is swallowed either way, like every other list key.
+                let selected = self.list_menu.selected();
+                self.toggle_auto_control_row(selected);
+            }
         }
         true
+    }
+
+    /// Task E: the row-index sibling of [`WindowManager::toggle_auto_control`]:
+    /// the feeds list reports display-order row indices; resolve the row
+    /// and toggle its source. Rows without the button — an app row, the
+    /// add-sources row, a source that cannot take control, an out-of-range
+    /// index — do nothing and leave the list open.
+    fn toggle_auto_control_row(&mut self, index: usize) {
+        if self.list_menu.open_kind() != Some(ListKind::Feeds) {
+            return;
+        }
+        // Act on the rows that are actually on screen.
+        self.refresh_list_sections();
+        if let Some(number) = feed_menu::resolve_auto_control(&self.list_sections_cache, index) {
+            self.toggle_auto_control(number);
+        }
     }
 
     /// Activate row `index` of the open list and close the list. An empty
@@ -3947,6 +3990,7 @@ impl WindowAppHandler {
             match click {
                 ListClick::Row(row) => self.wm.pick_list_row(row),
                 ListClick::NewWindow(row) => self.wm.pick_new_window_row(row),
+                ListClick::AutoControl(row) => self.wm.toggle_auto_control_row(row),
             }
             true
         } else if let Some(kind) = click_pos.and_then(|pos| bar_button_at(&self.wm.bar_hits, pos)) {

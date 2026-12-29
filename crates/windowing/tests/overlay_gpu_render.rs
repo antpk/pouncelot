@@ -267,6 +267,143 @@ fn top_bar_and_lists_reach_pixels() {
     assert_eq!(bright(&apps_open, 0, 80, 1300, 400), 0, "apps list must stay at the right end");
 }
 
+/// Task E: the auto-control toggle button in the sources list. Writes
+/// `auto-control-off.png`, `auto-control-on.png` and
+/// `auto-control-narrow.png` for visual review when `OVERLAY_SNAPSHOT_DIR`
+/// is set. The "on" state is a filled accent block, so it shows up as cyan
+/// pixels where the "off" state (an outline) has none.
+#[test]
+fn auto_control_button_reaches_pixels() {
+    let Some((device, queue)) = gpu() else {
+        eprintln!("no wgpu adapter — skipping auto-control button GPU render test");
+        return;
+    };
+    const W2: u32 = 1920;
+    const H2: u32 = 1080;
+    // The narrow window: 448 keeps the texture readback 256-byte aligned
+    // and the panel at its minimum readable width.
+    const WN: u32 = 448;
+
+    let mut overlay = Overlay::default();
+    overlay.set_bar_pinned(true);
+
+    let card = |name: &str| FeedInfo { name: name.to_string(), kind: FeedKind::Capture };
+    let long_name = "A capture card with an extremely long name that keeps going and going";
+    let feeds = [card(long_name), card("Short card"), card("Third card")];
+    let feeds2 = [card("First card"), card("Second card with a very long name too"), card("Third card")];
+    let status = [Availability::Up, Availability::Up, Availability::Up];
+
+    // The button column of a row: the rightmost 36x36 box at the row's
+    // right edge (row 0 spans y 152..200; rows are 48 tall with 2 gaps).
+    let row_y = |row: usize| (152 + row as u32 * 50, 200 + row as u32 * 50);
+    // Panel content x 20..560 at 1080p: the toggle owns x 518..554.
+    let btn_x = (518, 554);
+    // Feed 3 (row 2) is the active one: the selection stroke (the same
+    // cyan as the "on" fill) lands on row 2 only, so the assertions below
+    // use rows 0 and 1. Row 2 also shows that the toggle keeps its column
+    // on a row without the new-window button.
+    let cyan = |data: &[u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32| {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * w + x) * 4) as usize;
+                if data[i + 1] > 150 && data[i + 2] > 150 && data[i] < 100 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+
+    // Off everywhere: the outline button draws glyph strokes but no cyan.
+    let mut off_rows = feed_menu::feed_sections(&feeds, &status, &[], 2, None);
+    for section in &mut off_rows {
+        for row in &mut section.rows {
+            row.auto_control = Some(false);
+        }
+    }
+    let off = render_scene(&device, &queue, &overlay, Some((ListKind::Feeds, &off_rows)), W2, H2);
+
+    // Mixed: the first row on, the middle one off.
+    let mut on_rows = feed_menu::feed_sections(&feeds, &status, &[], 2, None);
+    for section in &mut on_rows {
+        for row in &mut section.rows {
+            row.auto_control = Some(false);
+        }
+    }
+    on_rows[0].rows[0].auto_control = Some(true);
+    let on = render_scene(&device, &queue, &overlay, Some((ListKind::Feeds, &on_rows)), W2, H2);
+
+    // Narrow window with the very long name on the active row: the label
+    // must be clipped before the buttons, the on/off states must still
+    // tell apart. The active row carries the selection stroke, so the
+    // narrow assertions below use rows 0 and 2 only (row 1 is the active
+    // one, its stroke would read as "on").
+    let mut narrow_rows = feed_menu::feed_sections(&feeds2, &status, &[], 1, None);
+    for section in &mut narrow_rows {
+        for row in &mut section.rows {
+            row.auto_control = Some(false);
+        }
+    }
+    narrow_rows[0].rows[0].auto_control = Some(true);
+    let narrow = render_scene(&device, &queue, &overlay, Some((ListKind::Feeds, &narrow_rows)), WN, H2);
+
+    if let Ok(dir) = std::env::var("OVERLAY_SNAPSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create snapshot dir");
+        write_png(&dir.join("auto-control-off.png"), &off, W2, H2);
+        write_png(&dir.join("auto-control-on.png"), &on, W2, H2);
+        write_png(&dir.join("auto-control-narrow.png"), &narrow, WN, H2);
+    }
+
+    // The off state never fills the button column with the accent (rows
+    // 0 and 1; row 2 carries the selection stroke, see above).
+    for row in 0..2 {
+        let (y0, y1) = row_y(row);
+        assert_eq!(
+            cyan(&off, W2, btn_x.0, y0, btn_x.1, y1),
+            0,
+            "the off button must not be filled with the accent (row {row})"
+        );
+    }
+    // The on state fills its button column; the off row keeps none.
+    let (y0, y1) = row_y(0);
+    assert!(
+        cyan(&on, W2, btn_x.0, y0, btn_x.1, y1) > 50,
+        "the on button is not filled with the accent"
+    );
+    let (y0, y1) = row_y(1);
+    assert_eq!(cyan(&on, W2, btn_x.0, y0, btn_x.1, y1), 0, "the off row must stay unfilled");
+    // The narrow panel keeps the list at the left end and still draws the
+    // on state; its button column sits at the narrow row's right edge.
+    // Narrow panel: content x 20..(WN-20); the toggle owns the last 42.
+    let narrow_btn = (WN - 62, WN - 26);
+    let (y0, y1) = row_y(0);
+    assert!(
+        cyan(&narrow, WN, narrow_btn.0 as u32, y0, narrow_btn.1 as u32, y1) > 50,
+        "the narrow window must draw the on button"
+    );
+    assert_eq!(
+        cyan(&narrow, WN, narrow_btn.0 as u32, row_y(2).0, narrow_btn.1 as u32, row_y(2).1),
+        0,
+        "the narrow off row must stay unfilled"
+    );
+    // Nothing of the list is drawn past its narrow right edge.
+    let bright = |data: &[u8], x0: u32, y0: u32, x1: u32, y1: u32| {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * WN + x) * 4) as usize;
+                if data[i] > 180 && data[i + 1] > 180 && data[i + 2] > 180 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    assert_eq!(bright(&narrow, 436, 80, WN, 500), 0, "the narrow list must stay within its panel");
+}
+
 /// While a network feed is not live (switching apps, connecting,
 /// reconnecting) the whole picture is dimmed under the status pill. Writes
 /// `not-live.png` (dim + spinner settled) and `connecting.png` (Connecting

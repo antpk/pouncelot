@@ -117,4 +117,53 @@ impl WindowManager {
         self.auto_wish = None;
         self.set_kvm_state(KvmState::Active);
     }
+
+    /// Task E: flip the `auto_control` setting of source `number` (the
+    /// 1-based feed number of the running list) in the window's in-memory
+    /// config — the feeds list's button and the `C` key are the only way
+    /// in.
+    ///
+    /// The flip lands in both configs: `running_config`, so the next pick
+    /// sees it, and `full_config`, so a later save writes it. Both lists
+    /// are matched by source name, never by index: the running list holds
+    /// only the enabled sources, so its feed numbers are not indices into
+    /// `full_config`, which also holds the disabled ones.
+    ///
+    /// The list rows are marked dirty so an open list redraws the button.
+    /// Nothing else happens here: no source-list apply, no restart, no
+    /// armed wish, no source switch — the setting takes effect on the next
+    /// pick. Saving to disk is a later task; it hangs off the single call
+    /// to [`Self::persist_auto_control_change`] below.
+    pub(crate) fn toggle_auto_control(&mut self, number: usize) {
+        if number == 0 || number > self.device_count {
+            return;
+        }
+        // The running list's feed number, as a source name: the match key
+        // for both configs below.
+        let Some(name) = self
+            .feed_table
+            .feeds()
+            .get(number - 1)
+            .map(|feed| feed.name.clone())
+        else {
+            return;
+        };
+        for devices in [&mut self.running_config.devices, &mut self.full_config.devices] {
+            if let Some(device) = devices.iter_mut().find(|device| device.name == name) {
+                device.auto_control = !device.auto_control;
+            }
+        }
+        // One place for the later save task (F): persisting the flip to
+        // disk hangs off here, once, after both configs carry it.
+        self.persist_auto_control_change();
+        // An open list redraws its buttons from the config.
+        self.list_sections_dirty = true;
+    }
+
+    /// Task E placeholder for the later save task (F): write the flipped
+    /// setting to disk. Until then the flip lives in memory only — a
+    /// restart loses it, by design.
+    fn persist_auto_control_change(&self) {
+        // Intentionally empty: saving to disk is task F.
+    }
 }

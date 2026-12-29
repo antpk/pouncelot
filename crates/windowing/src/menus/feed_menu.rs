@@ -460,6 +460,11 @@ pub enum ListAction {
     /// Open the selected row's source in a new Pouncelot window
     /// (ticket 11): Shift+Enter, or the row's "open in new window" button.
     PickNewWindow,
+    /// Toggle the selected source's auto-control setting (task E): the
+    /// plain `C` key while the feeds list is open. Only the feeds list
+    /// claims the key; whether the selected row offers the toggle is
+    /// decided by the window, which knows the rows.
+    ToggleAutoControl,
 }
 
 /// What asking for list `kind` does, whether by hotkey or by clicking its
@@ -500,6 +505,15 @@ pub fn route_key(
         Some(KeyCode::ArrowDown) => ListAction::Move(1),
         Some(KeyCode::Enter | KeyCode::NumpadEnter) if mods.shift_key() => ListAction::PickNewWindow,
         Some(KeyCode::Enter | KeyCode::NumpadEnter) => ListAction::Pick,
+        // Task E: a plain C (no modifiers) toggles the selected source's
+        // auto-control setting. Only the feeds list offers the toggle; the
+        // window checks whether the selected row has the button.
+        Some(KeyCode::KeyC)
+            if open == Some(ListKind::Feeds)
+                && !mods.shift_key()
+                && !mods.control_key()
+                && !mods.alt_key()
+                && !mods.logo_key() => ListAction::ToggleAutoControl,
         _ => ListAction::Swallow,
     }
 }
@@ -517,6 +531,10 @@ pub struct ListRow {
     /// The capture card is held by another Pouncelot copy (ticket 10): the
     /// label carries an "in another window" suffix and the dot is grey.
     pub claimed: bool,
+    /// Auto-control toggle button (task E): `None` — the row does not
+    /// offer it (an app row, the add-sources row, or a source that cannot
+    /// take control); `Some(on)` — the button shows, in state `on`.
+    pub auto_control: Option<bool>,
 }
 
 /// A group of rows with an optional heading.
@@ -561,6 +579,9 @@ pub fn feed_sections(
             }),
             active: is_active,
             claimed: claimed_row,
+            // Task E: the window stamps the button state from the running
+            // config (see `WindowManager::list_sections`).
+            auto_control: None,
         };
         match feed.kind {
             FeedKind::Capture => capture.push(row),
@@ -596,6 +617,7 @@ pub fn app_sections(apps: &AppMenuState) -> Vec<ListSection> {
                 dot: active.then_some(Availability::Up),
                 active,
                 claimed: false,
+                auto_control: None,
             }
         })
         .collect();
@@ -623,6 +645,8 @@ pub enum Pick {
 pub enum ListClick {
     Row(usize),
     NewWindow(usize),
+    /// The row's auto-control toggle button was pressed (task E).
+    AutoControl(usize),
 }
 
 /// Whether a row offers "open in a new window" (ticket 11): a source row
@@ -635,8 +659,32 @@ pub fn row_allows_new_window(row: &ListRow) -> bool {
 /// The "open in new window" button rect at a row's right edge, or `None`
 /// when the row does not offer it. Shared by painting and hit testing so
 /// the drawn glyph and the clickable area cannot drift apart.
+///
+/// Task E: when the row also has the auto-control button, that button owns
+/// the rightmost column and this one sits to its left; alone it keeps the
+/// right edge.
 pub(crate) fn new_window_button_rect(row: &ListRow, rect: Rect, s: f32) -> Option<Rect> {
     if !row_allows_new_window(row) {
+        return None;
+    }
+    let size = 36.0 * s;
+    let margin = 6.0 * s;
+    let right = match auto_control_button_rect(row, rect, s) {
+        Some(auto) => auto.left() - margin,
+        None => rect.right(),
+    };
+    Some(Rect::from_min_size(
+        Pos2::new(right - size - margin, rect.center().y - size / 2.0),
+        Vec2::splat(size),
+    ))
+}
+
+/// The auto-control toggle button rect of a row (task E), or `None` when
+/// the row does not offer it. The button owns the row's rightmost column,
+/// so its x is the same whether or not the row also has the "open in new
+/// window" button. Shared by painting, hit testing and the hover text.
+pub(crate) fn auto_control_button_rect(row: &ListRow, rect: Rect, s: f32) -> Option<Rect> {
+    if row.auto_control.is_none() {
         return None;
     }
     let size = 36.0 * s;
@@ -661,6 +709,7 @@ pub fn settings_section() -> ListSection {
             dot: None,
             active: false,
             claimed: false,
+            auto_control: None,
         }],
     }
 }
@@ -694,6 +743,15 @@ pub fn resolve_new_window_pick(
         ListKind::Feeds if row_allows_new_window(row) => row.number.map(Pick::NewWindow),
         _ => None,
     }
+}
+
+/// Resolve row `index` of the feeds list as "toggle auto-control" (task
+/// E). `None` when the row does not exist or does not offer the toggle:
+/// an app row, the add-sources row, or a source that cannot take control.
+/// Attempting it there does nothing.
+pub fn resolve_auto_control(sections: &[ListSection], index: usize) -> Option<usize> {
+    let row = sections.iter().flat_map(|s| s.rows.iter()).nth(index)?;
+    row.auto_control.is_some().then_some(row.number).flatten()
 }
 
 fn row_count(sections: &[ListSection]) -> usize {
@@ -904,25 +962,41 @@ pub fn render_list(
                                         Sense::click(),
                                     );
                                     paint_row(ui.painter(), row, rect, s, index == selected, response.hovered());
+                                    // Task E: the toggle button carries its
+                                    // own hover text, over the button only;
+                                    // the row around it stays tooltip-free.
+                                    if let Some(btn) = auto_control_button_rect(row, rect, s) {
+                                        let hover = ui.interact(
+                                            btn,
+                                            ui.scope_id().with(("auto-control-hover", index)),
+                                            Sense::hover(),
+                                        );
+                                        hover.on_hover_text(match row.auto_control {
+                                            Some(true) => "Auto-control on — picking this source starts control (C toggles)",
+                                            _ => "Auto-control off — mark this source to take control when picked (C toggles)",
+                                        });
+                                    }
                                     if index == selected && scroll_to_selected {
                                         ui.scroll_to_rect(rect, None);
                                     }
                                     if response.clicked() {
-                                        // The button is part of the row's click
-                                        // rect; a click inside it opens a new
-                                        // window instead of switching feed.
-                                        let on_button = new_window_button_rect(row, rect, s).is_some_and(
-                                            |btn| {
-                                                response
-                                                    .interact_pointer_pos()
-                                                    .is_some_and(|pos| btn.contains(pos))
+                                        // The buttons are part of the row's
+                                        // click rect; a click inside one
+                                        // presses that button instead of
+                                        // switching feed (ticket 11, task E).
+                                        let pos = response.interact_pointer_pos();
+                                        let in_btn = |btn: Option<Rect>| {
+                                            btn.is_some_and(|b| pos.is_some_and(|p| b.contains(p)))
+                                        };
+                                        clicked = Some(
+                                            if in_btn(auto_control_button_rect(row, rect, s)) {
+                                                ListClick::AutoControl(index)
+                                            } else if in_btn(new_window_button_rect(row, rect, s)) {
+                                                ListClick::NewWindow(index)
+                                            } else {
+                                                ListClick::Row(index)
                                             },
                                         );
-                                        clicked = Some(if on_button {
-                                            ListClick::NewWindow(index)
-                                        } else {
-                                            ListClick::Row(index)
-                                        });
                                     }
                                     index += 1;
                                 }
@@ -931,14 +1005,44 @@ pub fn render_list(
                     if hint_h > 0.0 {
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::new(width, hint_h), Sense::hover());
+                        // Task E: the C hint sits at the right end of the
+                        // same row, and only when at least one row offers
+                        // the toggle. The two hints each keep half the row
+                        // so they never overlap, in a narrow window too.
+                        let c_hint = sections
+                            .iter()
+                            .flat_map(|sec| sec.rows.iter())
+                            .any(|row| row.auto_control.is_some());
+                        let enter_rect = if c_hint {
+                            Rect::from_min_max(rect.min, Pos2::new(rect.center().x, rect.max.y))
+                        } else {
+                            rect
+                        };
                         paint_label(
                             ui.painter(),
                             "Enter: pounce (switch source)",
                             18.0 * s,
                             overlay::OVERLAY_TEXT_DIM,
                             rect.left() + 12.0 * s,
-                            rect,
+                            enter_rect,
                         );
+                        if c_hint {
+                            let galley = overlay::layout_truncated(
+                                ui.painter().ctx(),
+                                "C: take control on pick",
+                                FontId::proportional(18.0 * s),
+                                overlay::OVERLAY_TEXT_DIM,
+                                width / 2.0,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(
+                                    rect.right() - 12.0 * s - galley.size().x,
+                                    rect.center().y - galley.size().y / 2.0,
+                                ),
+                                galley,
+                                overlay::OVERLAY_TEXT_DIM,
+                            );
+                        }
                     }
                 });
         });
@@ -1012,13 +1116,26 @@ fn paint_row(p: &egui::Painter, row: &ListRow, rect: Rect, s: f32, selected: boo
     x += 2.0 * dot_radius + 14.0 * s;
     let color = if row.active { Color32::WHITE } else { overlay::OVERLAY_TEXT };
     // Ticket 11: the label stops before the "open in new window" button.
-    let label_rect = match new_window_button_rect(row, rect, s) {
-        Some(btn) => Rect::from_min_max(rect.min, Pos2::new((btn.left() - 8.0 * s).max(x), rect.max.y)),
+    // Task E: it stops before whichever button sits furthest left, so a
+    // long name never runs under either button, in a narrow window too.
+    let label_rect = match [
+        new_window_button_rect(row, rect, s),
+        auto_control_button_rect(row, rect, s),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|btn| btn.left())
+    .reduce(f32::min)
+    {
+        Some(left) => Rect::from_min_max(rect.min, Pos2::new((left - 8.0 * s).max(x), rect.max.y)),
         None => rect,
     };
     paint_label(p, &row.label, 24.0 * s, color, x, label_rect);
     if let Some(btn) = new_window_button_rect(row, rect, s) {
         paint_new_window_glyph(p, btn, color, s);
+    }
+    if let Some(btn) = auto_control_button_rect(row, rect, s) {
+        paint_auto_control_glyph(p, btn, row.auto_control == Some(true), s);
     }
 }
 
@@ -1036,6 +1153,53 @@ fn paint_new_window_glyph(p: &egui::Painter, btn: Rect, color: Color32, s: f32) 
     let second = Rect::from_center_size(Pos2::new(c.x + off / 2.0, c.y + off / 2.0), Vec2::splat(d));
     p.rect_stroke(first, CornerRadius::same(2), stroke, StrokeKind::Inside);
     p.rect_stroke(second, CornerRadius::same(2), stroke, StrokeKind::Inside);
+}
+
+/// Paint the auto-control toggle (task E): a keyboard with a mouse beside
+/// it, centred in `btn`. Off: an outlined button with the glyph in the
+/// row's label colour, like the new-window button. On: the button is
+/// filled with the selection accent and the glyph in the panel colour — a
+/// filled block, clearly different from off, not only a shade of the icon.
+/// Drawn with the painter: no image files, no new packages.
+fn paint_auto_control_glyph(p: &egui::Painter, btn: Rect, on: bool, s: f32) {
+    let radius = CornerRadius::same((8.0 * s) as u8);
+    let glyph = if on {
+        p.rect_filled(btn, radius, ROW_SELECTED_STROKE);
+        overlay::LIST_PANEL_FILL
+    } else {
+        p.rect_stroke(
+            btn,
+            radius,
+            Stroke::new(1.5 * s, overlay::OVERLAY_TEXT_DIM),
+            StrokeKind::Inside,
+        );
+        overlay::OVERLAY_TEXT
+    };
+    let c = btn.center();
+    let stroke = Stroke::new(1.8 * s, glyph);
+    // Keyboard: a wide rounded rectangle with two rows of key lines.
+    let kb = Rect::from_center_size(Pos2::new(c.x - 5.0 * s, c.y), Vec2::new(16.0 * s, 13.0 * s));
+    p.rect_stroke(kb, CornerRadius::same((2.5 * s) as u8), stroke, StrokeKind::Inside);
+    for dy in [4.5 * s, 8.5 * s] {
+        p.line_segment(
+            [
+                Pos2::new(kb.left() + 3.0 * s, kb.top() + dy),
+                Pos2::new(kb.right() - 3.0 * s, kb.top() + dy),
+            ],
+            Stroke::new(1.6 * s, glyph),
+        );
+    }
+    // Mouse: a small rounded rectangle beside the keyboard, split into its
+    // two buttons at the top.
+    let mouse = Rect::from_center_size(Pos2::new(c.x + 9.5 * s, c.y), Vec2::new(7.0 * s, 13.0 * s));
+    p.rect_stroke(mouse, CornerRadius::same((3.5 * s) as u8), stroke, StrokeKind::Inside);
+    p.line_segment(
+        [
+            Pos2::new(mouse.center().x, mouse.top() + 1.5 * s),
+            Pos2::new(mouse.center().x, mouse.top() + 6.0 * s),
+        ],
+        Stroke::new(1.6 * s, glyph),
+    );
 }
 
 /// One line of text, vertically centred in `row`, starting at `x` and
@@ -1833,5 +1997,121 @@ mod tests {
         menu.open(ListKind::Feeds, &sections);
         let on_label = Pos2::new(120.0, first_row_y);
         assert_eq!(click_at(&mut menu, &sections, on_label), Some(ListClick::Row(0)));
+    }
+
+    // ---- Task E: the auto-control toggle in the sources list ----
+
+    #[test]
+    fn plain_c_toggles_auto_control_only_in_the_feeds_list() {
+        let none = ModifiersState::default();
+        // A plain C in the feeds list claims the key.
+        assert_eq!(
+            route_key(Some(KeyCode::KeyC), none, &keys(), false, false, Some(ListKind::Feeds)),
+            ListAction::ToggleAutoControl
+        );
+        // Not on the apps list, and not with no list open at all.
+        assert_eq!(
+            route_key(Some(KeyCode::KeyC), none, &keys(), false, false, Some(ListKind::Apps)),
+            ListAction::Swallow
+        );
+        assert_eq!(
+            route_key(Some(KeyCode::KeyC), none, &keys(), false, false, None),
+            ListAction::NotHandled
+        );
+        // Every modifier turns it into a swallowed key (copy, paste, ...).
+        let mods_all = [
+            ModifiersState::new(true, false, false, false),
+            ModifiersState::new(false, true, false, false),
+            ModifiersState::new(false, false, true, false),
+            ModifiersState::new(false, false, false, true),
+        ];
+        for mods in mods_all {
+            assert_eq!(
+                route_key(Some(KeyCode::KeyC), mods, &keys(), false, false, Some(ListKind::Feeds)),
+                ListAction::Swallow,
+                "modifiers {mods:?} must not toggle"
+            );
+        }
+    }
+
+    #[test]
+    fn the_auto_control_button_owns_a_stable_rightmost_column() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(524.0, 48.0));
+        let s = 1.0;
+        let mk = |auto: Option<bool>, number: Option<usize>, active: bool| ListRow {
+            number,
+            label: "X".to_string(),
+            dot: None,
+            active,
+            claimed: false,
+            auto_control: auto,
+        };
+        // A row with both buttons and an active row with only the toggle:
+        // the toggle sits at the same x in both.
+        let both = mk(Some(false), Some(2), false);
+        let only = mk(Some(true), Some(1), true);
+        let both_btn = auto_control_button_rect(&both, rect, s).expect("button on both-button row");
+        let only_btn = auto_control_button_rect(&only, rect, s).expect("button on auto-only row");
+        assert_eq!(both_btn, only_btn);
+        assert!(only_btn.right() <= rect.right());
+        // The new-window button sits to the left of the toggle when both
+        // are present, and keeps the right edge alone.
+        let nw = new_window_button_rect(&both, rect, s).expect("button");
+        assert!(nw.right() < both_btn.left());
+        let plain = mk(None, Some(1), false);
+        assert!(auto_control_button_rect(&plain, rect, s).is_none());
+        let nw_plain = new_window_button_rect(&plain, rect, s).expect("button");
+        assert_eq!(nw_plain.right(), rect.right() - 6.0 * s);
+    }
+
+    #[test]
+    fn resolve_auto_control_only_offers_rows_with_the_button() {
+        let feeds = [card("A"), card("B")];
+        let mut sections = feed_sections(&feeds, &[], &[], 99, None);
+        // Stamp the button like the window does: B offers it, off.
+        sections[0].rows[1].auto_control = Some(false);
+        sections.push(settings_section());
+        assert_eq!(resolve_auto_control(&sections, 0), None); // A: no button
+        assert_eq!(resolve_auto_control(&sections, 1), Some(2)); // B: feed 2
+        assert_eq!(resolve_auto_control(&sections, 2), None); // add-sources
+        assert_eq!(resolve_auto_control(&sections, 9), None); // out of range
+        // The apps list never offers it.
+        let apps = app_sections(&apps(&["Desktop"], "Desktop"));
+        assert_eq!(resolve_auto_control(&apps, 0), None);
+    }
+
+    #[test]
+    fn click_on_the_auto_control_button_toggles_it_and_does_not_pick() {
+        // No active row (index 99), no claims: every row is a feed row; the
+        // first offers the toggle.
+        let mut sections = feed_sections(&[card("A"), card("B")], &[], &[], 99, None);
+        sections[0].rows[0].auto_control = Some(false);
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &sections);
+        // Same geometry as the new-window test: rows span x 20..560; the
+        // toggle owns the rightmost column (x 518..554 at scale 1).
+        let first_row_y = 70.0 + 8.0 + 32.0 + 2.0 + 38.0 + 2.0 + 24.0;
+        let on_button = Pos2::new(540.0, first_row_y);
+        assert_eq!(click_at(&mut menu, &sections, on_button), Some(ListClick::AutoControl(0)));
+        // The label still switches the feed.
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &sections);
+        let on_label = Pos2::new(120.0, first_row_y);
+        assert_eq!(click_at(&mut menu, &sections, on_label), Some(ListClick::Row(0)));
+    }
+
+    #[test]
+    fn the_c_hint_shows_only_when_a_row_offers_the_toggle() {
+        let mut sections = feed_sections(&[card("A"), card("B")], &[], &[], 99, None);
+        let plain = list_texts(ListKind::Feeds, &sections);
+        assert!(!plain.contains("C: take control"), "texts: {plain}");
+        sections[0].rows[0].auto_control = Some(false);
+        let with_button = list_texts(ListKind::Feeds, &sections);
+        assert!(
+            with_button.contains("C: take control on pick"),
+            "texts: {with_button}"
+        );
+        // The Enter hint stays next to it.
+        assert!(with_button.contains("Enter: pounce (switch source)"));
     }
 }

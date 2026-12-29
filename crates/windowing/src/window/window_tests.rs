@@ -6290,6 +6290,122 @@ fn number_keys_and_list_rows_send_a_pick_feed() {
 }
 
 // ============================================================
+// Task E: the auto-control toggle — the list button and the C key.
+// ============================================================
+
+/// A window with control off, focus on, both sources able to take control
+/// (each has its serial KVM) and only feed 1 marked for auto-control.
+/// Feeds are set, so the list has rows and feed numbers resolve.
+fn wm_two_control_sources() -> (WindowManager, RecordingSink) {
+    use crate::feed_menu::{FeedInfo, FeedKind};
+    let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    let mut cfg = two_source_config();
+    for (i, dev) in cfg.devices.iter_mut().enumerate() {
+        dev.kvm = Some(pouncelot_config::KvmConfig {
+            enabled: true,
+            serial_port: Some(format!("/dev/ttyUSB{i}")),
+            ..pouncelot_config::KvmConfig::default()
+        });
+    }
+    cfg.devices[0].auto_control = true; // feed 1 (A) is marked; feed 2 (B) is not
+    wm.set_app_config(cfg);
+    wm.focused = true;
+    let feeds = ["A", "B"]
+        .iter()
+        .map(|n| FeedInfo {
+            name: n.to_string(),
+            kind: FeedKind::Capture,
+        })
+        .collect();
+    let (tx, rx) = crossbeam::channel::unbounded();
+    wm.set_feeds(feeds, tx, rx);
+    (wm, sink)
+}
+
+#[test]
+fn toggle_auto_control_flips_both_configs_and_marks_the_list_dirty() {
+    let (mut wm, _sink) = wm_two_control_sources();
+    // Feed 1 (A) starts marked, feed 2 (B) does not.
+    assert!(wm.running_config.devices[0].auto_control);
+    assert!(!wm.running_config.devices[1].auto_control);
+    wm.toggle_auto_control(1); // A: on -> off
+    assert!(!wm.running_config.devices[0].auto_control);
+    assert!(!wm.full_config.devices[0].auto_control, "the save config carries the flip");
+    wm.toggle_auto_control(2); // B: off -> on
+    assert!(wm.running_config.devices[1].auto_control);
+    assert!(wm.full_config.devices[1].auto_control, "the save config carries the flip");
+    assert!(wm.list_sections_dirty, "the list redraws its buttons");
+    // Zero and out-of-range numbers change nothing.
+    wm.toggle_auto_control(0);
+    wm.toggle_auto_control(99);
+    assert!(!wm.running_config.devices[0].auto_control);
+    assert!(wm.running_config.devices[1].auto_control);
+}
+
+#[test]
+fn the_c_key_toggles_the_selected_row_and_the_next_pick_arms_the_wish() {
+    use crate::feed_menu::{ListAction, ListKind};
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+    assert_eq!(wm.list_menu.open_kind(), Some(ListKind::Feeds));
+    // Row 2 is B, unmarked: it shows the button, off.
+    wm.apply_list_action(ListAction::Move(1));
+    assert_eq!(wm.list_menu.selected(), 1);
+    // The plain C toggles the selected row.
+    wm.apply_list_action(ListAction::ToggleAutoControl);
+    assert!(wm.running_config.devices[1].auto_control, "C flipped B in memory");
+    assert!(wm.full_config.devices[1].auto_control, "C flipped B for the save");
+    assert!(wm.running_config.devices[0].auto_control, "A kept its mark");
+    // The toggle does not pick and does not close the list.
+    assert_eq!(wm.list_menu.open_kind(), Some(ListKind::Feeds));
+    assert_eq!(wm.active_feed(), 0, "the toggle switched no source");
+    assert!(wm.auto_wish.is_none(), "the toggle armed no wish");
+    // The next pick sees the flip: picking B arms the wish.
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some(), "the toggled source arms on the next pick");
+}
+
+#[test]
+fn the_c_key_does_nothing_on_a_row_without_the_button() {
+    use crate::feed_menu::{ListAction, ListKind};
+    // B is watch-only (no input path): no button, and C does nothing.
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.running_config.devices[1].kvm = None;
+    wm.full_config.devices[1].kvm = None;
+    wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+    wm.apply_list_action(ListAction::Move(1));
+    wm.apply_list_action(ListAction::ToggleAutoControl);
+    assert!(!wm.running_config.devices[1].auto_control, "watch-only: C does nothing");
+    assert_eq!(wm.list_menu.open_kind(), Some(ListKind::Feeds), "the list stays open");
+    // Row 1 (A, marked and controllable) still toggles.
+    wm.apply_list_action(ListAction::Move(-1));
+    wm.apply_list_action(ListAction::ToggleAutoControl);
+    assert!(!wm.running_config.devices[0].auto_control, "A toggles off");
+}
+
+#[test]
+fn the_list_button_click_toggles_the_row_source() {
+    use crate::feed_menu::{ListAction, ListClick, ListKind};
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+    let mut app = WindowAppHandler::new(wm);
+    // The button of row 2 (B, display order index 1).
+    app.handle_list_click(Some(ListClick::AutoControl(1)), None);
+    assert!(app.wm.running_config.devices[1].auto_control, "the button flipped B");
+    assert!(app.wm.full_config.devices[1].auto_control);
+    assert_eq!(app.wm.list_menu.open_kind(), Some(ListKind::Feeds), "the list stays open");
+    assert_eq!(app.wm.active_feed(), 0, "the button switched no source");
+    // An out-of-range row does nothing.
+    app.handle_list_click(Some(ListClick::AutoControl(9)), None);
+    assert!(
+        app.wm.running_config.devices[1].auto_control,
+        "an out-of-range row does nothing"
+    );
+}
+
+// ============================================================
 // Task D2: cancelling the wish — other actions stop auto-control.
 // ============================================================
 
