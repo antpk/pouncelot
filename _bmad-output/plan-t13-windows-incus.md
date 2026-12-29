@@ -3,7 +3,7 @@ title: 'T13: Incus virtual machines from Windows'
 type: feature
 ticket: '6.3 (epic-windows-app tickets 5 and 6)'
 created: '2026-12-29'
-status: draft
+status: approved
 baseline_revision: '9264ed5'
 route: full
 route_source: pinned
@@ -19,7 +19,7 @@ context:
   - 'AGENTS.md'
 ---
 
-Part 1 (the experiment, ticket 5) is done; part 2 (the bridge, ticket 6) waits for the owner.
+Part 1 (the experiment, ticket 5) is done. **The owner approved part 2 (the bridge, ticket 6) on 2026-12-29**, built as recommended, with no listening socket as a second way. The owner checks the window on a Windows desktop before the merge.
 
 ## Intent
 
@@ -143,6 +143,16 @@ The pair's code needs a few direct Windows calls (`unsafe`): one file, reviewed 
 | C8 | The source ends while SPICE is just asking for a channel | No socket after the end began; nothing left over |
 | C9 | SPICE asks after the server ended the console | No socket; `Bridge::error()` stays empty (O7) |
 | L1 | Linux, macOS | Same socket path, same tests, unchanged |
+
+## Decisions for part 2
+
+- **One file for the `unsafe` Windows calls:** `incus_client/src/socket_pair.rs`, `#[cfg(windows)]`. Only two are needed: `setsockopt(SO_EXCLUSIVEADDRUSE)` and `WSAPoll`. Each says why it is sound. Everything else through `socket2` and `std`, whose sockets close themselves once on every early return.
+- **Shape:** `make_pairs(count, limit) -> io::Result<Vec<SocketPair>>`, `SocketPair { ours, theirs }`, both `std::net::TcpStream`, blocking mode, `TCP_NODELAY`. One deadline for all pairs. Inside: `bind_exclusive()`, `call_each_other()`, `check()`.
+- **The check:** `peer_addr` on both ends, then 16 random bytes from `ring::rand::SystemRandom` each way. Its own limit: 300 ms for the whole check, not for each read, so a partner that is silent or sends one byte at a time cannot hold it up.
+- **Message when no pairs can be made (S4):** chosen in B5; plain language, says that Pouncelot tries again.
+- **Tests:** the pair's tests are Windows only and run in a Windows 11 VM with `scripts/test-windows.sh`. GitHub runs the Linux tests and only builds for Windows; the final report lists which is which.
+- **The foreign-program test** has a control: the same second program against a socket bound to 127.0.0.1 only must succeed in binding the port. Otherwise the test proves nothing. It binds and connects, and never listens, so that Windows Firewall has nothing to ask.
+- **Order:** B1a pair and check (S1, S3, S4, S6), B1b foreign program (S2, S5), B2, B3, B3b, B4, B5, B6.
 
 ## Reviews of the recommendation
 
