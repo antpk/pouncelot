@@ -2297,6 +2297,12 @@ impl WindowManager {
             self.hold_gesture.cancel();
             self.restart_frame_rate(Instant::now());
         }
+        // The same name may now reach another computer: closing the settings
+        // must not take control of that one.
+        let endpoint = |list: &[pouncelot_config::ConfigDevice], index: usize| list.get(index).and_then(|d| d.endpoint_key());
+        if endpoint(old_rt, old_index) != endpoint(new_rt, new_active) {
+            self.panel_resume_kvm = false;
+        }
 
         // KVM: rebuild the target list around the new sources. A removed
         // target keeps its input path until released, so flush every removed

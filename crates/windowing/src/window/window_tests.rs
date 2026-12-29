@@ -3867,6 +3867,27 @@ fn live_source_removal_of_the_active_source_disarms_panel_resume() {
 }
 
 #[test]
+fn live_source_with_a_new_address_under_the_same_name_disarms_panel_resume() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    let at = |host: &str| {
+        let mut config = two_source_config();
+        config.devices[1].by_id = String::new();
+        config.devices[1].vnc = Some(pouncelot_config::VncConfig { host: host.into(), ..Default::default() });
+        config
+    };
+    wm.set_app_config(at("first"));
+    wm.set_device_names(vec!["A".into(), "B".into()]);
+    wm.active_feed = 1;
+    wm.panel_resume_kvm = true;
+
+    wm.apply_sources(&at("first").devices, &at("second").devices);
+
+    assert_eq!(wm.active_feed(), 1, "still the source called B");
+    assert!(!wm.panel_resume_kvm, "B is another computer now");
+}
+
+#[test]
 fn live_source_removal_of_all_clears_the_list() {
     let (mut wm, _sink) = wm_with_fake_sink();
     set_kvm(&mut wm, false);
