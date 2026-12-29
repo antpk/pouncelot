@@ -88,13 +88,38 @@ None: review `none` on the oneshot route.
 
 Status: built
 
+Summary: a new module connects a `PlaybackChannel`'s five signals
+(`playback-start`, `playback-data`, `playback-stop`, `notify::volume`,
+`notify::mute`) into an `Rc<RefCell<PlaybackSound>>` and reads volume and
+mute once at connect time; `playback-data` and the volume pointer are the
+crate's unsafe boundary, in this one file with the safety reasons written
+down.
+
+Files changed:
+- `crates/spice_client/src/playback_signals.rs` (new): `connect_playback`,
+  the `playback-data` trampoline, `copy_volume`, and the three tests.
+- `crates/spice_client/src/lib.rs`: declare the module with
+  `#[allow(unsafe_code)]`.
+- `_bmad-output/plan-t10-task-a2.md` (new): this plan.
+
+Review: none, no lenses launched.
+
+Verification performed:
 - `cargo test --locked -p spice_client --lib -- --test-threads=1` in the
   build image: 129 passed, 0 failed (126 before + 3 new). The 3 new tests
   were also run three times in a row: 3 passed each time.
 - `cargo clippy --locked -p spice_client --all-targets`: exit 0; no warnings
   in `playback_signals.rs` or `playback_sound.rs` (the repo-wide clippy
   backlog in other files is untouched).
+- The `#[allow(dead_code)]` in `playback_sound.rs` stays: removing it
+  produced a dead-code warning for `new`/`close`, which task A3 uses.
 - Committed locally on `feat/spice-sound`; not pushed.
+
+Residual risks: the `playback-data` trampoline's safety argument (the
+library keeps `data` valid for `size` bytes for the duration of the
+emission) is reasoned from spice-gtk 0.43's `channel-playback.c`, not
+exercised against a live server; a real-server end-to-end check belongs to
+the initiative's integration task.
 
 ## Verification
 
