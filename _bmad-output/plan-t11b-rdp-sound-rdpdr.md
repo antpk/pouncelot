@@ -1,0 +1,118 @@
+---
+title: 'T11b: RDP sound needs the device channel'
+type: bugfix
+ticket: ''
+created: '2026-12-29'
+status: ready-for-dev
+baseline_revision: '5f3540f'
+route: full
+route_source: pinned
+risk: medium
+review: thorough
+review_source: pinned
+lenses_ran: []
+review_loop_iteration: 0
+context:
+  - '_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md'
+  - 'AGENTS.md'
+  - '_bmad-output/plan-t11-rdp-sound.md'
+---
+
+<frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
+
+## Intent
+
+**Problem:** RDP sound is silent on a real Windows 11 machine. We announce `rdpsnd` but not `rdpdr`, and Windows sends nothing on the sound channel without it (item 5.12).
+
+**Approach:** With sound on, also announce `rdpdr` and answer its start, sharing nothing (owner, 2026-12-29). Say in the log how far the sound got. Success: the owner hears the Windows machine.
+
+## Boundaries & Constraints
+
+**Always:** only with sound on; with sound off every byte is as before T11. Nothing is ever shared: the device list is empty, every device request is refused, a test keeps it so. A broken or oversize message on `rdpdr` never ends the session or the picture, also during `reactivate`. No panic, no `.unwrap()` in production code, no state that grows. The client name is the neutral one the connection already sends. Log lines at most once per connection, nothing private in them.
+
+**Never:** drives, printers, ports, smart cards, clipboard, microphone, UDP, `drdynvc`; a new package; writing to the IronRDP project; `cargo fmt` over whole files; names or addresses of computers in committed text.
+
+</frozen-after-approval>
+
+## What Windows checks (read, not run)
+
+FreeRDP at 6484471, IronRDP at a0d1161, Microsoft Open Specifications as published on 2026-12-29.
+
+**Certain**
+1. [MS-RDPEA] Appendix A <1>: if `RDPDR` is not announced, Windows "will not issue any communication on the RDPSND channel". [MS-RDPEFS] Appendix A <1> says the same the other way round. T11 read only the second.
+2. FreeRDP switches device redirection on with sound (`client/common/cmdline.c`, "rdpsnd requires rdpdr to be registered"). IronRDP's own client attaches an empty `Rdpdr` with its sound channel.
+3. [MS-RDPEFS] start: server announce → client announce reply and client name, both at once (3.2.5.1.3, 3.2.5.1.4); server capability request → client capability response at once; server client ID confirm → the client may announce devices. The server repeats the announce after logon, which restarts the sequence.
+4. Not causes: Client Info flags (neither `NOAUDIOPLAYBACK` nor `REMOTECONSOLEAUDIO`, as FreeRDP's `/sound`); channel options (IronRDP sends none, FreeRDP `INITIALIZED|ENCRYPT_RDP`; [MS-RDPBCGR] 2.2.1.3.4.1 says the server ignores both); the quality mode message (IronRDP sends High for version 6 and up, as FreeRDP); training confirm (answered).
+
+**Guesses (only a real machine can show)**
+- Whether Windows 11 waits for the whole start or only for the announced name. We complete the whole start, so it does not matter.
+- The device list: FreeRDP sends none when it has no devices; IronRDP sends an empty one ("3.1.3 requires an initial device list"). We send the empty one.
+- Formats: we offer only 16-bit PCM from the server's list. Windows normally offers PCM; the new log line shows it if not.
+- Our format reply has flags `ALIVE` (FreeRDP adds `VOLUME`, which is optional) and the server's own version (FreeRDP sends 8).
+- Login: `ironrdp-connector` cannot take channel messages before the session is active (it decodes any frame as its own PDU). IronRDP's client uses the same connector with the same two channels, so Windows is taken not to send them that early. If login breaks off only with sound on, this is it.
+
+## I/O & Edge-Case Matrix
+
+| ID | Input | Expected |
+|----|-------|----------|
+| P1 | Server announce (version 1.13, client id) | Announce reply (1, min(13, server minor), same id), then client name: Unicode flag 1, code page 0, byte length with NUL, `pouncelot` in UTF-16LE |
+| P2 | Server capability request, with any capability sets | One capability response with the general set only (44 bytes, version 2) |
+| P3 | Client ID confirm | Device list announce with count 0 |
+| P4 | User logged on; device reply; printer data; unknown packet or component | No reply |
+| P5 | Device I/O request, any major function, known or not | One completion: same DeviceId and CompletionId, `0xC0000001`, then zeros: 5 bytes for create, write, lock; 4 for the rest |
+| P6 | Cut or empty message, request shorter than its header | No reply, no panic, no error |
+| P7 | A whole start repeated (after logon) | Answered again the same way |
+| S1 | Message over 64 KiB, or a broken chunk on `rdpdr` | Dropped, one warning, session goes on |
+| S2 | `rdpdr` message during `reactivate` | Answered by the channel; the activation sequence does not see it; the deadline still holds |
+| D1 | Sound on / off | Connect Initial names both `rdpsnd` and `rdpdr` / neither |
+| L1 | Login, formats, first sound, device channel start, device request | One info line each per connection (the device request a warning) |
+
+## Design Notes
+
+**Our own small channel, not `ironrdp-rdpdr` 0.10.0.** The library fits our pins, but it is about 4,500 lines of code besides tests, parses printer, port, smart card and drive messages from the server, asks to be compressed (sharing the picture's decompressor), returns an error for unexpected packets, and can share devices if a later change gives it some. Ours reads a 4-byte header and at most five numbers, holds no device type at all, adds no package, and cannot share anything. The cost: we own about 150 lines of protocol, checked byte for byte against the specification.
+
+**Stateless.** Each message gets its answer on its own; the only stored values are the client name, the server's minor version and "already logged" flags. No order is enforced, so an odd order cannot wedge it, and a hostile server gets one small answer per message.
+
+**The client ID** is echoed. The specification wants a random one only for server minor versions below 12 (older than Windows 10).
+
+**Extend, do not copy.** `add_sound` attaches both channels. The one `sound_channel: Option<u16>` becomes a small set of the two ids that `process_server_pdu` and `reactivation_step_read` both ask.
+
+## Code Map
+
+- `crates/rdp_client/src/devices.rs` (new) -- the channel: `SvcProcessor` + `SvcClientProcessor`, name `rdpdr`, `compression_condition` `Never`, `max_message_size` 64 KiB; declare in `lib.rs`. Replies as `SvcMessage::from(Vec<u8>)` (`ironrdp-svc` implements `SvcEncode` for `Vec<u8>`). Shape like `SoundChannel` in `sound.rs`.
+- Ids (little endian u16): component core `0x4472`; server announce `0x496E`, announce reply `0x4343` (same as client ID confirm), name `0x434E`, server capability `0x5350`, client capability `0x4350`, device list `0x4441`, device reply `0x6472`, I/O request `0x4952`, I/O completion `0x4943`, logged on `0x554C`.
+- Capability response: `numCapabilities` 1, pad 0; header type 1, length 44, version 2; osType 0, osVersion 0, major 1, minor, ioCode1 `0x3FFF`, ioCode2 0, extendedPDU `0x6` (display name, user logged on), extraFlags1 0, extraFlags2 0, special devices 0.
+- I/O request body after the header: DeviceId, FileId, CompletionId, MajorFunction, MinorFunction (u32 each). Create 0, write 4, lock `0x11`.
+- `crates/rdp_client/src/driver.rs` -- `add_sound` (~212, attach `DeviceChannel::new(connector.config.client_name.clone())`), `SoundFault`/`process_server_pdu` (~325-375), `ReactivateStep`/`reactivation_step_read` (~377-459), `Session::new` (~509, look up both ids), its tests; `driver_sound_tests.rs` (`connection_result` builds the channel set).
+- `crates/rdp_client/tests/sound_announce.rs` -- rows D1.
+- `crates/rdp_client/src/sound.rs` -- `choose_formats` and `wave` log lines, once per handler.
+- Logger: Linux shows only errors without `RUST_LOG` (`cli_interface/src/startup/log_setup.rs`); Windows and macOS apps log info to `pouncelot.log`.
+
+## Tasks & Acceptance
+
+**Execution** (one Qwen task each, tests first):
+- [ ] A1 `devices.rs`, `lib.rs` -- the channel and its start, P1-P4, P7 -- Windows needs it for sound
+- [ ] A2 `devices.rs` -- refusals and broken input, P5, P6 -- nothing is ever served
+- [ ] B `driver.rs`, `driver_sound_tests.rs`, `tests/sound_announce.rs` -- wire it in, S1, S2, D1
+- [ ] C `sound.rs`, `devices.rs`, `driver.rs` -- log lines, L1
+- [ ] D `README.md`, `docs/configuration.md`, `plan-t11-rdp-sound.md` -- one sentence: the channel is announced with nothing shared; short correction of finding 5 (the thread itself)
+
+**Acceptance Criteria:**
+- WHEN sound is on, the system shall announce `rdpsnd` and `rdpdr` and complete the `rdpdr` start with an empty device list.
+- WHEN the server asks anything about a device, the system shall answer with a failure and touch nothing on this computer.
+- WHEN sound is off, the system shall send what it sent before T11.
+
+## Implementation Notes
+
+- Investigation and plan by the thread itself; the protocol points were to be checked there anyway.
+- Plan approved by the brief from the planning thread, which carries the owner's decision; no open questions.
+
+## Plan Change Log
+
+## Review Triage Log
+
+## Verification
+
+The `ci-local` commands, `check-windows`, `check-macos` (all with the image `pouncelot-build-t8` from `make -n`), `scripts/check-source-kinds.sh`, `cargo check -p cli_interface --no-default-features`, the new tests many times in a row. On `main`: 2,177 passed, 57 ignored.
+
+Manual (owner): initiative 1.6, the RDP list.
