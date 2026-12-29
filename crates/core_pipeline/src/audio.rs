@@ -1346,6 +1346,33 @@ fn close_stream_and_deactivate(
     (had_stream, was_active)
 }
 
+/// Open one stream and install it — the shared end of
+/// [`AudioCaptureStream::start_on_device`] and [`AudioPlaybackStream::start`].
+///
+/// `open` builds the stream and plays it. The stream is marked active BEFORE
+/// that: its error callback can run as soon as it exists, and a device that
+/// fails at once must stay marked inactive, or nothing would ever restart
+/// it. When `open` fails the stream is inactive.
+fn open_stream_and_activate(
+    stream: &Mutex<Option<Box<dyn RunningStream>>>,
+    active: &Mutex<bool>,
+    open: impl FnOnce() -> Result<Box<dyn RunningStream>, AudioError>,
+) -> Result<(), AudioError> {
+    let set_active =
+        |value| *active.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+    set_active(true);
+    match open() {
+        Ok(opened) => {
+            *stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(opened);
+            Ok(())
+        }
+        Err(error) => {
+            set_active(false);
+            Err(error)
+        }
+    }
+}
+
 /// Every format a device offers becomes an `Offer` (rows F7 and F9):
 /// one list for [`choose_format`] to pick from. The ranges stay
 /// alongside, because the chosen config is built from the range the
@@ -1483,30 +1510,26 @@ impl AudioCaptureStream {
         // one list. DSD never reaches here: choose_format never offers
         // it, and the last arm guards whatever cpal may name later — an
         // error with clear text, never a panic.
-        let stream = with_pcm_type!(
-            offers[chosen.index].sample,
-            S => build_capture_stream::<S>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            other => {
-                error!(
-                    "[audio-capture {}] input sample format not supported: {other}",
-                    self.card_name
-                );
-                return Err(AudioError::NoCaptureDevice(format!(
-                    "Input sample format not supported: {other}"
-                )));
-            }
-        )?;
+        open_stream_and_activate(&self.stream, &self.active, || {
+            let stream = with_pcm_type!(
+                offers[chosen.index].sample,
+                S => build_capture_stream::<S>(
+                    &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+                ),
+                other => {
+                    error!(
+                        "[audio-capture {}] input sample format not supported: {other}",
+                        self.card_name
+                    );
+                    return Err(AudioError::NoCaptureDevice(format!(
+                        "Input sample format not supported: {other}"
+                    )));
+                }
+            )?;
 
-        stream.play().map_err(AudioError::PlayStreamError)?;
-
-        let mut s = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *s = Some(Box::new(stream));
-        {
-            let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            *a = true;
-        }
+            stream.play().map_err(AudioError::PlayStreamError)?;
+            Ok(Box::new(stream))
+        })?;
 
         info!(
             "[audio-capture {}] started: device={:?}, rate={}Hz, channels={}, sample_type={}",
@@ -1835,27 +1858,23 @@ impl AudioPlaybackStream {
         // choose_format can choose. DSD never reaches here: choose_format
         // never offers it, and the last arm guards whatever cpal may
         // name later — an error with clear text, never a panic.
-        let stream = with_pcm_type!(
-            offers[chosen.index].sample,
-            S => build_playback_stream::<S>(
-                &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-            ),
-            other => {
-                error!(
-                    "[audio-playback] output sample format not supported: {other}"
-                );
-                return Err(AudioError::NoPlaybackDevice);
-            }
-        )?;
+        open_stream_and_activate(&self.stream, &self.active, || {
+            let stream = with_pcm_type!(
+                offers[chosen.index].sample,
+                S => build_playback_stream::<S>(
+                    &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
+                ),
+                other => {
+                    error!(
+                        "[audio-playback] output sample format not supported: {other}"
+                    );
+                    return Err(AudioError::NoPlaybackDevice);
+                }
+            )?;
 
-        stream.play().map_err(AudioError::PlayStreamError)?;
-
-        let mut s = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *s = Some(Box::new(stream));
-        {
-            let mut a = self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            *a = true;
-        }
+            stream.play().map_err(AudioError::PlayStreamError)?;
+            Ok(Box::new(stream))
+        })?;
 
         info!(
             "[audio-playback] started: device={:?}, rate={}Hz, channels={}, sample_type={}",
@@ -2871,6 +2890,42 @@ mod tests {
             };
             (stream, dropped, pauses)
         }
+    }
+
+    /// A device that fails while its stream is being opened: the error
+    /// callback runs before the stream is installed. It must stay marked
+    /// inactive, or a restart would take it for a running stream.
+    #[test]
+    fn a_stream_that_fails_while_it_opens_is_not_active() {
+        let stream = Mutex::new(None);
+        let active = Arc::new(Mutex::new(false));
+        let handler = StreamErrorHandler::new("test".to_string(), Arc::clone(&active));
+
+        open_stream_and_activate(&stream, &active, || {
+            let (fake, _dropped, _pauses) = FakeStream::new();
+            handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+            Ok(Box::new(fake))
+        })
+        .expect("the stream was opened");
+
+        assert!(stream.lock().expect("stream lock").is_some());
+        assert!(!*active.lock().expect("active lock"));
+    }
+
+    /// The two ordinary ways: opened is active, not opened is inactive.
+    #[test]
+    fn only_an_opened_stream_is_active() {
+        let stream = Mutex::new(None);
+        let active = Mutex::new(false);
+        open_stream_and_activate(&stream, &active, || Err(AudioError::NoPlaybackDevice))
+            .expect_err("nothing was opened");
+        assert!(stream.lock().expect("stream lock").is_none());
+        assert!(!*active.lock().expect("active lock"));
+
+        open_stream_and_activate(&stream, &active, || Ok(Box::new(FakeStream::new().0)))
+            .expect("the stream was opened");
+        assert!(stream.lock().expect("stream lock").is_some());
+        assert!(*active.lock().expect("active lock"));
     }
 
     impl RunningStream for FakeStream {
