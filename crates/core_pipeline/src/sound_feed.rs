@@ -405,4 +405,83 @@ mod tests {
         feed.stop();
         assert_eq!(feed.ring_buffer().available(), 0);
     }
+
+    /// Plan T10 rows L1 and L2 (item 5.10, SPICE part): a source and a
+    /// player whose clocks differ, in made-up time. Every 10 ms the source
+    /// hands over its share and the player takes exactly 10 ms. The drift
+    /// here is 0.1 %, ten times what real clocks do, so that ten made-up
+    /// minutes show what an hour or more would.
+    struct Drift {
+        /// Frames the source handed over.
+        written: u64,
+        /// Frames of real sound the player got.
+        played: u64,
+        /// Frames of silence the player got because the ring was short.
+        gaps: u64,
+        /// Frames waiting in the ring after the last step.
+        waiting: u64,
+        /// The most that ever waited after a step.
+        most_waiting: u64,
+    }
+
+    /// `source_rate` frames per second of the source's clock, measured by
+    /// the player's clock, for `seconds` made-up seconds.
+    fn drift(source_rate: u64, seconds: u64) -> Drift {
+        const STEPS_PER_SECOND: u64 = 100;
+        const PLAYER_FRAMES: u64 = PLAYER_RATE as u64 / STEPS_PER_SECOND;
+
+        let feed = SoundFeed::new();
+        feed.start(player_format());
+        let ring = feed.ring_buffer();
+        let bytes = stereo_bytes(PLAYER_FRAMES as usize * 2);
+        let mut out = vec![0i16; PLAYER_FRAMES as usize * 2];
+        let mut run = Drift { written: 0, played: 0, gaps: 0, waiting: 0, most_waiting: 0 };
+        for step in 1..=seconds * STEPS_PER_SECOND {
+            // Whole frames so far, so that no fraction is ever lost.
+            let due = step * source_rate / STEPS_PER_SECOND;
+            let now = (due - run.written) as usize;
+            feed.write(&bytes[..now * 4]);
+            run.written = due;
+            let got = (ring.available() as u64 / 2).min(PLAYER_FRAMES);
+            ring.read(&mut out);
+            run.played += got;
+            run.gaps += PLAYER_FRAMES - got;
+            run.waiting = ring.available() as u64 / 2;
+            run.most_waiting = run.most_waiting.max(run.waiting);
+        }
+        run
+    }
+
+    /// Frames in `ms` milliseconds of the player's rate.
+    fn frames_of_ms(ms: u64) -> u64 {
+        PLAYER_RATE as u64 * ms / 1_000
+    }
+
+    /// Row L1: a fast source. The delay grows with the drift until the ring
+    /// is full (200 ms) and stays there; what does not fit is lost, oldest
+    /// first, and there is never a gap.
+    #[test]
+    fn a_fast_source_grows_the_delay_to_the_ring_size_and_then_loses() {
+        // After one minute the delay is the drift of one minute: 60 ms.
+        let early = drift(48_048, 60);
+        assert_eq!(early.waiting, frames_of_ms(60));
+        assert_eq!(early.written, early.played + early.waiting, "nothing is lost yet");
+
+        // Ten minutes drift 600 ms: more than the ring holds.
+        let run = drift(48_048, 600);
+        assert_eq!(run.most_waiting, frames_of_ms(190), "full ring less the last read");
+        assert_eq!(run.gaps, 0);
+        let lost = run.written - run.played - run.waiting;
+        assert_eq!(lost, frames_of_ms(600 - 190));
+    }
+
+    /// Row L2: a slow source. Nothing piles up; the player runs short and
+    /// gets silence for the missing part, and nothing is lost.
+    #[test]
+    fn a_slow_source_keeps_no_delay_and_leaves_gaps() {
+        let run = drift(47_952, 600);
+        assert_eq!(run.most_waiting, 0);
+        assert_eq!(run.written, run.played, "nothing is lost");
+        assert_eq!(run.gaps, frames_of_ms(600), "as much silence as the clock is behind");
+    }
 }

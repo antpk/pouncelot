@@ -19,8 +19,8 @@ use remote_input::{ConnectionGuard, InputSlot, PointerMode, RemoteInput};
 use tokio::sync::mpsc::Receiver;
 use spice_client_glib::prelude::{Cast, ChannelExt, SocketExt};
 use spice_client_glib::{
-    Channel, ChannelEvent, CursorChannel, DisplayChannel, InputsChannel, MainChannel, Session,
-    SessionMigration,
+    Channel, ChannelEvent, CursorChannel, DisplayChannel, InputsChannel, MainChannel,
+    PlaybackChannel, Session, SessionMigration,
 };
 
 use crate::events::{session_error, Context};
@@ -28,6 +28,8 @@ use crate::glib_thread::GlibThreadError;
 use crate::input::{Call, InputSide, InputState, Translator};
 use crate::pacing::Pace;
 use crate::picture::{Monitor, Rect};
+use crate::playback_signals::connect_playback;
+use crate::playback_sound::{PlaybackSound, SoundSink};
 use crate::screen::{Frame, Screen};
 use crate::surface::{set_pointer_shape, with_primary};
 use crate::target::{Endpoint, SpiceError, SpiceTarget};
@@ -121,6 +123,8 @@ struct Inner {
     event_seen: Cell<bool>,
     /// The pointer channel's one warning was given (plan C6).
     cursor_warned: Cell<bool>,
+    /// The playback channel's one warning was given (task A3, row S5).
+    sound_warned: Cell<bool>,
     channels: RefCell<Vec<Channel>>,
     timer: RefCell<Option<SourceId>>,
     /// The one pace timer and the instant it was armed for (plan P5);
@@ -133,6 +137,8 @@ struct Inner {
     screen: RefCell<Screen>,
     /// The input of this session; `None` keeps it view-only (story 10.5).
     input: Option<InputSide>,
+    /// The sound of this session; `None` keeps it silent (task A3).
+    sound: Option<Rc<RefCell<PlaybackSound>>>,
     on_frame: OnFrame,
     on_connected: OnConnected,
     on_end: RefCell<Option<OnEnd>>,
@@ -149,16 +155,22 @@ thread_local! {
 /// Start one session and return its handle. `ca` holds the CA bytes the
 /// caller read from the target's `ca_file`; `input` is the input slot,
 /// its connection number and its guard (story 10.5) — `None` keeps the
-/// session view-only; `on_frame` runs on the `spice-glib` thread for
-/// every frame that goes out, never after a close; `on_connected` runs
-/// once on the `spice-glib` thread when the display channel opens;
-/// `on_end` runs at most once, on the `spice-glib` thread, when the
-/// session ends by itself — never after the handle was dropped.
+/// session view-only; `sound` is the sound sink (task A3) — `None` keeps
+/// the session silent and `enable-audio` false; `on_frame` runs on the
+/// `spice-glib` thread for every frame that goes out, never after a
+/// close; `on_connected` runs once on the `spice-glib` thread when the
+/// display channel opens; `on_end` runs at most once, on the `spice-glib`
+/// thread, when the session ends by itself — never after the handle was
+/// dropped.
+// The sound sink is one more argument on the way to the GLib thread; the
+// argument count is the price of keeping every call on this thread.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open(
     target: SpiceTarget,
     ca: Option<Vec<u8>>,
     limits: Limits,
     input: Option<(Arc<InputSlot>, u64, ConnectionGuard)>,
+    sound: Option<SoundSink>,
     on_frame: impl Fn(Frame) + Send + 'static,
     on_connected: impl Fn() + Send + 'static,
     on_end: impl FnOnce(SpiceError) + Send + 'static,
@@ -172,6 +184,7 @@ pub(crate) fn open(
             ca,
             limits,
             input,
+            sound,
             Box::new(on_frame),
             Box::new(on_connected),
             Box::new(on_end),
@@ -191,6 +204,7 @@ fn start_session(
     ca: Option<Vec<u8>>,
     limits: Limits,
     input: Option<(Arc<InputSlot>, u64, ConnectionGuard)>,
+    sound: Option<SoundSink>,
     on_frame: OnFrame,
     on_connected: OnConnected,
     on_end: OnEnd,
@@ -227,7 +241,11 @@ fn start_session(
     if let Some(bytes) = &ca {
         session.set_ca(Some(&glib::ByteArray::from(bytes)));
     }
-    session.set_enable_audio(false);
+    // Build the sound on this thread (the GLib thread); `None` keeps the
+    // session silent and `enable-audio` false (task A3, rows S1/S2).
+    let sound = sound
+        .map(|sink| Rc::new(RefCell::new(PlaybackSound::new(sink))));
+    session.set_enable_audio(sound.is_some());
     session.set_enable_usbredir(false);
     session.set_enable_smartcard(false);
     session.set_gl_scanout(false);
@@ -255,12 +273,14 @@ fn start_session(
         display_open: Cell::new(false),
         event_seen: Cell::new(false),
         cursor_warned: Cell::new(false),
+        sound_warned: Cell::new(false),
         channels: RefCell::new(Vec::new()),
         timer: RefCell::new(None),
         pace: RefCell::new(None),
         input_timer: RefCell::new(None),
         screen: RefCell::new(Screen::new(target.max_fps)),
         input,
+        sound,
         on_frame,
         on_connected,
         on_end: RefCell::new(Some(on_end)),
@@ -302,7 +322,8 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
     let keep = channel.is::<MainChannel>()
         || (channel.is::<DisplayChannel>() && id == 0)
         || (channel.is::<CursorChannel>() && id == 0)
-        || (inner.input.is_some() && channel.is::<InputsChannel>() && id == 0);
+        || (inner.input.is_some() && channel.is::<InputsChannel>() && id == 0)
+        || (inner.sound.is_some() && channel.is::<PlaybackChannel>() && id == 0);
     if !keep {
         return;
     }
@@ -331,6 +352,14 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
             *input.channel.borrow_mut() = Some(inputs.clone());
         }
     }
+    if let Some(playback) = channel.downcast_ref::<PlaybackChannel>() {
+        if let Some(sound) = inner.sound.as_ref() {
+            // Connect the sound signals BEFORE the library connects the
+            // channel: spice-gtk's own audio only skips a channel that is
+            // already connecting (task A3, row S1).
+            connect_playback(playback, Rc::clone(sound));
+        }
+    }
     ChannelExt::connect_channel_event(channel, move |channel, event| {
         if let Some(inner) = weak.upgrade() {
             channel_event(&inner, channel, event);
@@ -344,6 +373,12 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
             inner.session.set_read_only(true);
         }
         ChannelExt::connect(channel);
+        // Directly after the connect: turn audio off so spice-gtk does
+        // not create a record channel (task A3, row S1). A record channel
+        // is never kept or connected.
+        if channel.is::<PlaybackChannel>() {
+            inner.session.set_enable_audio(false);
+        }
     }
 }
 
@@ -719,6 +754,25 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
             (inner.on_connected)();
             cancel_timer(inner);
             log::debug!("the display channel is open");
+            // When the display opens and sound is present but no playback
+            // channel arrived, turn audio off via an idle (task A3, row S3).
+            // This covers a server without a playback channel. By the time
+            // the display opens, all channels of the list exist. The idle
+            // captures only a weak reference, as the other closures do.
+            if inner.sound.is_some()
+                && !inner
+                    .channels
+                    .borrow()
+                    .iter()
+                    .any(|c| c.is::<PlaybackChannel>())
+            {
+                let weak = Rc::downgrade(inner);
+                glib::idle_add_local_once(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.session.set_enable_audio(false);
+                    }
+                });
+            }
         } else if channel.is::<InputsChannel>() {
             inputs_opened_later(inner);
         }
@@ -762,6 +816,30 @@ fn channel_event(inner: &Rc<Inner>, channel: &Channel, event: ChannelEvent) {
         ) && !inner.cursor_warned.replace(true)
         {
             log::warn!("the cursor channel reported {event:?}; the picture goes on without a pointer");
+        }
+        return;
+    }
+    if channel.is::<PlaybackChannel>() {
+        // The picture goes on without sound (task A3, row S5): every
+        // error and Closed event closes the sound — `close` is idempotent,
+        // so the sink gets exactly one Stop — and one warn line is all.
+        if matches!(
+            event,
+            ChannelEvent::Closed
+                | ChannelEvent::ErrorConnect
+                | ChannelEvent::ErrorTls
+                | ChannelEvent::ErrorLink
+                | ChannelEvent::ErrorAuth
+                | ChannelEvent::ErrorIo
+        ) {
+            if let Some(sound) = inner.sound.as_ref() {
+                if let Ok(mut sound) = sound.try_borrow_mut() {
+                    sound.close();
+                }
+            }
+            if !inner.sound_warned.replace(true) {
+                log::warn!("the playback channel reported {event:?}; the picture goes on without sound");
+            }
         }
         return;
     }
@@ -1152,6 +1230,12 @@ fn mark_closed(inner: &Rc<Inner>) -> bool {
         *input.guard.borrow_mut() = None;
         input.state.set(InputState::Off);
     }
+    // Close the sound so the sink gets Stop once (task A3, row S6).
+    if let Some(sound) = inner.sound.as_ref() {
+        if let Ok(mut sound) = sound.try_borrow_mut() {
+            sound.close();
+        }
+    }
     true
 }
 
@@ -1190,10 +1274,13 @@ fn step(id: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playback_sound::SoundEvent;
     use crate::surface::Surface;
+    use spice_client_glib::RecordChannel;
     use std::io::Read;
     use std::net::TcpListener;
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     /// Every wait in these tests is at most this long.
@@ -1325,7 +1412,7 @@ mod tests {
         let port = listener.local_addr().expect("local addr").port();
         drop(listener);
         let (tx, rx) = mpsc::channel();
-        let handle = open(target(port), None, Limits::default(), None, |_frame| {}, || {}, move |error| {
+        let handle = open(target(port), None, Limits::default(), None, None, |_frame| {}, || {}, move |error| {
             let _ = tx.send(error);
         })
         .expect("the session opens");
@@ -1351,7 +1438,7 @@ mod tests {
             ..Limits::default()
         };
         let handle =
-            open(target(port), None, limits, None, |_frame| {}, || {}, move |error| {
+            open(target(port), None, limits, None, None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -1380,7 +1467,7 @@ mod tests {
     ) {
         let (tx, rx) = mpsc::channel();
         let handle =
-            open(target, None, Limits::default(), None, |_frame| {}, || {}, move |error| {
+            open(target, None, Limits::default(), None, None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -1436,7 +1523,7 @@ mod tests {
     fn a_view_only_drop_does_not_wait() {
         let (notes_tx, _notes_rx) = mpsc::channel();
         let (port, _listener) = silent_listener(notes_tx);
-        let handle = open(target(port), None, Limits::default(), None, |_frame| {}, || {}, |_| {})
+        let handle = open(target(port), None, Limits::default(), None, None, |_frame| {}, || {}, |_| {})
             .expect("the session opens");
         let start = Instant::now();
         drop(handle);
@@ -1462,6 +1549,7 @@ mod tests {
             None,
             Limits::default(),
             Some((slot, gen, guard)),
+            None,
             |_frame| {},
             || {},
             |_| {},
@@ -1497,6 +1585,7 @@ mod tests {
                 target(port),
                 None,
                 limits,
+                None,
                 None,
                 |_frame| {},
                 || {},
@@ -1563,7 +1652,7 @@ mod tests {
             max_fps: 30,
         };
         let handle =
-            open(both, None, Limits::default(), None, |_frame| {}, || {}, move |error| {
+            open(both, None, Limits::default(), None, None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -1601,7 +1690,7 @@ mod tests {
         let (port, _listener) = closing_listener();
         let (tx, rx) = mpsc::channel();
         let handle =
-            open(target(port), None, Limits::default(), None, |_frame| {}, || {}, move |error| {
+            open(target(port), None, Limits::default(), None, None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -1653,7 +1742,7 @@ mod tests {
             max_fps: 30,
         };
         let handle =
-            open(target, None, Limits::default(), None, |_frame| {}, || {}, move |error| {
+            open(target, None, Limits::default(), None, None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -1677,7 +1766,7 @@ mod tests {
         let (port, _listener) = silent_listener(notes_tx);
         let (tx, rx) = mpsc::channel();
         let handle =
-            open(target(port), None, Limits::default(), None, |_frame| {}, || {}, move |error| {
+            open(target(port), None, Limits::default(), None, None, |_frame| {}, || {}, move |error| {
                 let _ = tx.send(error);
             })
             .expect("the session opens");
@@ -1722,12 +1811,14 @@ mod tests {
             display_open: Cell::new(false),
             event_seen: Cell::new(false),
             cursor_warned: Cell::new(false),
+            sound_warned: Cell::new(false),
             channels: RefCell::new(Vec::new()),
             timer: RefCell::new(None),
             pace: RefCell::new(None),
             input_timer: RefCell::new(None),
             screen: RefCell::new(Screen::new(max_fps)),
             input: None,
+            sound: None,
             on_frame: Box::new(move |frame| {
                 let _ = tx.send(frame);
             }),
@@ -1809,6 +1900,7 @@ mod tests {
             display_open: Cell::new(false),
             event_seen: Cell::new(false),
             cursor_warned: Cell::new(false),
+            sound_warned: Cell::new(false),
             channels: RefCell::new(Vec::new()),
             timer: RefCell::new(None),
             pace: RefCell::new(None),
@@ -1822,6 +1914,7 @@ mod tests {
                 channel: RefCell::new(None),
                 state: Cell::new(InputState::Waiting),
             }),
+            sound: None,
             on_frame: Box::new(move |frame| {
                 let _ = tx.send(frame);
             }),
@@ -2142,6 +2235,195 @@ mod tests {
                 inner.input_timer.borrow().is_none(),
                 "a view-only session armed a hold timer"
             );
+        });
+    }
+
+    /// What one recording sink saw, in order (task A3 tests).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Seen {
+        Start { channels: u32, rate: u32 },
+        Data(Vec<u8>),
+        Stop,
+    }
+
+    /// A recording sink for the sound tests: the log is shared through
+    /// an `Arc<Mutex<..>>` so the test reads it after the session ends.
+    fn recording_sink() -> (SoundSink, Arc<Mutex<Vec<Seen>>>) {
+        let log: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_log = Arc::clone(&log);
+        let sink: SoundSink = Box::new(move |event: SoundEvent<'_>| {
+            let seen = match event {
+                SoundEvent::Start { channels, rate } => Seen::Start { channels, rate },
+                SoundEvent::Data(bytes) => Seen::Data(bytes.to_vec()),
+                SoundEvent::Stop => Seen::Stop,
+            };
+            sink_log.lock().expect("the sink log is not poisoned").push(seen);
+        });
+        (sink, log)
+    }
+
+    /// Count the `Stop` events in a recording sink log.
+    fn stop_count(log: &Mutex<Vec<Seen>>) -> usize {
+        log.lock()
+            .expect("the sink log is not poisoned")
+            .iter()
+            .filter(|seen| **seen == Seen::Stop)
+            .count()
+    }
+
+    /// An `Inner` with a sound sink wired in, for the task A3 tests.
+    fn test_inner_with_sound(max_fps: u32) -> (Rc<Inner>, Arc<Mutex<Vec<Seen>>>) {
+        let (mut inner, _frames) = test_inner(max_fps);
+        let (sink, log) = recording_sink();
+        {
+            let inner = Rc::get_mut(&mut inner).expect("the test inner is unique");
+            inner.sound = Some(Rc::new(RefCell::new(PlaybackSound::new(sink))));
+            inner.session.set_enable_audio(true);
+            // The test session is never connected to a server. A channel
+            // handed to `new_channel` is still connected here, and the
+            // library would then start its connect coroutine against a
+            // session with no host; tearing that down crashes. Client
+            // sockets make `connect` take the open-fd path instead, which
+            // schedules no coroutine, so the test objects free cleanly.
+            inner.session.set_client_sockets(true);
+        }
+        (inner, log)
+    }
+
+    /// Task A3, row S1: with a sink, a PlaybackChannel given to
+    /// `new_channel` is kept and `enable-audio` is false afterwards.
+    #[test]
+    fn s1_playback_channel_kept_with_sink() {
+        on_thread(move || {
+            let (inner, _log) = test_inner_with_sound(30);
+
+            // A real playback channel with id 0, as the server announces
+            // it: a fresh `glib::Object::new` would report id -1.
+            let channel = Channel::new(&inner.session, Channel::string_to_type("playback"), 0);
+            new_channel(&inner, &channel);
+
+            assert!(
+                inner
+                    .channels
+                    .borrow()
+                    .iter()
+                    .any(|c| c.is::<PlaybackChannel>()),
+                "the playback channel was not kept"
+            );
+            assert!(
+                !inner.session.enables_audio(),
+                "enable-audio was not turned off after the playback channel connected"
+            );
+            drop(channel);
+            inner.session.disconnect();
+        });
+    }
+
+    /// Task A3, row S2: without a sink, a PlaybackChannel is not kept.
+    #[test]
+    fn s2_playback_channel_not_kept_without_sink() {
+        on_thread(move || {
+            let (inner, _frames) = test_inner(30);
+
+            let channel = Channel::new(&inner.session, Channel::string_to_type("playback"), 0);
+            new_channel(&inner, &channel);
+
+            assert!(
+                !inner
+                    .channels
+                    .borrow()
+                    .iter()
+                    .any(|c| c.is::<PlaybackChannel>()),
+                "the playback channel was kept without a sink"
+            );
+        });
+    }
+
+    /// Task A3, row S3: after the display Opened event and the queued
+    /// idle, enable-audio is false (a server without a playback channel).
+    #[test]
+    fn s3_audio_off_when_display_opens_without_playback() {
+        on_thread(move || {
+            let (inner, _log) = test_inner_with_sound(30);
+
+            let display = Channel::new(&inner.session, Channel::string_to_type("display"), 0);
+            channel_event(&inner, &display, ChannelEvent::Opened);
+
+            // The idle is queued; run the context until it fired. The
+            // loop is bounded: no sleeping on luck.
+            let context = glib::MainContext::default();
+            let mut turns = 0;
+            while context.pending() && turns < 10 {
+                context.iteration(false);
+                turns += 1;
+            }
+
+            assert!(
+                !inner.session.enables_audio(),
+                "enable-audio was not turned off after the display opened without a playback channel"
+            );
+        });
+    }
+
+    /// Task A3, row S4: a RecordChannel is never kept, with or without
+    /// a sink.
+    #[test]
+    fn s4_record_channel_never_kept() {
+        on_thread(move || {
+            let (inner, _log) = test_inner_with_sound(30);
+
+            let channel = Channel::new(&inner.session, Channel::string_to_type("record"), 0);
+            new_channel(&inner, &channel);
+
+            assert!(
+                !inner
+                    .channels
+                    .borrow()
+                    .iter()
+                    .any(|c| c.is::<RecordChannel>()),
+                "the record channel was kept"
+            );
+        });
+    }
+
+    /// Task A3, row S5: ErrorIo and Closed on the playback channel: the
+    /// sink gets exactly one Stop, and the session is not ended.
+    #[test]
+    fn s5_playback_error_sends_one_stop_and_session_goes_on() {
+        on_thread(move || {
+            let (inner, log) = test_inner_with_sound(30);
+
+            let channel = Channel::new(&inner.session, Channel::string_to_type("playback"), 0);
+            new_channel(&inner, &channel);
+
+            channel_event(&inner, &channel, ChannelEvent::ErrorIo);
+            channel_event(&inner, &channel, ChannelEvent::Closed);
+
+            assert_eq!(
+                stop_count(&log),
+                1,
+                "the sink did not get exactly one Stop"
+            );
+            assert!(
+                !inner.closed.get(),
+                "the session was ended by a playback channel error"
+            );
+            // As in S1: let the channel and the session go through the
+            // library's teardown before the test objects drop.
+            drop(channel);
+            inner.session.disconnect();
+        });
+    }
+
+    /// Task A3, row S6: after mark_closed, the sink got Stop.
+    #[test]
+    fn s6_mark_closed_sends_stop_to_sink() {
+        on_thread(move || {
+            let (inner, log) = test_inner_with_sound(30);
+
+            mark_closed(&inner);
+
+            assert_eq!(stop_count(&log), 1, "the sink did not get Stop after mark_closed");
         });
     }
 }

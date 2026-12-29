@@ -17,17 +17,28 @@
 
 mod events;
 pub mod glib_thread;
+// GStreamer's registry through raw C declarations; `unsafe` like `surface`.
+#[allow(unsafe_code)]
+mod gst_block;
 mod input;
 mod pacing;
 pub mod picture;
+// Sound events for a sink (task A1); wired in by A2/A3.
+mod playback_sound;
+// Connects a playback channel's signals to `PlaybackSound` (task A2);
+// the crate's unsafe sound boundary, kept in this one file.
+#[allow(unsafe_code)]
+mod playback_signals;
 pub mod pointer;
 mod provider;
 mod screen;
 mod session;
-// The only module with `unsafe`.
+// One of the modules with `unsafe`; `gst_block` and `playback_signals` are
+// the others.
 #[allow(unsafe_code)]
 mod surface;
 pub mod target;
 
+pub use playback_sound::{SoundEvent, SoundSink};
 pub use provider::{SpiceErrorHandle, SpiceProvider};
 pub use target::{Endpoint, SpiceError, SpiceTarget};

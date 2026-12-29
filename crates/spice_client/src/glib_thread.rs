@@ -66,6 +66,11 @@ fn thread_body(tx: Sender<Result<(), String>>) {
         }
     };
     install_log_handler();
+    // The microphone elements must be gone from GStreamer's registry
+    // before any session can start; this thread runs once per process, so
+    // two sessions starting together both wait for it (plan T10 task A0).
+    // A failure is logged there and never ends the thread.
+    crate::gst_block::block_spice_audio();
     let _ = tx.send(Ok(()));
     // The loop runs until the process ends; nothing stops it.
     glib::MainLoop::new(None, false).run();

@@ -17,6 +17,7 @@ use crossbeam::channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendErr
 use pouncelot_types::PoolBuffer;
 use remote_input::{ConnectionGuard, InputSlot};
 
+use crate::playback_sound::SoundSink;
 use crate::screen::Frame;
 use crate::session::{self, Limits, SessionHandle};
 use crate::target::{SpiceError, SpiceTarget};
@@ -127,6 +128,18 @@ impl SpiceProvider {
     /// and the slot ends with it, so a failed check never leaves the slot
     /// online (story 10.5, task 4b).
     pub fn connect_with_input(target: SpiceTarget, input: Option<(Arc<InputSlot>, u64)>) -> Self {
+        Self::connect_with_sound(target, input, None)
+    }
+
+    /// [`connect`] with the input and the sound sink of the session.
+    /// `sound` is `None` when the caller does not want sound; the session
+    /// then keeps `enable-audio` false and never keeps a playback channel
+    /// (task A3, rows S1/S2).
+    pub fn connect_with_sound(
+        target: SpiceTarget,
+        input: Option<(Arc<InputSlot>, u64)>,
+        sound: Option<SoundSink>,
+    ) -> Self {
         let guard = input
             .as_ref()
             .map(|(slot, gen)| ConnectionGuard::new(Arc::clone(slot), *gen));
@@ -159,6 +172,7 @@ impl SpiceProvider {
                     ca,
                     Limits::default(),
                     session_input,
+                    sound,
                     move |frame| push(&on_frame_tx, &on_frame_rx, Message::Frame(frame)),
                     move || on_connected.store(true, Ordering::Relaxed),
                     move |spice_error| {
