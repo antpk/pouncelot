@@ -29,14 +29,16 @@ Part 1 (the experiment, ticket 5) is done; part 2 (the bridge, ticket 6) waits f
 
 ## Recommendation
 
-**Two TCP sockets on the loopback interface that call each other. None of them ever listens.** For every SPICE channel Pouncelot:
+**Two TCP sockets on the loopback interface that call each other. None of them ever listens.** Pouncelot keeps at most five SPICE channels, one of each kind. For each, **before SPICE starts** and on the thread that opens the console, it:
 
 1. makes two dual-stack sockets, not inheritable by child programs, sets `SO_EXCLUSIVEADDRUSE`, and binds each to a free port on all addresses. Nobody can then bind these ports, over IPv4 or IPv6;
 2. lets each call the other's port on 127.0.0.1 at the same time (TCP "simultaneous open");
-3. sends a new random number each way and compares it. Only a pair that passes is used;
-4. hands one end to spice-gtk through its `open-fd` signal and carries the other over the websocket.
+3. checks on both sockets that each is connected to the other, then sends a new random number each way and compares it. Only a pair that passes is used;
+4. when SPICE asks for a channel's socket (`open-fd` signal), hands it one ready end and carries the other over a websocket. A second request for the same channel, or one for TLS, ends the session.
 
-A failed pair is closed and made again, for at most about 2 seconds on the `spice-glib` thread; then the source ends with a clear message and the usual retry.
+A failed pair is closed and made again, for at most 2 seconds for all five together. Then the console is closed again and the source shows a clear message, before any SPICE session exists. Nothing waits on the `spice-glib` thread. Pairs that are not needed are closed with the bridge.
+
+**What keeps others out** is that the ports cannot be shared and nothing listens. The random number finds a wrong partner; alone it would not stop a program that sits in the middle and passes it on.
 
 **Why not the ticket's first idea** (listen, connect, compare addresses): the experiment showed that comparing addresses proves nothing. See finding 3.
 
@@ -61,24 +63,25 @@ The window needs a desktop. Over SSH Windows has none, so making the drawing sur
 | | Pair with a listening socket, checked | Same, Windows asks us about each caller first | Unix socket in a private folder | Two sockets that call each other |
 |---|---|---|---|---|
 | All 5 channels, picture, keys, pointer, sound | yes | yes | yes | yes |
-| Time for one pair (middle / slowest 1%) | 0.46 / 0.64 ms | 0.46 / 0.65 ms | 0.82 / 1.7 ms | 0.41 / 0.63 ms |
+| Time for one pair (middle / slowest 1%) | 0.46 / 0.64 ms | 0.46 / 0.65 ms | 0.82 / 1.7 ms | 0.48 / 0.5 to 20 ms |
 | Speed | 1.5 GB/s | same sockets | 6.7 GB/s | 1.6 GB/s |
 | Foreign programs that got a connection | about 12,500 | 0 | about 8,200 | **0** |
 | Bytes they received | 0 | 0 | 0 | 0 |
-| Under the flood | 16 of 16 worked, slow (0.56 s, up to 1.5 s); some runs timed out | 88 of 88 | **2 of 100** ("queue was full") | **66 of 66** |
+| Pairs made during the flood | 16 of 16, but slow (0.56 s, up to 1.5 s) and only after a fix: at first the flood kept it busy for ever | 88 of 88, after the same fix | **2 of 100** ("queue was full") | **69 of 69** |
 | Something to attack | a port, briefly | a port, briefly | a file, for programs of the same user | nothing |
 
-The flood: three programs that know our ports and connect as fast as they can, while we wait 40 ms on purpose between the steps. More speed than 1.6 GB/s has no use here.
+The first three were stopped after this comparison; only the last was tested further. The flood: three programs that know our ports and connect as fast as they can, while we wait 40 ms on purpose between the steps. More speed than 1.6 GB/s has no use here.
 
 ### Findings
 
-1. **spice-gtk can take a ready socket for each channel** (`spice_session_open_fd(-1)`, then the `open-fd` signal). Its own Unix path support is switched off on Windows. There is no way to give it a stream that is not a socket.
-2. **Windows really connects two sockets that call each other.** 4,000 of 4,000 pairs worked; also with a pause of 1 and 1.8 s between the two calls. With 3 s it fails, and is made again.
+1. **spice-gtk can take a ready socket for each channel** (`spice_session_open_fd(-1)`, then the `open-fd` signal). Its own Unix path support is not built on Windows. There is no way to give it a stream that is not a socket.
+2. **Windows really connects two sockets that call each other.** 4,000 of 4,000 pairs worked, in several runs. A pause on purpose between the two calls: 5 of 5 worked with 1 s, 5 of 5 with 1.8 s, 0 of 2 with 3 s (refused; normally the pause is microseconds).
 3. **Same address and port is no proof.** Bound to 127.0.0.1 only, even with `SO_EXCLUSIVEADDRUSE`, another program could bind the same port on `0.0.0.0` or `[::]` and connect to our first socket *as if it were our second one*. The random number exposed it each time; the address check alone would have accepted it. This holds for a listening pair too.
-4. **Bound on all addresses, IPv4 and IPv6 together, nothing works any more.** A second program tried 24 things at each of three moments (both bound, one calling, connected): connect, bind and listen on five kinds of address, with and without `SO_REUSEADDR`, and connecting as one of us. All refused. IPv4 alone was not enough: `[::]` still got through. Microsoft documents this rule: a dual-stack socket bound to all addresses reserves the port in both, and an exclusive one refuses every later bind ([Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE](https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse)).
+4. **Bound on all addresses, IPv4 and IPv6 together, nothing works any more.** A second program tried 38 things at each of three moments (both bound, one calling, connected): connecting to us and binding our ports over 127.0.0.1, 127.0.0.2, 0.0.0.0, `[::1]`, `[::]` and mapped addresses, plain, with `SO_REUSEADDR` and with `SO_EXCLUSIVEADDRUSE`; then listening or connecting as one of us. None worked: 30 refused, 8 connection attempts got no answer. IPv4 alone was not enough: `[::]` still got through. Microsoft documents this rule: a dual-stack socket bound to all addresses reserves the port in both, and an exclusive one refuses every later bind ([Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE](https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse)).
 5. **A program in the middle** would need a second connection with the same two addresses and ports as ours while ours is alive. Windows refused that in every try. Together with the random number this closes the case.
-6. **No leaks.** 300 quick sessions (ended at once, after some milliseconds, or after the first picture): all 75 that waited got their picture; handles 570 → 536, threads 17 → 15, no sockets left.
-7. **Windows Firewall:** it asks when a program listens. Ours does not. The number of firewall rules did not change. Whether a question appears on the desktop could not be seen over SSH.
+6. **No leaks.** 300 quick sessions (ended at once, after some milliseconds, or after the first picture): all 75 that waited got their picture; handles 569 → 536, threads 17 → 16, no IPv4 or IPv6 socket left. In the pair test alone the handle count ends at 540 after 40 pairs and after 4,000, so it does not grow with use.
+7. **Handing a socket over later leaks.** Making the pair on another thread while SPICE waits looked good, but every session that ended in between left a thread behind (25 → 346 after 300 sessions). Hence all pairs before the start.
+8. **Windows Firewall:** it asks when a program listens. Ours does not. The number of firewall rules did not change. Whether a question appears on the desktop could not be seen over SSH.
 
 ## Windows 10 and 11
 
@@ -91,6 +94,7 @@ The flood: three programs that know our ports and connect as fast as they can, w
 - Windows 10; Windows 11 on ARM; other builds.
 - A foreign program of *another user*. The attackers ran as the same user, with administrator rights, which Windows gives at least as much.
 - The window of `pouncelot.exe` on a desktop: start, end, and how it looks. Needs a desktop session.
+- Callers from the network. Our ports are bound to all addresses, but nothing listens, so a call from outside should find nothing. This follows from TCP; it was not tried.
 - Security programs that look into local connections (virus scanners, VPN filters).
 - A system where an administrator has switched off repeated connection attempts (`MaxSynRetransmissions`).
 - The server ending the console during a session. The existing bridge tests for this must run on Windows in part 2.
@@ -99,20 +103,20 @@ The flood: three programs that know our ports and connect as fast as they can, w
 
 1. **An unusual use of TCP.** A filter program could dislike it. Then: clear message, no picture. A listening pair as a second try is possible, but would bring back something to attack; not recommended without a real case.
 2. **Administrators can always look in** (debugger, packet capture on loopback). True for every way, also on Linux.
-3. **The socket's owner.** spice-gtk closes the socket it was given. If it refuses it, we must close it, and never twice.
-4. **spice-gtk may have a moment** between taking the number and using it where an end would lose the socket (`channel_reset` forgets it without closing). Found by reading; 300 quick ends did not show it. The leak test stays.
+3. **The socket's owner.** spice-gtk closes the socket it was given. If it answers "no", we close it, once. If the channel is already past connecting, it answers "yes" but does not take it (`spice-channel.c:2877`); one hand-over for each channel avoids that.
+4. **spice-gtk may have a moment** between taking the number and using it where an end would lose the socket (`channel_reset` forgets it without closing). Found by reading; 400 quick sessions did not show it. The leak test stays.
 5. **Linux and macOS** share the bridge's code. They keep their Unix socket; only the part that carries a connection is shared.
 
 ## How big is the bridge?
 
-About 700 lines, more than half of them tests, in 6 tasks for Qwen. No new package: `socket2` and `ring` (through `rustls`) are already used.
+About 750 lines, more than half of them tests, in 6 tasks for Qwen. No new package: `socket2` and `ring` (through `rustls`) are already used.
 
 | Task | Files | Lines |
 |---|---|---|
-| B1 The pair: make, check, make again, time limit | `incus_client/src/socket_pair.rs` (new) | 200 |
+| B1 The pair: make, check, make again, one time limit for all | `incus_client/src/socket_pair.rs` (new) | 200 |
 | B2 The bridge's carrying part takes any stream; no change of behaviour | `incus_client/src/bridge.rs` | 100 |
-| B3 Bridge on Windows: a channel source instead of a path | `bridge.rs`, `lib.rs` | 150 |
-| B4 SPICE takes ready sockets | `spice_client` `target.rs`, `session.rs` | 120 |
+| B3 Bridge on Windows: five ready pairs instead of a path | `bridge.rs`, `lib.rs` | 150 |
+| B4 SPICE takes ready sockets, one for each channel, closes what is refused | `spice_client` `target.rs`, `session.rs` | 150 |
 | B5 The feed uses it; message when no pair can be made | `incus_feed.rs`, `incus_wait.rs` | 80 |
 | B6 Settings page, README table, `docs/configuration.md` | | 50 |
 
@@ -125,11 +129,29 @@ The pair's code needs a few direct Windows calls (`unsafe`): one file, reviewed 
 | S1 | Pair, nobody else there | Both ends connected to each other; random numbers match |
 | S2 | A foreign program binds, listens or connects at any step | Refused by Windows; it gets no connection; our pair works |
 | S3 | The first socket is connected to somebody else | Random number check fails; both closed; made again |
-| S4 | No pair within the time limit | Source ends with a clear message; normal retry |
+| S4 | Not all pairs within 2 s | No SPICE session; console closed; clear message; normal retry |
 | S5 | During everything | None of our sockets is ever in the state "listening" |
 | S6 | Child programs | Do not inherit either end |
 | C1 | All channels | Each its own pair and its own websocket; picture, pointer, keys, sound |
 | C2 | Server refuses a channel, or ends the console | As on Linux (O7, O10) |
 | C3 | Source ended while channels open; 100 times | No socket, handle or thread left; last keys released as on Linux (O8) |
-| C4 | spice-gtk refuses the socket | We close it, once |
+| C4 | spice-gtk refuses the socket; the number does not fit its `int` | We close it, once; the session ends |
+| C5 | A second `open-fd` for a channel, or one for TLS | No socket; the session ends with a message |
+| C6 | The websocket of one channel cannot be opened | Our end closes, SPICE sees the loss; `Bridge::error()` keeps the first error (O10) |
+| C7 | Sound or input not wanted | Its pair is closed with the bridge |
 | L1 | Linux, macOS | Same socket path, same tests, unchanged |
+
+## Reviews of the recommendation
+
+**Gemini Helium (high), adversarial and edge-case lens, 2026-12-29.** Verdict: the core holds (no way in without administrator rights), the first text of the plan did not. Checked in the code and measured again:
+
+| # | Finding | Decision |
+|---|---|---|
+| 1 | The socket's owner is not clear when spice-gtk refuses or forgets it | Right. One hand-over for each channel; C4, C5, risks 3 and 4 |
+| 2 | Up to 2 s of waiting on the `spice-glib` thread for each channel | Right. All pairs are made before SPICE starts (tested) |
+| 3 | A second request, TLS, and one failed channel were not described | Right. C5, C6 |
+| 4 | The leak test did not count IPv6 sockets | Right. Counted now, test repeated: none left |
+| 5 | Some numbers did not match the saved results | Right. Repeated and corrected |
+| 6 | Addresses the attacker did not try; network callers | Added 127.0.0.2, `[::1]`, mapped addresses and exclusive binds; network callers stand under "Not tested" |
+| 7 | The random number does not stop a program in the middle | Right. Said so under "What keeps others out" |
+| 8 | "Port takeovers" of the listening ways are not explained | Only the discarded ways; most likely ports we had just given back |
