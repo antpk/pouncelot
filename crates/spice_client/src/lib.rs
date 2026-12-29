@@ -25,6 +25,10 @@ mod pacing;
 pub mod picture;
 // Sound events for a sink (task A1); wired in by A2/A3.
 mod playback_sound;
+// Connects a playback channel's signals to `PlaybackSound` (task A2);
+// the crate's unsafe sound boundary, kept in this one file.
+#[allow(unsafe_code)]
+mod playback_signals;
 pub mod pointer;
 mod provider;
 mod screen;
