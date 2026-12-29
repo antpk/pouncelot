@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
-use device_manager::{changed_since, fingerprint, save_config, save_state, ConfigFingerprint};
+use device_manager::{
+    changed_since, fingerprint, lock_config, save_config, save_state, ConfigFingerprint,
+};
 use log::{debug, info, warn};
 use pouncelot_config::AppConfig;
 
@@ -74,6 +76,18 @@ pub fn spawn_save(job: SaveJob) -> Receiver<SaveOutcome> {
 
 /// The blocking part: conflict check, save, state remap.
 pub fn run_save(job: SaveJob) -> SaveOutcome {
+    // T12b task B: hold the config lock from before the conflict check until
+    // after the write and the fingerprint, so an in-place edit of one
+    // source's `auto_control` (device_manager::set_auto_control) cannot slip
+    // between the two. A lock failure is logged and the save goes on as
+    // before.
+    let _config_lock = match lock_config(&job.path) {
+        Ok(lock) => Some(lock),
+        Err(e) => {
+            warn!("could not lock config {}: {e}; saving without the lock", job.path.display());
+            None
+        }
+    };
     if !job.overwrite {
         if let Some(snapshot) = &job.snapshot {
             if changed_since(&job.path, snapshot) {
@@ -305,6 +319,62 @@ mod tests {
         let outcome = run_save(job(dir.path(), cfg, false, None));
         assert!(matches!(outcome, SaveOutcome::Failed(_)), "got {outcome:?}");
         assert!(!dir.path().join("config.yaml").exists());
+    }
+
+    #[test]
+    fn save_takes_the_config_lock_and_releases_it() {
+        // T12b task B: run_save locks the sibling <name>.lock and lets it go
+        // when it returns.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        match run_save(job(dir.path(), config_two(), false, None)) {
+            SaveOutcome::Saved { .. } => {}
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        let lock = dir.path().join("config.yaml.lock");
+        assert!(lock.exists(), "the sibling <name>.lock must be created");
+        // Released when the save ended: a fresh file description can lock.
+        let file = std::fs::File::open(&lock).expect("open lock file");
+        assert!(file.try_lock().is_ok(), "the lock must be released after the save");
+    }
+
+    #[test]
+    fn save_waits_for_a_held_config_lock() {
+        // T12b task B: while another writer holds the lock, run_save waits
+        // (the blocking semantics themselves are pinned by the
+        // device_manager lock_config tests; here we prove run_save takes the
+        // same lock and completes once it is released — channels only, no
+        // timing assumptions).
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let held = device_manager::lock_config(&dir.path().join("config.yaml"))
+            .expect("hold the config lock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let j = job(dir.path(), config_two(), false, None);
+        let worker = std::thread::spawn(move || {
+            let outcome = run_save(j);
+            tx.send(outcome).expect("send outcome");
+        });
+        // The save cannot finish while the lock is held.
+        assert!(rx.try_recv().is_err(), "must still be blocked while the lock is held");
+        drop(held);
+        match rx.recv().expect("outcome after release") {
+            SaveOutcome::Saved { .. } => {}
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        worker.join().expect("save thread");
+        assert!(dir.path().join("config.yaml").exists(), "the config is written once unblocked");
+    }
+
+    #[test]
+    fn a_lock_failure_does_not_stop_the_save() {
+        // T12b task B: a lock error is logged and the save goes on as before.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        // A directory where the lock file would be: opening it fails.
+        std::fs::create_dir(dir.path().join("config.yaml.lock")).expect("create lock dir");
+        match run_save(job(dir.path(), config_two(), false, None)) {
+            SaveOutcome::Saved { .. } => {}
+            other => panic!("expected Saved despite the lock failure, got {other:?}"),
+        }
+        assert!(dir.path().join("config.yaml").exists());
     }
 
     #[test]
