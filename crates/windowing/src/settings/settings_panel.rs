@@ -3723,6 +3723,11 @@ mod tests {
             panel.select_section(section);
             check(&mut panel, section.label(), section.label());
         }
+        // The waiting time of a lost source has its own row on the input page.
+        let mut panel = opened_abc();
+        panel.select_section(Section::InputHotkeys);
+        check(&mut panel, "Input & hotkeys", "Wait for a lost source");
+
         for tab in AddChooserTab::ALL {
             let mut panel = opened_abc();
             if tab == AddChooserTab::Incus {
