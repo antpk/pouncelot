@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use core_pipeline::SoundSink;
 use crossbeam::channel::{bounded, Receiver, Sender, TrySendError};
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::sspi::generator::NetworkRequest;
@@ -42,6 +43,7 @@ use tokio_rustls::client::TlsStream;
 use crate::certificate::{check, no_answer, secure};
 use crate::error::{describe, during_login, from_connector, from_error_info, from_io, EndReason, Phase, RdpError};
 use crate::input::{Batch, Translator};
+use crate::sound::SoundChannel;
 use crate::{arrow, Frame, RdpErrorHandle, RdpTarget};
 
 /// The largest desktop side of the protocol.
@@ -75,6 +77,7 @@ pub(crate) type Driver = (JoinHandle<()>, Receiver<()>);
 /// Start the driver. There is no thread when the system would not start one.
 pub(crate) fn spawn(
     target: RdpTarget,
+    sound: Option<SoundSink>,
     stop: watch::Receiver<bool>,
     error: RdpErrorHandle,
 ) -> (Receiver<Frame>, Option<Driver>) {
@@ -88,7 +91,7 @@ pub(crate) fn spawn(
         .spawn(move || {
             let address = format!("{}:{}", target.host, target.port);
             let result = runtime().and_then(|runtime| {
-                let result = runtime.block_on(run(target, &frames, stop));
+                let result = runtime.block_on(run(target, sound, &frames, stop));
                 // A name lookup may still be running; do not wait for it.
                 runtime.shutdown_background();
                 result
@@ -202,6 +205,17 @@ pub(crate) fn anonymous_connector(width: u16, height: u16) -> ClientConnector {
     ClientConnector::new(config, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
 }
 
+/// Set up the sound sink. With one, the audio is played on this machine
+/// and the `rdpsnd` static channel is announced; without one, nothing
+/// about the connector changes.
+fn add_sound(connector: &mut ClientConnector, sink: Option<SoundSink>) {
+    let Some(sink) = sink else {
+        return;
+    };
+    connector.config.audio_playback_mode = Some(AudioPlaybackMode::Client);
+    connector.attach_static_channel(SoundChannel::new(sink));
+}
+
 /// NTLM needs no other server. Refusing keeps a Kerberos lookup from ever
 /// leaving for the network.
 struct NoOtherServers;
@@ -221,6 +235,7 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 /// `Ok` when the provider stopped the session, otherwise why it ended.
 async fn run(
     target: RdpTarget,
+    sound: Option<SoundSink>,
     frames: &Frames,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), RdpError> {
@@ -229,7 +244,7 @@ async fn run(
     let (reader, writer, connection) = tokio::select! {
         biased;
         () = stopped(&mut stop) => return Ok(()),
-        result = log_in(target) => result?,
+        result = log_in(target, sound) => result?,
     };
     let mut session = Session::new(reader, writer, connection, max_fps)?;
 
@@ -254,13 +269,17 @@ async fn run(
 }
 
 /// Connect, check the certificate, and only then log in.
-async fn log_in(target: RdpTarget) -> Result<(Reader, Writer, ConnectionResult), RdpError> {
+async fn log_in(
+    target: RdpTarget,
+    sound: Option<SoundSink>,
+) -> Result<(Reader, Writer, ConnectionResult), RdpError> {
     let connector = anonymous_connector(target.width, target.height);
     let (secured, mut connector) =
         tokio::time::timeout(SECURE_TIMEOUT, secure(&target.host, target.port, connector))
             .await
             .unwrap_or_else(|_| Err(no_answer(&target.host, target.port, SECURE_TIMEOUT)))?;
     check(&secured.fingerprint, target.certificate.as_deref())?;
+    add_sound(&mut connector, sound);
 
     // The library takes plain strings and keeps them for the login.
     connector.config.credentials = Credentials::UsernamePassword {
@@ -641,4 +660,54 @@ async fn next_input(input: &mut Option<mpsc::Receiver<RemoteInput>>) -> Option<R
 
 fn takes_input(flags: InputFlags) -> bool {
     flags.intersects(InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_pipeline::SoundSink;
+    use ironrdp_pdu::gcc::ChannelName;
+
+    /// A sink that does nothing.
+    fn sink() -> SoundSink {
+        Box::new(|_| {})
+    }
+
+    /// Row D2 of T11-B2: with a sink the connector plays the audio on this
+    /// machine and announces the `rdpsnd` static channel; without one,
+    /// nothing about the connector changes.
+    #[test]
+    fn add_sound_sets_up_the_sink_and_leaves_everything_else_alone() {
+        let mut with = anonymous_connector(1280, 720);
+        add_sound(&mut with, Some(sink()));
+        assert_eq!(
+            with.config.audio_playback_mode,
+            Some(AudioPlaybackMode::Client)
+        );
+        assert_eq!(with.static_channels.len(), 1, "one static channel");
+        assert!(
+            with.static_channels
+                .get_by_channel_name(&ChannelName::from_static(b"rdpsnd\0\0"))
+                .is_some(),
+            "the channel is named rdpsnd"
+        );
+        assert!(
+            !with.config.enable_audio_capture,
+            "the microphone stays off"
+        );
+        assert!(
+            !with.config.redirect_multiple_audio_devices,
+            "one device only"
+        );
+
+        let mut without = anonymous_connector(1280, 720);
+        add_sound(&mut without, None);
+        assert_eq!(
+            without.config.audio_playback_mode,
+            Some(AudioPlaybackMode::Disabled)
+        );
+        assert!(without.static_channels.is_empty(), "no static channel");
+        assert!(!without.config.enable_audio_capture);
+        assert!(!without.config.redirect_multiple_audio_devices);
+    }
 }
