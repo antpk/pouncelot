@@ -17,6 +17,9 @@
 
 mod events;
 pub mod glib_thread;
+// GStreamer's registry through raw C declarations; `unsafe` like `surface`.
+#[allow(unsafe_code)]
+mod gst_block;
 mod input;
 mod pacing;
 pub mod picture;
@@ -24,7 +27,7 @@ pub mod pointer;
 mod provider;
 mod screen;
 mod session;
-// The only module with `unsafe`.
+// One of the two modules with `unsafe`; `gst_block` is the other.
 #[allow(unsafe_code)]
 mod surface;
 pub mod target;
