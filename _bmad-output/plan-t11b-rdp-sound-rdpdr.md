@@ -3,12 +3,12 @@ title: 'T11b: RDP sound needs the device channel'
 type: bugfix
 ticket: ''
 created: '2026-12-29'
-status: in-review
-baseline_revision: '1bec069'
+status: built
+baseline_revision: '5f3540f'
 route: full
 route_source: pinned
 risk: medium
-review: none
+review: thorough
 review_source: pinned
 lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 followup_review_recommended: false
@@ -182,8 +182,17 @@ Adversarial (blind-hunter), edge-case-hunter and intent-alignment: Gemini Helium
 | Test logger ignores a second `set_logger` (adversarial) | low | Test code; it would fail loudly. | reject |
 | README changes the SPICE sentence (intent) | false | The owner reported that sound works; the old sentence was no longer true. | reject |
 
+The review fixes were read again by Gemini Helium: no real problems found.
+
 ## Verification
 
 The `ci-local` commands, `check-windows`, `check-macos` (all with the image `pouncelot-build-t8` from `make -n`), `scripts/check-source-kinds.sh`, `cargo check -p cli_interface --no-default-features`, the new tests many times in a row. On `main`: 2,177 passed, 57 ignored.
 
 Manual (owner): initiative 1.6, the RDP list.
+
+Performed on 2026-12-29 on the fixed code, all passed: clippy and all tests as in `ci-local` (2,193 passed, 0 failed, 57 ignored), `cargo check -p cli_interface --no-default-features`, `check-windows`, `check-macos`, `scripts/check-source-kinds.sh`, and the `rdp_client` tests 30 times in a row.
+
+Residual risks:
+
+- Not tried against a real Windows machine. The cause rests on Microsoft's document and on what other clients do.
+- A device channel message that arrives during the login would probably end it (deferred, see `deferred-work.md`). If RDP login fails only with sound on, `audio_enabled: false` avoids it.
