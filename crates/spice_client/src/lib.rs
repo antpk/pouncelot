@@ -23,6 +23,8 @@ mod gst_block;
 mod input;
 mod pacing;
 pub mod picture;
+// Sound events for a sink (task A1); wired in by A2/A3.
+mod playback_sound;
 pub mod pointer;
 mod provider;
 mod screen;
@@ -32,5 +34,6 @@ mod session;
 mod surface;
 pub mod target;
 
+pub use playback_sound::{SoundEvent, SoundSink};
 pub use provider::{SpiceErrorHandle, SpiceProvider};
 pub use target::{Endpoint, SpiceError, SpiceTarget};
