@@ -3,10 +3,15 @@
 //! plan of story 11.1. The real drivers have their own tests.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
+#[cfg(feature = "audio")]
+use core_pipeline::sound_convert::{PLAYER_RATE, SampleKind, SoundFormat};
+#[cfg(feature = "audio")]
+use core_pipeline::sound_feed::SoundFeed;
 use core_pipeline::{CaptureError, RgbaOutcome, VideoCaptureProvider};
 use pouncelot_types::PoolBuffer;
 use device_manager::{AppConfig, ConfigDevice};
@@ -69,6 +74,11 @@ struct Script {
     card_replugs_on_last_fail: Option<String>,
     /// What the card gives on its next reads; looked at before `video`.
     reads: VecDeque<Read>,
+    /// Ready sound per source name, which `Fake::audio` hands out (feature
+    /// `audio`; rows W4 and W7 of plan T9). A Vec, because `new` is a
+    /// const fn and a HashMap cannot be built in a const fn.
+    #[cfg(feature = "audio")]
+    sounds: Vec<(String, Arc<core_pipeline::sound_feed::SoundFeed>)>,
 }
 
 impl Script {
@@ -87,7 +97,20 @@ impl Script {
             card_unplugs_on_fail: None,
             card_replugs_on_last_fail: None,
             reads: VecDeque::new(),
+            #[cfg(feature = "audio")]
+            sounds: Vec::new(),
         }
+    }
+}
+
+/// Gives `name` the ready sound `feed`, replacing what it had (feature
+/// `audio`); `Fake::audio` hands it out from the turn on.
+#[cfg(feature = "audio")]
+fn give_sound(name: &str, feed: Arc<SoundFeed>) {
+    let mut script = script();
+    match script.sounds.iter_mut().find(|(n, _)| n == name) {
+        Some(slot) => slot.1 = feed,
+        None => script.sounds.push((name.to_string(), feed)),
     }
 }
 
@@ -203,6 +226,22 @@ impl SourceDriver for Fake {
 
     fn retries_after_settings_change(&self) -> bool {
         self.name == GAME
+    }
+
+    /// Hands out the scripted ready sound for this source (rows W4, W7):
+    /// the loop sees the same feed every turn, as a source that converted
+    /// its sound already would. The hand-out doubles as the loop-turn
+    /// counter the sound tests wait on — the loop is one thread, so the
+    /// second hand-out after a change proves the turn that ran the change
+    /// is over.
+    #[cfg(feature = "audio")]
+    fn audio(&self) -> Option<crate::network_feed::StreamAudio<'_>> {
+        let feed = script().sounds.iter().find(|(n, _)| n == &self.name).map(|(_, f)| Arc::clone(f))?;
+        self.call("audio");
+        Some(crate::network_feed::StreamAudio {
+            name: &self.name,
+            sound: crate::network_feed::StreamSound::Ready(feed),
+        })
     }
 }
 
@@ -868,6 +907,260 @@ fn pace_step(due: &mut Option<Instant>, start: Instant, now: f64) -> f64 {
     let (wait, next) = crate::capture_loop::pace(*due, now, crate::capture_loop::pacing_interval(LIMIT_60));
     *due = Some(next);
     wait.as_secs_f64() * 1000.0
+}
+
+// ---------------------------------------------------------------------
+// Plan T9 (rows W4, W7): ready sound through the loop
+// ---------------------------------------------------------------------
+//
+// The player is the pipeline's test playback (feature `test-support` of
+// core_pipeline), which is never started, so no sound device is touched.
+// The test is the source: it starts a `SoundFeed` and writes into it, and
+// reads back what the player would play. Registration is watched through
+// the "audio" hand-outs `Fake::audio` records — the loop is one thread,
+// so the second hand-out after a change proves the turn that ran the
+// change is over; never a sleep.
+
+/// The loop's audio pipeline (feature `audio`).
+#[cfg(feature = "audio")]
+fn pipeline(running: &TestLoop) -> std::sync::MutexGuard<'_, core_pipeline::audio::AudioPipeline> {
+    running.audio.lock().expect("the audio pipeline is not poisoned")
+}
+
+/// 16-bit 48 kHz stereo, the format the tests write into their feeds.
+#[cfg(feature = "audio")]
+fn feed_format() -> SoundFormat {
+    SoundFormat::new(SampleKind::I16, 2, PLAYER_RATE).expect("a valid format")
+}
+
+/// Little-endian bytes of `samples`, as a source writes them into a feed.
+#[cfg(feature = "audio")]
+fn le_bytes(samples: &[i16]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+/// Distinct samples for one feed; the seed keeps two feeds' sound apart.
+#[cfg(feature = "audio")]
+fn samples(seed: i16) -> Vec<i16> {
+    (0..480).map(|i| (i as i32 * 37 + i32::from(seed)) as i16).collect()
+}
+
+/// What the player would play now; silence when it has none.
+#[cfg(feature = "audio")]
+fn heard(running: &TestLoop, len: usize) -> Vec<i16> {
+    let mut out = vec![0i16; len];
+    pipeline(running).read_test_playback(&mut out);
+    out
+}
+
+/// Waits until the feed handed out now is registered: the hand-out that
+/// follows the change proves the registering turn is over (feature
+/// `audio`; the loop is one thread).
+#[cfg(feature = "audio")]
+fn wait_registered(running: &TestLoop) {
+    let handouts = calls("game audio");
+    wait("the feed to be registered", running, || calls("game audio") >= handouts + 2);
+}
+
+/// Rows W4, W7: a source hands a ready feed through the loop; the player
+/// reads exactly the samples the test (the source) wrote, bit for bit.
+#[cfg(feature = "audio")]
+#[test]
+fn a_ready_feed_is_played_by_the_player() {
+    let feed = Arc::new(SoundFeed::new());
+    let running = start(vec![game()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    // The player before any sound exists: registering the feed puts its
+    // ring into the player, and a real switch empties the ring (row W6),
+    // so the test writes only once the registration ran.
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&feed));
+    wait_registered(&running);
+
+    // The test is the source: start the feed and write 16-bit 48 kHz
+    // stereo; the player must give exactly these samples back.
+    let want = samples(11);
+    feed.start(feed_format());
+    feed.write(&le_bytes(&want));
+    wait("the player to read the feed's sound", &running, || heard(&running, want.len()) == want);
+    running.stop();
+}
+
+/// Rows W4, W7: switching to another source gives silence, what is
+/// written into the old feed afterwards is not heard (it was stopped),
+/// and switching back with a NEW feed plays only the new one's sound.
+#[cfg(feature = "audio")]
+#[test]
+fn switching_away_gives_silence_and_a_new_feed_plays_only_itself() {
+    let first = Arc::new(SoundFeed::new());
+    let running = start(vec![game(), desk()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&first));
+    wait_registered(&running);
+
+    let want = samples(11);
+    first.start(feed_format());
+    first.write(&le_bytes(&want));
+    wait("the player to read the game's sound", &running, || heard(&running, want.len()) == want);
+
+    // Switch to the desk source: the player goes silent, and the old feed
+    // is stopped — a write into it is ignored, so nothing is heard.
+    switch(&running, 1);
+    wait_calls(&running, "desk open -", 1);
+    // Enough turns for the game session's cleanup, which runs within the
+    // switch or the turn right after it.
+    let before = script().pictures;
+    wait("the switch to settle", &running, || script().pictures >= before + 3);
+    assert!(heard(&running, want.len()).iter().all(|&s| s == 0), "the player gives silence");
+    first.write(&le_bytes(&want));
+    assert_eq!(first.ring_buffer().available(), 0, "the old feed must be stopped");
+    assert!(heard(&running, want.len()).iter().all(|&s| s == 0), "the old feed's sound is not heard");
+
+    // Switch back with a NEW feed: only the new one's sound plays.
+    let second = Arc::new(SoundFeed::new());
+    give_sound(GAME, Arc::clone(&second));
+    switch(&running, 0);
+    wait_calls(&running, "game open -", 2);
+    wait_registered(&running);
+    let want2 = samples(29);
+    second.start(feed_format());
+    second.write(&le_bytes(&want2));
+    wait("the player to read the new feed's sound", &running, || heard(&running, want2.len()) == want2);
+    first.write(&le_bytes(&want));
+    assert!(heard(&running, want2.len()).iter().all(|&s| s == 0), "only the new feed plays");
+    running.stop();
+}
+
+/// Rows W4, W7: the same source gets a new feed while it runs (a
+/// reconnect): the player follows the new feed, and the old one is
+/// silent — a write into it is ignored.
+#[cfg(feature = "audio")]
+#[test]
+fn a_reconnect_with_a_new_feed_is_followed_by_the_player() {
+    let first = Arc::new(SoundFeed::new());
+    let running = start(vec![game()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&first));
+    wait_registered(&running);
+
+    let want = samples(11);
+    first.start(feed_format());
+    first.write(&le_bytes(&want));
+    wait("the player to read the first feed's sound", &running, || heard(&running, want.len()) == want);
+
+    // The source reconnects: a new feed for the same name.
+    let second = Arc::new(SoundFeed::new());
+    give_sound(GAME, Arc::clone(&second));
+    wait_registered(&running);
+
+    // The old feed is stopped: a write into it is ignored.
+    first.write(&le_bytes(&want));
+    assert_eq!(first.ring_buffer().available(), 0, "the old feed must be stopped");
+
+    let want2 = samples(29);
+    second.start(feed_format());
+    second.write(&le_bytes(&want2));
+    wait("the player to read the new feed's sound", &running, || heard(&running, want2.len()) == want2);
+    running.stop();
+}
+
+/// Row W4: an unchanged feed is not registered again — its unread sound
+/// survives many turns of the loop (the player never started, so nothing
+/// reads it); registering it again would empty the ring (row W6) and lose
+/// the sound.
+#[cfg(feature = "audio")]
+#[test]
+fn an_unchanged_feed_is_not_registered_again() {
+    let feed = Arc::new(SoundFeed::new());
+    let running = start(vec![game()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&feed));
+    wait_registered(&running);
+
+    // Unread sound: the test is the only writer, the player never runs.
+    let want = samples(11);
+    feed.start(feed_format());
+    feed.write(&le_bytes(&want));
+
+    // Many turns of the loop with the same feed handed out every time.
+    let before = script().pictures;
+    wait("many turns to pass", &running, || script().pictures >= before + 50);
+
+    assert_eq!(heard(&running, want.len()), want, "the unread sound must survive the turns");
+    running.stop();
+}
+
+/// Rows W4, W7: the source ends — its sound goes with the session, as a
+/// real session's channel would — and the player is silent; the feed was
+/// stopped, so a write into it is ignored.
+#[cfg(feature = "audio")]
+#[test]
+fn ending_the_source_gives_silence() {
+    let feed = Arc::new(SoundFeed::new());
+    let running = start(vec![game()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&feed));
+    wait_registered(&running);
+
+    let want = samples(11);
+    feed.start(feed_format());
+    feed.write(&le_bytes(&want));
+    wait("the player to read the feed's sound", &running, || heard(&running, want.len()) == want);
+
+    // The session ends and the sound goes with it.
+    {
+        let mut script = script();
+        script.video = Video::Ended;
+        script.end = (true, Some(VmStopped));
+        script.sounds.clear();
+    }
+    wait_calls(&running, "game ended", 1);
+    // The cleanup runs on a turn after the end — the driver still runs,
+    // but has no sound any more — and the loop keeps turning while parked.
+    wait(
+        "the session to be cleaned up",
+        &running,
+        || pipeline(&running).active_device_name().map(str::to_string) != Some(GAME.to_string()),
+    );
+    assert!(heard(&running, want.len()).iter().all(|&s| s == 0), "the player gives silence");
+    feed.write(&le_bytes(&want));
+    assert_eq!(feed.ring_buffer().available(), 0, "the feed must be stopped");
+    assert!(heard(&running, want.len()).iter().all(|&s| s == 0), "a write into the stopped feed is not heard");
+    running.stop();
+}
+
+/// Rows W4, W7: the last source is removed — the loop goes idle, the
+/// sound is unregistered and stopped, and the player is silent.
+#[cfg(feature = "audio")]
+#[test]
+fn removing_the_last_source_gives_silence() {
+    let feed = Arc::new(SoundFeed::new());
+    let running = start(vec![game()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&feed));
+    wait_registered(&running);
+
+    let want = samples(11);
+    feed.start(feed_format());
+    feed.write(&le_bytes(&want));
+    wait("the player to read the feed's sound", &running, || heard(&running, want.len()) == want);
+
+    // The window removes the last source: the loop goes idle.
+    apply(&running, vec![]);
+    wait(
+        "the idle state",
+        &running,
+        || pipeline(&running).active_device_name().map(str::to_string) != Some(GAME.to_string()),
+    );
+    assert!(heard(&running, want.len()).iter().all(|&s| s == 0), "the player gives silence");
+    feed.write(&le_bytes(&want));
+    assert_eq!(feed.ring_buffer().available(), 0, "the feed must be stopped");
+    running.stop();
 }
 
 // ---------------------------------------------------------------------
@@ -2052,6 +2345,358 @@ mod cards {
             script().pictures > before
         });
         assert_eq!(calls("card open"), 5, "the start, three tries and one more: {:?}", script().calls);
+        running.stop();
+    }
+
+    // ---- Plan T9: the capture loop's sound retries (rows N8–N12) ----
+    //
+    // The tests drive the loop's own sound-retry setup: a recording fake
+    // restart that never touches a sound device, and waits of
+    // `Duration::ZERO` where the tries must run back to back. A due try
+    // fires on the next loop pass, so a chain's call count is stable once
+    // it ends — the tests read the count, wait for more pictures, and
+    // compare; never a sleep.
+
+    /// The sound calls a recording fake restart was given, in order: the
+    /// card's name and the path it was called with.
+    #[cfg(feature = "audio")]
+    type SoundCalls = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    /// A restart that records every call and succeeds from call
+    /// `succeed_from` onwards (1-based); the calls before it fail with a
+    /// scripted error. It never touches the pipeline, so a loop test can
+    /// never reach a sound device.
+    #[cfg(feature = "audio")]
+    fn recording_restart(calls: SoundCalls, succeed_from: Arc<AtomicUsize>) -> crate::capture_loop::SoundRestart {
+        Box::new(move |_audio, name: &str, path: Option<&str>| {
+            let count = {
+                let mut calls = calls.lock().expect("the sound calls are not poisoned");
+                calls.push((name.to_string(), path.map(str::to_string)));
+                calls.len()
+            };
+            if count >= succeed_from.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(core_pipeline::audio::AudioError::NoCaptureDevice(format!(
+                    "Device '{name}' not found"
+                )))
+            }
+        })
+    }
+
+    /// The sound calls recorded so far, in order.
+    #[cfg(feature = "audio")]
+    fn sound_calls(calls: &SoundCalls) -> Vec<(String, Option<String>)> {
+        calls.lock().expect("the sound calls are not poisoned").clone()
+    }
+
+    /// Waits until `count` sound calls were recorded.
+    #[cfg(feature = "audio")]
+    fn wait_sound_calls(running: &TestLoop, calls: &SoundCalls, count: usize) {
+        wait(
+            &format!("{count} sound calls"),
+            running,
+            || sound_calls(calls).len() >= count,
+        );
+    }
+
+    /// "No more calls while more pictures arrive": the count is read, then
+    /// the test waits until more pictures came through the scripted card —
+    /// never a sleep — and the count is compared.
+    #[cfg(feature = "audio")]
+    fn no_more_sound_calls(running: &TestLoop, calls: &SoundCalls) {
+        let count = sound_calls(calls).len();
+        let before = script().pictures;
+        wait("more pictures", running, || script().pictures > before + 5);
+        assert_eq!(sound_calls(calls).len(), count, "no sound call while the picture goes on");
+    }
+
+    /// Starts the loop on the first of `devices` with a sound-retry setup
+    /// the test drives (plan T9): `waits` between the tries — usually
+    /// `Duration::ZERO`, so a due try fires on the next loop pass — and the
+    /// recording restart that succeeds from call `succeed_from` onwards.
+    /// Returns the loop, the calls the restart was given, and the card
+    /// watch. Built like [`start_returning`].
+    #[cfg(feature = "audio")]
+    fn start_retrying(
+        devices: Vec<ConfigDevice>,
+        waits: Vec<Duration>,
+        succeed_from: usize,
+        setup: impl FnOnce(&mut Script),
+    ) -> (TestLoop, SoundCalls, device_manager::CardWatch) {
+        start_retrying_until(devices, waits, Arc::new(AtomicUsize::new(succeed_from)), setup)
+    }
+
+    /// Like [`start_retrying`], for a test that decides later from which
+    /// call on the sound is found.
+    #[cfg(feature = "audio")]
+    fn start_retrying_until(
+        devices: Vec<ConfigDevice>,
+        waits: Vec<Duration>,
+        succeed_from: Arc<AtomicUsize>,
+        setup: impl FnOnce(&mut Script),
+    ) -> (TestLoop, SoundCalls, device_manager::CardWatch) {
+        std::env::remove_var("POUNCELOT_MOCK");
+        let watch = device_manager::CardWatch::default();
+        let calls: SoundCalls = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut script = script();
+            *script = Script::new();
+            setup(&mut script);
+        }
+        let config = AppConfig { devices, ..Default::default() };
+        let sound_retry = crate::capture_loop::SoundRetry {
+            waits,
+            restart: recording_restart(Arc::clone(&calls), succeed_from),
+        };
+        let running = TestLoop::start_with_sound_retry(
+            config,
+            0,
+            fake_for,
+            open_fake_card,
+            crate::capture_loop::CardReturn { watch: watch.clone(), delay: Duration::ZERO },
+            sound_retry,
+        );
+        (running, calls, watch)
+    }
+
+    /// Plan T9, row N8: the first two tries fail, the third succeeds —
+    /// exactly three calls, then none while more pictures arrive. Every
+    /// call carries the card's name and its path.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_sound_found_on_the_third_try_stops_there() {
+        let path = CardPath::new();
+        let (running, calls, _watch) = start_retrying(
+            vec![path.device()],
+            vec![Duration::ZERO; 4],
+            3,
+            |script| script.video = Video::Pictures,
+        );
+        wait_sound_calls(&running, &calls, 3);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), 3, "exactly three calls: {recorded:?}");
+        for (name, call_path) in &recorded {
+            assert_eq!(name, "card", "the card's name");
+            assert_eq!(call_path.as_deref(), Some(path.path.as_str()), "the card's path");
+        }
+        no_more_sound_calls(&running, &calls);
+        running.stop();
+    }
+
+    /// Plan T9, row N9: every try fails — exactly 1 + 4 calls, then none
+    /// while more pictures arrive, and the picture goes on.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_sound_never_found_tries_once_and_four_retries() {
+        let path = CardPath::new();
+        let (running, calls, _watch) = start_retrying(
+            vec![path.device()],
+            vec![Duration::ZERO; 4],
+            usize::MAX,
+            |script| script.video = Video::Pictures,
+        );
+        wait_sound_calls(&running, &calls, 5);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), 5, "the try at the switch and four retries: {recorded:?}");
+        for (name, call_path) in &recorded {
+            assert_eq!(name, "card");
+            assert_eq!(call_path.as_deref(), Some(path.path.as_str()));
+        }
+        assert!(!running.thread.is_finished(), "the thread lives on");
+        no_more_sound_calls(&running, &calls);
+        running.stop();
+    }
+
+    /// Plan T9, row N10: a card whose sound is not found waits a long time
+    /// — an hour, so no retry of it can fall due in a test. A switch to
+    /// another card whose sound is found at once ends the first card's
+    /// tries: no call for it any more.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_switched_away_card_does_not_try_again() {
+        let path = CardPath::new();
+        let other_path = CardPath::new();
+        let mut other = other_path.device();
+        other.name = "other".to_string();
+        let (running, calls, _watch) = start_retrying(
+            vec![path.device(), other],
+            // An hour: no retry of the first card can fall due in a test.
+            vec![Duration::from_secs(3600); 4],
+            // The first try fails; every call after the switch succeeds.
+            2,
+            |script| script.video = Video::Pictures,
+        );
+        wait_sound_calls(&running, &calls, 1);
+        settle();
+        assert_eq!(
+            sound_calls(&calls).len(),
+            1,
+            "the hour's wait keeps the first card's tries away"
+        );
+        switch(&running, 1);
+        wait_sound_calls(&running, &calls, 2);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), 2, "the switch replaced the old state: {recorded:?}");
+        assert_eq!(recorded[0], ("card".to_string(), Some(path.path.clone())));
+        assert_eq!(recorded[1], ("other".to_string(), Some(other_path.path.clone())));
+        no_more_sound_calls(&running, &calls);
+        running.stop();
+    }
+
+    /// Plan T9, row N10 with zero waits: the first card's tries run and
+    /// give up; a switch to another card starts the new source's own chain
+    /// — the calls after the switch are for the new card only.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn the_calls_after_a_switch_are_for_the_new_card_only() {
+        let path = CardPath::new();
+        let other_path = CardPath::new();
+        let mut other = other_path.device();
+        other.name = "other".to_string();
+        let (running, calls, _watch) = start_retrying(
+            vec![path.device(), other],
+            vec![Duration::ZERO; 4],
+            usize::MAX,
+            |script| script.video = Video::Pictures,
+        );
+        // The first card's chain: the try at the switch and four retries.
+        wait_sound_calls(&running, &calls, 5);
+        switch(&running, 1);
+        // The new source's own chain runs for the new card.
+        wait_sound_calls(&running, &calls, 10);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), 10, "two chains of 1 + 4: {recorded:?}");
+        for (name, call_path) in &recorded[..5] {
+            assert_eq!(name, "card");
+            assert_eq!(call_path.as_deref(), Some(path.path.as_str()));
+        }
+        for (name, call_path) in &recorded[5..] {
+            assert_eq!(name, "other", "the calls after the switch are for the new card");
+            assert_eq!(call_path.as_deref(), Some(other_path.path.as_str()));
+        }
+        no_more_sound_calls(&running, &calls);
+        running.stop();
+    }
+
+    /// Plan T9, row N10b: a rejected switch does not end the running card's
+    /// tries — the old source goes on, and the next due try still runs for
+    /// it.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_rejected_switch_does_not_end_the_tries() {
+        let path = CardPath::new();
+        let other_path = CardPath::new();
+        let mut other = other_path.device();
+        other.name = "other".to_string();
+        // The other card is claimed by another window: the switch is
+        // rejected and the old source goes on.
+        let _held = device_manager::claims::try_claim(&other_path.path).expect("hold the other claim");
+        let (running, calls, _watch) = start_retrying(
+            vec![path.device(), other],
+            // One try soon after the rejection, the one after it never: the
+            // count below cannot depend on how fast the test runs.
+            vec![Duration::from_millis(300), Duration::from_secs(3600)],
+            usize::MAX,
+            |script| script.video = Video::Pictures,
+        );
+        // The first card's try at the switch fails; the first retry is due
+        // 300 ms later.
+        wait_sound_calls(&running, &calls, 1);
+        switch(&running, 1);
+        wait(
+            "the rejection",
+            &running,
+            || {
+                problems(&running).last()
+                    == Some(&Some("other is in use in another Pouncelot window".to_string()))
+            },
+        );
+        // The running card's tries go on: the next retry still runs for it.
+        wait_sound_calls(&running, &calls, 2);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), 2, "the rejected switch changed nothing: {recorded:?}");
+        assert_eq!(recorded[1], ("card".to_string(), Some(path.path.clone())));
+        running.stop();
+    }
+
+    /// Plan T9, row N11 (plan T8c): a card is lost and comes back. The
+    /// retries pending at the loss do not go on — while the card is away
+    /// there are no calls — and the card that came back gets a new chain:
+    /// its first try fails, the next succeeds, all through the same path.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_returning_card_restarts_its_sound_tries() {
+        let path = CardPath::new();
+        let succeed_from = Arc::new(AtomicUsize::new(usize::MAX));
+        let (running, calls, watch) = start_retrying_until(
+            vec![path.device()],
+            vec![Duration::from_millis(300); 4],
+            Arc::clone(&succeed_from),
+            |script| script.video = Video::Pictures,
+        );
+        // The try at the switch fails; the retry is due 300 ms later.
+        wait_sound_calls(&running, &calls, 1);
+        // The card is lost while its retry is pending: its stream ends and
+        // its path is gone.
+        path.unplug();
+        script().video = Video::Ended;
+        wait_lost(&running, NOT_CONNECTED);
+        wait("the path to be watched", &running, || watch.is_watching());
+        // The pending retry did not go on: while the card is away there are
+        // no calls. A slow computer may have run a retry before the loss, so
+        // the calls are counted from here. The first try of the new chain
+        // fails, the one after it finds the sound.
+        let lost_at = sound_calls(&calls).len();
+        succeed_from.store(lost_at + 2, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(sound_calls(&calls).len(), lost_at, "the pending retry ended with the run");
+        // The card comes back by itself: the idle loop's return try opens
+        // it, and the run that starts gives it a new chain.
+        path.plug();
+        script().video = Video::Pictures;
+        let before = script().pictures;
+        wait(
+            "the card to come back",
+            &running,
+            || {
+                watch.check();
+                script().pictures > before
+            },
+        );
+        // The first try of the new chain fails, the next succeeds.
+        wait_sound_calls(&running, &calls, lost_at + 2);
+        settle();
+        let recorded = sound_calls(&calls);
+        assert_eq!(recorded.len(), lost_at + 2, "the retry of the new chain found it: {recorded:?}");
+        for (name, call_path) in &recorded {
+            assert_eq!(name, "card");
+            assert_eq!(call_path.as_deref(), Some(path.path.as_str()), "all through the same path");
+        }
+        no_more_sound_calls(&running, &calls);
+        running.stop();
+    }
+
+    /// A network source never leads to a sound call: its first "try"
+    /// starts silent, and the loop never searches for its sound.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_network_source_never_leads_to_a_sound_call() {
+        let (running, calls, _watch) = start_retrying(
+            vec![game()],
+            vec![Duration::ZERO; 4],
+            usize::MAX,
+            |script| script.video = Video::Pictures,
+        );
+        wait_calls(&running, "game open -", 1);
+        settle();
+        assert!(sound_calls(&calls).is_empty(), "a network source never leads to a call: {:?}", sound_calls(&calls));
+        assert!(!running.thread.is_finished(), "the thread lives on");
         running.stop();
     }
 }

@@ -171,8 +171,10 @@ impl SourceDriver for GameStreamDriver {
         let feed = self.feed.as_ref()?;
         Some(crate::network_feed::StreamAudio {
             name: &feed.name,
-            packets: feed.session.audio_receiver(),
-            opus_config: feed.session.opus_config(),
+            sound: crate::network_feed::StreamSound::Opus {
+                packets: feed.session.audio_receiver(),
+                config: feed.session.opus_config(),
+            },
         })
     }
 }

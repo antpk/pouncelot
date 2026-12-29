@@ -69,7 +69,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T8 | `chore/update-wgpu-egui` | 3.8 | Same pictures as before on every page; the earlier Windows and Mac builds are kept |
 | T8b | `chore/remove-unused-code` | 2.9 | The `telemetry` feature and the two benchmark functions without callers are gone; `--benchmark` works as before |
 | T8c | `feat/capture-card-comes-back` | 4.17 | A card that is plugged in again shows its picture without a choice, and never pulls the user away from another source |
-| T9 | `feat/sound-player` | 5.1 to 5.5 | The player accepts any device format and ready sound from any source |
+| T9 | `feat/sound-player` | 5.11, 5.1 to 5.5 | The player accepts any device format and ready sound from any source |
 | T10 | `feat/spice-sound` | 5.6, 5.7, SPICE part of 5.10 | The owner hears a VM |
 | T11 | `feat/rdp-sound` | 5.8, 5.9, RDP part of 5.10 | The owner hears a Windows machine |
 | T12 | `feat/windows-system-keys` | 6.2, 6.5 | Alt+Tab reaches the source and no key ever stays stuck; a lost connection gives the pointer back at once and ends control after the waiting time |
@@ -118,9 +118,15 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
   - A very short unplug and plug-in comes back too.
   - A loose cable (unplug and plug in four times within a minute): after three returns it stays away with "keeps disconnecting"; choosing it opens it, and it comes back by itself again.
   - Unplug it, choose another source, plug it in again: nothing changes on screen. Choosing the card opens it.
-  - Start Pouncelot with the card unplugged, then plug it in: the picture comes back. Its sound may stay off until a restart (see `deferred-work.md`).
+  - Start Pouncelot with the card unplugged, then plug it in: the picture and its own sound come back (5.11), never a microphone.
   - Choose it again while it is still away: the message comes again, and it still comes back once plugged in.
   - Pull only the card's HDMI cable: that is not a lost card.
+- 1.6 Listen to the new player (T9 tested it only with plain data, never with a sound device):
+  - A sound device that does not offer 16-bit 48 kHz stereo (another format, rate or number of channels) plays, at the right pitch and with left and right the right way round.
+  - A capture card with mono or 44.1 kHz sound plays at the right pitch and speed, on both sides.
+  - Switching sources is silent at once, and no old sound comes back later.
+  - Ready sound from a source is heard; the first real ones are SPICE (T10) and RDP (T11).
+  - A card whose sound appears later than its picture gets its sound within a few seconds. A card whose sound is never found stays silent, and the log says so once.
 
 ## Step 2: Tidy the repository
 
@@ -192,16 +198,18 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 
 ## Step 5: Sound
 
-- 5.1 cpal 0.17 to 0.18.
-- 5.2 The player uses a format the device offers: 16-bit or float, always correct for the number of channels. 150 lines in `audio.rs`.
-- 5.3 Too little sound in the buffer: `RingBuffer::read` leaves the end of the output untouched. Prove with a test whether old sound can be heard, then fill with silence. 30 lines.
-- 5.4 A source can hand over ready sound, not only GameStream's Opus. `source_driver.rs`, `network_feed.rs`, `capture_loop.rs`. 150 lines.
-- 5.5 Convert mono and other rates to 48 kHz stereo; also used when a device cannot play 48 kHz. 180 lines.
+- 5.1 cpal 0.17 to 0.18. **Done 2026-12-29.**
+- 5.2 The player uses a format the device offers: 16-bit or float, always correct for the number of channels. 150 lines in `audio.rs`. **Done 2026-12-29.**
+- 5.3 Too little sound in the buffer: `RingBuffer::read` leaves the end of the output untouched. Prove with a test whether old sound can be heard, then fill with silence. 30 lines. **Done 2026-12-29.** Old sound could be heard; the rest is now silence.
+- 5.4 A source can hand over ready sound, not only GameStream's Opus. `source_driver.rs`, `network_feed.rs`, `capture_loop.rs`. 150 lines. **Done 2026-12-29.** `SoundFeed` in `core_pipeline/src/sound_feed.rs`; only a test source uses it until T10 and T11.
+- 5.5 Convert mono and other rates to 48 kHz stereo; also used when a device cannot play 48 kHz. 180 lines. **Done 2026-12-29.**
 - 5.6 SPICE: collect the sound. Turn it on, keep the playback channel, connect the data signal by hand (the Rust library leaves it out). 200 lines. Check that spice-gtk does not also play it itself.
 - 5.7 SPICE and Incus: connect it to the player. 80 lines.
 - 5.8 RDP: add `ironrdp-rdpsnd` 0.12, whose requirements match our pinned versions, uncompressed sound only. 200 lines.
 - 5.9 RDP: connect it to the player; silence on switch and reconnect. 100 lines.
 - 5.10 One hour of sound from each kind: does the delay grow, does it click? Only then decide whether clock correction is needed.
+- 5.11 A capture card that was missing when Pouncelot started, or whose sound was, gets its sound when it is plugged in, without a restart. Built in T9 before 5.1 (`plan-t9-sound-player.md`). **Done 2026-12-29.**
+  - Decided by the owner on 2026-12-28: Pouncelot never opens the computer's default input for a card, because that can be a microphone. When a card's sound is not found, it stays silent, and one line in the log names the card and says how to set its sound by hand. Names set by hand (`audio_input_device`) that work today keep working. Someone who got a card's sound through the default input has to set the device once.
 
 Not now: VNC sound (neither `vnc-rs` nor basic VNC carries it), microphones, surround sound.
 

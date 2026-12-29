@@ -7,6 +7,8 @@ use crate::capture_loop::{
     WindowProxy,
     CARD_RETURN_DELAY,
 };
+#[cfg(feature = "audio")]
+use crate::capture_loop::SoundRetry;
 use device_manager::AppConfig;
 use log::info;
 use remote_input::InputRegistry;
@@ -92,6 +94,10 @@ pub(crate) fn start(
         crate::drivers::driver_for,
         open_card,
         CardReturn { watch: card_watch, delay: CARD_RETURN_DELAY },
+        // Plan T9: the production sound-retry setup — the four waits and the
+        // real restart of the sound search.
+        #[cfg(feature = "audio")]
+        SoundRetry::production(),
         #[cfg(feature = "audio")]
         Arc::clone(audio_pipeline),
     );
