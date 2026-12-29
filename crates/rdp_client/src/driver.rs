@@ -837,6 +837,10 @@ fn takes_input(flags: InputFlags) -> bool {
 }
 
 #[cfg(test)]
+#[path = "driver_sound_tests.rs"]
+mod driver_sound_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use core_pipeline::SoundSink;
@@ -853,7 +857,7 @@ mod tests {
     use std::borrow::Cow;
 
     /// A sink that does nothing.
-    fn sink() -> SoundSink {
+    pub(super) fn sink() -> SoundSink {
         Box::new(|_| {})
     }
 
@@ -881,7 +885,7 @@ mod tests {
     /// and its bytes, as the library's own encoders make them. The
     /// initiator id is the user channel id, as in a real session; MCS
     /// encodes it relative to 1001, so it must not be zero.
-    fn server_frame(channel_id: u16, chunk: &[u8]) -> Vec<u8> {
+    pub(super) fn server_frame(channel_id: u16, chunk: &[u8]) -> Vec<u8> {
         let indication = ironrdp_pdu::mcs::SendDataIndication {
             initiator_id: 1003,
             channel_id,
@@ -892,7 +896,7 @@ mod tests {
 
     /// One channel chunk as the server sends it: a channel PDU header
     /// declaring `length` bytes with `flags`, followed by `data`.
-    fn chunk(flags: ChannelControlFlags, length: u32, data: &[u8]) -> Vec<u8> {
+    pub(super) fn chunk(flags: ChannelControlFlags, length: u32, data: &[u8]) -> Vec<u8> {
         let mut out = encode_vec(&ChannelPduHeader { length, flags }).expect("the header encodes");
         out.extend_from_slice(data);
         out
@@ -900,7 +904,7 @@ mod tests {
 
     /// A complete server format message: one RDPSND AudioFormat PDU in a
     /// single first-and-last fragment.
-    fn format_message() -> Vec<u8> {
+    pub(super) fn format_message() -> Vec<u8> {
         let format = AudioFormat {
             format: WaveFormat::PCM,
             n_channels: 2,
