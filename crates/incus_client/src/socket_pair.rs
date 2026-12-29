@@ -184,9 +184,8 @@ fn check(a: TcpStream, b: TcpStream, limit: Duration) -> Result<SocketPair> {
     expect(&b, &a)?;
     let (mut a, mut b) = (a, b);
     exchange_numbers(&mut a, &mut b, limit)?;
-    // Done: blocking mode, no read timeout, TCP_NODELAY on both.
-    for s in [&mut a, &mut b] {
-        s.set_nonblocking(false)?;
+    // Done: still in blocking mode; no read timeout, TCP_NODELAY on both.
+    for s in [&a, &b] {
         s.set_read_timeout(None)?;
         s.set_nodelay(true)?;
     }
@@ -194,43 +193,54 @@ fn check(a: TcpStream, b: TcpStream, limit: Duration) -> Result<SocketPair> {
 }
 
 /// Sends 16 new random bytes each way and compares them at the other end; a
-/// difference means a wrong partner. `limit` covers the whole exchange:
-/// every read waits at most the time that is left, so a partner that is
-/// silent or sends one byte at a time cannot stretch it.
+/// difference means a wrong partner. `limit` covers the whole exchange.
 fn exchange_numbers(a: &mut TcpStream, b: &mut TcpStream, limit: Duration) -> Result<()> {
     use ring::rand::{SecureRandom, SystemRandom};
     let start = Instant::now();
-    let mut numbers = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut numbers)
-        .map_err(|_| Error::other("random source failed"))?;
+    // They come from `call_each_other` in non-blocking mode; the read
+    // timeouts below only work on blocking sockets.
+    a.set_nonblocking(false)?;
+    b.set_nonblocking(false)?;
+    let mut numbers = [[0u8; 16]; 2];
+    let [there, back] = &mut numbers;
+    for number in [&mut *there, &mut *back] {
+        SystemRandom::new()
+            .fill(number)
+            .map_err(|_| Error::other("random source failed"))?;
+    }
     let left = || limit.saturating_sub(start.elapsed());
-    let mut got = [0u8; 16];
-    // From a to b, then from b to a.
-    set_read_deadline(a, left())?;
-    a.write_all(&numbers[..16])?;
-    set_read_deadline(b, left())?;
-    b.read_exact(&mut got)?;
-    if got != numbers[..16] {
+    // 16 bytes always fit in the send buffer of a new connection, so these
+    // writes do not wait.
+    a.write_all(there)?;
+    if read_number(b, left)? != *there {
         return Err(ErrorKind::PermissionDenied.into());
     }
-    set_read_deadline(b, left())?;
-    b.write_all(&numbers[16..])?;
-    set_read_deadline(a, left())?;
-    a.read_exact(&mut got)?;
-    if got != numbers[16..] {
+    b.write_all(back)?;
+    if read_number(a, left)? != *back {
         return Err(ErrorKind::PermissionDenied.into());
     }
     Ok(())
 }
 
-/// Sets a read timeout to the time that is left; when none is left, the
-/// exchange stops with TimedOut.
-fn set_read_deadline(s: &TcpStream, left: Duration) -> Result<()> {
-    if left.is_zero() {
-        return Err(ErrorKind::TimedOut.into());
+/// Reads one number. Every single read waits at most the time that is left,
+/// so a partner that is silent or sends one byte at a time cannot stretch it.
+fn read_number(s: &mut TcpStream, left: impl Fn() -> Duration) -> Result<[u8; 16]> {
+    let mut number = [0u8; 16];
+    let mut rest = &mut number[..];
+    while !rest.is_empty() {
+        let left = left();
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        s.set_read_timeout(Some(left))?;
+        match s.read(rest) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(size) => rest = &mut rest[size..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
-    s.set_read_timeout(Some(left))
+    Ok(number)
 }
 
 #[cfg(test)]

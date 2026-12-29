@@ -73,8 +73,20 @@ fn s3_silent_partner_times_out() {
     assert!(start.elapsed() < Duration::from_millis(1300));
 }
 
-/// S3 slow partner: a far end that sends one wrong byte every 50 ms also ends
-/// with an error, and the whole exchange takes less than limit + 1 s.
+/// The sockets come from `call_each_other` in non-blocking mode; the exchange
+/// must still wait for the numbers instead of giving up at once.
+#[test]
+fn the_exchange_waits_on_sockets_that_do_not_block() {
+    let (mut a, _silent1) = connected_pair();
+    let (mut b, _silent2) = connected_pair();
+    a.set_nonblocking(true).unwrap();
+    b.set_nonblocking(true).unwrap();
+    let err = exchange_numbers(&mut a, &mut b, Duration::from_millis(300)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+}
+
+/// S3 slow partner: a far end that sends one byte every 100 ms does not
+/// stretch the limit: 16 bytes would take 1.5 s, the limit is 300 ms.
 #[test]
 fn s3_slow_partner_ends_with_an_error() {
     let (a, _silent) = connected_pair();
@@ -86,14 +98,14 @@ fn s3_slow_partner_ends_with_an_error() {
             if slow.write_all(&[0xA5]).is_err() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(100));
         }
     });
     let mut a = a;
     let mut b = b;
     let start = Instant::now();
     let err = exchange_numbers(&mut a, &mut b, Duration::from_millis(300)).unwrap_err();
-    assert!(err.kind() == ErrorKind::PermissionDenied || err.kind() == ErrorKind::TimedOut);
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
     assert!(start.elapsed() < Duration::from_millis(1300));
 }
 
