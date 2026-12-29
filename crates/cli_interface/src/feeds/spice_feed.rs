@@ -7,11 +7,19 @@ use std::time::Instant;
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
 use core_pipeline::VideoCaptureProvider;
+#[cfg(feature = "audio")]
+use core_pipeline::sound_convert::{SampleKind, SoundFormat};
+#[cfg(feature = "audio")]
+use core_pipeline::sound_feed::SoundFeed;
 use incus_client::api::ApiError;
 use incus_client::bridge::Bridge;
 use log::{info, warn};
 use pouncelot_config::{SourceKind, SpiceConfig, SpiceIncusConfig, SpiceLoginKind};
-use spice_client::{Endpoint, SpiceErrorHandle, SpiceProvider, SpiceTarget};
+// `SoundSink` is a spice_client type that always exists; only making a
+// sink is gated behind `audio` (row C7).
+use spice_client::{Endpoint, SoundSink, SpiceErrorHandle, SpiceProvider, SpiceTarget};
+#[cfg(feature = "audio")]
+use spice_client::SoundEvent;
 use windowing::NetworkFeedStatus;
 
 use crate::driver_feed::{
@@ -44,6 +52,11 @@ pub(crate) struct SpiceDriver {
     password_saved: bool,
     /// The Incus client's folder; `None` is the user's own.
     incus_dir: Option<PathBuf>,
+    /// The session's sound (T10): the source's name and the feed its
+    /// sink writes into. A new feed per `open` (row C3); dropped with
+    /// the session at `ended` and `stop` (row C4).
+    #[cfg(feature = "audio")]
+    sound: Option<(String, Arc<SoundFeed>)>,
 }
 
 impl SpiceDriver {
@@ -59,6 +72,7 @@ impl SpiceDriver {
         password: Option<device_manager::Password>,
         max_fps: u32,
         input: Option<(Arc<remote_input::InputSlot>, u64)>,
+        sound: Option<SoundSink>,
     ) -> Box<dyn VideoCaptureProvider> {
         let target = SpiceTarget {
             host: spice.host.trim().to_string(),
@@ -67,7 +81,7 @@ impl SpiceDriver {
             ca_file: spice.ca_file.clone(),
             max_fps,
         };
-        let provider = SpiceProvider::connect_with_input(target, input);
+        let provider = SpiceProvider::connect_with_sound(target, input, sound);
         self.handle = Some(Handle::Direct(provider.error_handle()));
         // The TLS port when set, else the plain port. Never the password.
         let port = spice.endpoint_port().map_or("no port".to_string(), |port| port.to_string());
@@ -85,6 +99,11 @@ impl SourceDriver for SpiceDriver {
         self.password_saved = false;
         self.waiting = None;
         self.pictured = false;
+        #[cfg(feature = "audio")]
+        {
+            // A re-open starts a new session: the old sound is gone.
+            self.sound = None;
+        }
         let device = ctx.device()?;
         let SourceKind::Spice(spice) = device.kind() else {
             return Err(cannot_open(format!("device '{}' has no SPICE config", device.name)));
@@ -112,14 +131,35 @@ impl SourceDriver for SpiceDriver {
             None
         };
         let max_fps = ctx.config.pipeline.fps;
+        // The session's sound: a new feed per open, only when the
+        // settings allow it (rows C1-C3) — the same question the
+        // capture cards ask in `startup/audio_start.rs`. The sink goes
+        // to the session; the feed stays with the driver until the
+        // session ends (row C4). Without the `audio` feature there is
+        // no sound at all (row C7).
+        #[cfg(feature = "audio")]
+        let (sink, feed) = match ctx.config.audio_enabled_for(device) {
+            true => {
+                let feed = Arc::new(SoundFeed::new());
+                (Some(sound_sink(Arc::clone(&feed))), Some(feed))
+            }
+            false => (None, None),
+        };
+        #[cfg(not(feature = "audio"))]
+        let sink = None;
         let video = match &spice.incus {
             Some(incus) => {
-                let provider = start_incus(self.incus_dir.clone(), incus, max_fps, input);
+                let provider = start_incus(self.incus_dir.clone(), incus, max_fps, input, sink);
                 self.handle = Some(Handle::Incus(provider.handle()));
                 Box::new(provider)
             }
-            None => self.start_direct(&device.name, spice, password, max_fps, input),
+            None => self.start_direct(&device.name, spice, password, max_fps, input, sink),
         };
+        // The session runs: the feed is the driver's sound from now on.
+        #[cfg(feature = "audio")]
+        if let Some(feed) = feed {
+            self.sound = Some((device.name.clone(), feed));
+        }
         Ok(Session {
             video,
             pool: FramePool::new(DEFAULT_POOL_CAPACITY),
@@ -164,6 +204,11 @@ impl SourceDriver for SpiceDriver {
     }
 
     fn ended(&mut self, now: Instant) -> SessionEnd {
+        #[cfg(feature = "audio")]
+        {
+            // The session is over: its sound is silent at once (row C4).
+            self.sound = None;
+        }
         let handle = self.handle.take();
         let (mut action, reason) = match &handle {
             Some(Handle::Direct(handle)) => {
@@ -190,6 +235,51 @@ impl SourceDriver for SpiceDriver {
     fn password_saved(&mut self) {
         self.password_saved = true;
     }
+
+    /// Ends the session before another source is opened: the sound goes
+    /// silent at once (row C4).
+    #[cfg(feature = "audio")]
+    fn stop(&mut self) {
+        self.sound = None;
+    }
+
+    /// The session's sound (row C1): the ready feed under the source's
+    /// name, as [`crate::network_feed::sync_network_audio`] expects it.
+    #[cfg(feature = "audio")]
+    fn audio(&self) -> Option<crate::network_feed::StreamAudio<'_>> {
+        let (name, feed) = self.sound.as_ref()?;
+        Some(crate::network_feed::StreamAudio {
+            name: name.as_str(),
+            sound: crate::network_feed::StreamSound::Ready(Arc::clone(feed)),
+        })
+    }
+}
+
+/// The session's sound sink (row C6): the playback channel's events move
+/// one [`SoundFeed`]. A format the player refuses — channels that do not
+/// fit a `u16`, or anything outside the format's limits — gets one log
+/// line and a stop, so the feed stays silent instead of carrying sound
+/// nobody can play.
+#[cfg(feature = "audio")]
+fn sound_sink(feed: Arc<SoundFeed>) -> SoundSink {
+    Box::new(move |event| match event {
+        SoundEvent::Start { channels, rate } => {
+            let format = u16::try_from(channels)
+                .ok()
+                .and_then(|channels| SoundFormat::new(SampleKind::I16, channels, rate).ok());
+            match format {
+                Some(format) => feed.start(format),
+                None => {
+                    warn!(
+                        "SPICE sound: {channels} channels at {rate} Hz are not accepted — staying silent"
+                    );
+                    feed.stop();
+                }
+            }
+        }
+        SoundEvent::Data(bytes) => feed.write(bytes),
+        SoundEvent::Stop => feed.stop(),
+    })
 }
 
 /// The capture source of an Incus VM. Everything that touches the config
@@ -199,6 +289,7 @@ pub(crate) fn start_incus(
     incus: &SpiceIncusConfig,
     max_fps: u32,
     input: Option<(Arc<remote_input::InputSlot>, u64)>,
+    sound: Option<SoundSink>,
 ) -> IncusProvider {
     let (remote, project, instance) =
         (incus.remote.clone(), incus.project.clone(), incus.instance.clone());
@@ -230,7 +321,7 @@ pub(crate) fn start_incus(
             ca_file: None,
             max_fps,
         };
-        Box::new(SpiceProvider::connect_with_input(target, input))
+        Box::new(SpiceProvider::connect_with_sound(target, input, sound))
     };
     IncusProvider::start(vm, open, start_screen)
 }
@@ -270,8 +361,13 @@ mod tests {
             project: "default".to_string(),
             instance: "vm".to_string(),
         };
-        let mut provider =
-            crate::spice_feed::start_incus(Some(dir.path().to_path_buf()), &incus, 30, None);
+        let mut provider = crate::spice_feed::start_incus(
+            Some(dir.path().to_path_buf()),
+            &incus,
+            30,
+            None,
+            None,
+        );
         let handle = provider.handle();
         for _ in 0..50 {
             provider.next_frame_rgba();
@@ -284,5 +380,162 @@ mod tests {
             handle.end_action(),
             crate::driver_feed::DriverFeedAction::Park(windowing::NetworkFeedStatus::VmNotFound)
         );
+    }
+
+    /// The sound of a SPICE source (T10 rows C1 to C6): the driver makes a
+    /// feed when the settings allow it, hands it out under the source's
+    /// name, and drops it with the session. No server and no sound device:
+    /// the sessions fail on their own threads, which is none of this's
+    /// business.
+    #[cfg(feature = "audio")]
+    mod sound {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use crate::network_feed::StreamSound;
+        use crate::source_driver::{OpenContext, Session, SourceDriver};
+        use crate::spice_feed::{sound_sink, SpiceDriver};
+        use core_pipeline::sound_feed::SoundFeed;
+        use pouncelot_config::DeviceAudioSettings;
+        use remote_input::InputRegistry;
+        use spice_client::SoundEvent;
+
+        /// One direct SPICE device named "Fake SPICE" on port 1 of this
+        /// machine: the session fails fast on its own thread.
+        fn direct_config() -> device_manager::AppConfig {
+            crate::spice_start_tests::tests::spice_config(
+                "    spice:\n      host: 127.0.0.1\n      port: 1",
+            )
+        }
+
+        /// Opens the first source of `config`, as the capture loop does.
+        fn open(driver: &mut SpiceDriver, config: &device_manager::AppConfig) -> Session {
+            let ctx = OpenContext { config, index: 0, input: &InputRegistry::new(), app: None };
+            driver.open(&ctx).expect("the source opens")
+        }
+
+        /// The ready feed the driver hands out.
+        fn ready_feed(driver: &SpiceDriver) -> Arc<SoundFeed> {
+            let audio = driver.audio().expect("the source has sound");
+            match audio.sound {
+                StreamSound::Ready(feed) => feed,
+                StreamSound::Opus { .. } => panic!("a SPICE source never brings Opus"),
+            }
+        }
+
+        /// Row C1: sound on — `open` leaves a ready feed under the source's
+        /// name.
+        #[test]
+        fn sound_on_gives_a_ready_feed_under_the_source_name() {
+            let config = direct_config();
+            let mut driver = SpiceDriver::default();
+            let _session = open(&mut driver, &config);
+            let audio = driver.audio().expect("sound is on by default");
+            assert_eq!(audio.name, "Fake SPICE");
+            assert!(matches!(audio.sound, StreamSound::Ready(_)));
+        }
+
+        /// Row C2: sound off — globally or for this source — `open` makes no
+        /// feed and `audio` gives nothing.
+        #[test]
+        fn sound_off_gives_no_feed() {
+            // Globally off: the global switch wins over everything.
+            let mut config = direct_config();
+            config.audio.enabled = false;
+            let mut driver = SpiceDriver::default();
+            let _session = open(&mut driver, &config);
+            assert!(driver.audio().is_none());
+
+            // Off for this source alone, through the per-device map.
+            let mut config = direct_config();
+            config.audio.per_device.insert(
+                "Fake SPICE".to_string(),
+                DeviceAudioSettings {
+                    audio_enabled: Some(false),
+                    audio_input_device: None,
+                    sample_rate: None,
+                },
+            );
+            let mut driver = SpiceDriver::default();
+            let _session = open(&mut driver, &config);
+            assert!(driver.audio().is_none());
+
+            // Off for this source alone, through the device's own setting.
+            let mut config = direct_config();
+            config.devices[0].audio_enabled = Some(false);
+            let mut driver = SpiceDriver::default();
+            let _session = open(&mut driver, &config);
+            assert!(driver.audio().is_none());
+        }
+
+        /// Row C3: opening again makes a new feed, not the old one.
+        #[test]
+        fn opening_again_gives_a_new_feed() {
+            let config = direct_config();
+            let mut driver = SpiceDriver::default();
+            let first = open(&mut driver, &config);
+            let first_feed = ready_feed(&driver);
+            drop(first);
+            let _second = open(&mut driver, &config);
+            let second_feed = ready_feed(&driver);
+            assert!(!Arc::ptr_eq(&first_feed, &second_feed));
+        }
+
+        /// Row C4: the end of the session ends the sound.
+        #[test]
+        fn the_end_of_a_session_drops_the_feed() {
+            let config = direct_config();
+            let mut driver = SpiceDriver::default();
+            let session = open(&mut driver, &config);
+            assert!(driver.audio().is_some());
+            let _end = driver.ended(Instant::now());
+            assert!(driver.audio().is_none(), "ended drops the feed");
+            drop(session);
+
+            let mut driver = SpiceDriver::default();
+            let session = open(&mut driver, &config);
+            assert!(driver.audio().is_some());
+            driver.stop();
+            assert!(driver.audio().is_none(), "stop drops the feed");
+            drop(session);
+        }
+
+        /// Row C5: an Incus source makes its feed at `open` the same way.
+        /// No server: the empty folder's opener fails on its own thread.
+        #[test]
+        fn an_incus_source_makes_its_feed_too() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let config = crate::spice_start_tests::tests::spice_config(
+                "    spice:\n      incus:\n        remote: fake\n        instance: vm1",
+            );
+            let mut driver = SpiceDriver::with_incus_dir(dir.path().to_path_buf());
+            let _session = open(&mut driver, &config);
+            let audio = driver.audio().expect("sound is on by default");
+            assert_eq!(audio.name, "Fake SPICE");
+            assert!(matches!(audio.sound, StreamSound::Ready(_)));
+        }
+
+        /// Row C6: the sink moves a real `SoundFeed` — Start and Data fill
+        /// its ring, Stop empties it, and a rate the player refuses leaves
+        /// it silent.
+        #[test]
+        fn the_sink_moves_a_real_feed() {
+            // 960 samples of stereo 16-bit sound.
+            let bytes = [0u8; 1920];
+            let feed = Arc::new(SoundFeed::new());
+            let mut sink = sound_sink(Arc::clone(&feed));
+            sink(SoundEvent::Start { channels: 2, rate: 48_000 });
+            sink(SoundEvent::Data(&bytes));
+            assert!(feed.ring_buffer().available() > 0, "the ring holds the sound");
+            sink(SoundEvent::Stop);
+            assert_eq!(feed.ring_buffer().available(), 0, "stop empties the ring");
+
+            // A rate of 1 Hz is refused: the feed stays silent.
+            let feed = Arc::new(SoundFeed::new());
+            let mut sink = sound_sink(Arc::clone(&feed));
+            sink(SoundEvent::Start { channels: 2, rate: 1 });
+            sink(SoundEvent::Data(&bytes));
+            assert_eq!(feed.ring_buffer().available(), 0, "a refused format is silent");
+        }
     }
 }
