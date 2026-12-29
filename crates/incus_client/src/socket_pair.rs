@@ -246,3 +246,7 @@ fn read_number(s: &mut TcpStream, left: impl Fn() -> Duration) -> Result<[u8; 16
 #[cfg(test)]
 #[path = "socket_pair_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "socket_pair_attack_tests.rs"]
+mod attack_tests;
