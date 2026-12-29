@@ -3,7 +3,7 @@ title: 'T11b: RDP sound needs the device channel'
 type: bugfix
 ticket: ''
 created: '2026-12-29'
-status: built
+status: in-review
 baseline_revision: '1bec069'
 route: full
 route_source: pinned
@@ -157,6 +157,30 @@ Status: built
 ## Plan Change Log
 
 ## Review Triage Log
+
+Adversarial (blind-hunter), edge-case-hunter and intent-alignment: Gemini Helium. Verification-gap: Qwen (medium). Reviewed against 5f3540f. Question put to all: can a server get anything from this computer through `rdpdr`? Answer of all: no; it gets only the version and client id it sent, the name `pouncelot`, a fixed capability set, an empty list and refusals.
+
+| Finding | Verdict | Evidence | Route |
+|---|---|---|---|
+| Channel id 0 is logged as missing but still matched (adversarial, edge) | low | True of the code; no data frame uses channel 0. | patch: filtered at the lookup |
+| One warned flag for both channels hides the second fault, and the line has neither prefix (adversarial, edge, intent) | low | True; the docs send the owner to those prefixes. | patch: one flag and prefix per channel, test seen failing |
+| No test sees which client name `add_sound` gives the channel (verification-gap) | medium | Pre-verified. | patch: assertion, seen failing with another name |
+| The once-per-session warning is checked only by a flag (verification-gap) | low | Pre-verified. | patch: the new test counts the lines |
+| Server minor in the capability response untested (adversarial) | low | P2 ran on a fresh channel. | patch: test |
+| No broken `rdpdr` frame goes through `Session::stream` (intent) | low | Only the helper had it. | patch: added to the stream test |
+| Stale "task B" comments; no newline at the end of `sound.rs` (adversarial, verification-gap) | low | True. | patch |
+| An `rdpdr` message during login would end the login (edge; known risk in this plan) | maybe-false (high) | The connector does decode any frame as its own PDU. Whether Windows sends one that early cannot be read. Teleport (production, against Windows) and IronRDP's own client attach the same two channels and log in with the same `connect_finalize`. | defer; a real machine settles it |
+| Replies can block the session past the login deadline (adversarial, edge) | false | Each write has a 2 s limit, the deadline is checked before the next frame is handled, and `reactivate` runs inside the stop `select`. One small answer per message. | reject |
+| Capability request and announce are answered without checking length or major version (adversarial, edge) | low | A broken server gets a fixed reply; nothing of ours is in it. | reject |
+| `ioCode1` offers all requests (adversarial) | false | [MS-RDPEFS] 2.2.2.7.1: those 14 bits are "unused, always set". | reject |
+| "No playable format" warning only for the first offer (adversarial) | low | Lines are once per connection by the intent. | reject |
+| The client name has no length limit (adversarial) | false | The only value is the constant `pouncelot`. | reject |
+| A server can give `rdpdr` the id of another channel (edge) | low | It can only end or spoil its own session. | reject |
+| A compressed chunk on `rdpdr` uses the decompressor the picture shares (edge) | low | As accepted for sound in T11. | reject |
+| Sound-off bytes are compared only by channel names (intent) | false | `add_sound` returns before touching the connector, and a test checks its settings stay. | reject |
+| Success on a real machine is not shown (intent) | false | By design: the owner listens. | reject |
+| Test logger ignores a second `set_logger` (adversarial) | low | Test code; it would fail loudly. | reject |
+| README changes the SPICE sentence (intent) | false | The owner reported that sound works; the old sentence was no longer true. | reject |
 
 ## Verification
 
