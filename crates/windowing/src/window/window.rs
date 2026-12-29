@@ -777,8 +777,11 @@ impl WindowManager {
         if self.list_menu.is_open() {
             self.close_list();
         }
-        // Opening the panel ends any wait to come back (task D).
+        // Opening the panel ends any wait to come back (task D) and cancels
+        // the auto-control wish (task D2): the user came to change settings,
+        // not to take control.
         self.resume_until = None;
+        self.cancel_auto_wish();
         self.panel_resume_kvm = self.kvm_active_state();
         if self.panel_resume_kvm {
             // Passive transition: ToggleForward(false) + ReleaseAll to the
@@ -1250,6 +1253,12 @@ impl WindowManager {
         if !focused {
             // Focus loss ends any wait to come back (task D).
             self.resume_until = None;
+            // Task D2: losing focus AFTER having had it cancels the wish —
+            // the user is doing something else. A window that never had
+            // focus (a new one still starting) keeps waiting.
+            if self.auto_wish.as_ref().is_some_and(|wish| wish.had_focus) {
+                self.cancel_auto_wish();
+            }
             // Focus loss ends any hold gesture entirely, button flags too.
             self.hold_gesture.reset();
             // The release of a pressed button may go elsewhere: a later move
@@ -1259,11 +1268,18 @@ impl WindowManager {
             }
             self.release_egui_buttons();
         }
-        // Focus gained: if control is on and the settings are closed, grab
-        // the pointer again (the system may have dropped the grab while the
-        // window was unfocused).
-        if focused && self.kvm_active_state() && !self.settings_panel.is_open() {
-            self.capture_pointer();
+        // Focus gained: a wish records that the window has had focus, so a
+        // later loss before the next poll cancels it too (task D2).
+        if focused {
+            if let Some(wish) = self.auto_wish.as_mut() {
+                wish.had_focus = true;
+            }
+            // If control is on and the settings are closed, grab the pointer
+            // again (the system may have dropped the grab while the window
+            // was unfocused).
+            if self.kvm_active_state() && !self.settings_panel.is_open() {
+                self.capture_pointer();
+            }
         }
         self.sync_shortcut_inhibit();
     }
@@ -1408,8 +1424,10 @@ impl WindowManager {
                 }
                 self.list_sections_cache = self.list_sections(kind);
                 self.list_sections_dirty = false;
-                // Opening a list ends any wait to come back (task D).
+                // Opening a list ends any wait to come back (task D) and
+                // cancels the auto-control wish (task D2).
                 self.resume_until = None;
+                self.cancel_auto_wish();
                 self.list_menu.open(kind, &self.list_sections_cache);
                 self.cursor_visible = true;
                 self.apply_cursor_visibility();
@@ -1621,6 +1639,9 @@ impl WindowManager {
         // D). lose_control sets `resume_until` after this call, so its
         // deadline survives the transition it caused.
         self.resume_until = None;
+        // Task D2: any new state cancels the wish — when the user stops
+        // control it stays off until they pick again.
+        self.cancel_auto_wish();
 
         // A leftover wheel fraction belongs to the previous session: it
         // must never bleed into the new one.
@@ -2225,6 +2246,11 @@ impl WindowManager {
         // cannot tell whether the source is connected itself) answers
         // `source_connected`. The existing code below is kept as it is.
         self.network_streaming = status.as_ref().map(|s| *s == NetworkFeedStatus::Streaming);
+        // Task D2: a host asking for a password cancels the wish at once —
+        // control must not start after the password is typed.
+        if status == Some(NetworkFeedStatus::PasswordNeeded) {
+            self.cancel_auto_wish();
+        }
         // E09-REQ-13 (story 9.3): a VNC or SPICE feed reporting Streaming
         // means its driver is live again — clear the input latch and the
         // per-connection mouse state so input flows on the new connection.
@@ -2404,9 +2430,12 @@ impl WindowManager {
         // switch does before it changes the target.
         self.flush_release_before_target_change();
         // A source-list change ends any wait to come back, and the network
-        // status it watched belonged to the old list (task D).
+        // status it watched belonged to the old list (task D). It also
+        // cancels the auto-control wish (task D2): the list the wish was
+        // armed against is gone.
         self.resume_until = None;
         self.network_streaming = None;
+        self.cancel_auto_wish();
         // The hook's queued records and the forwarded Windows keys belong
         // to the old list (task G): forget them before anything reaches
         // the new sources.
@@ -2448,10 +2477,16 @@ impl WindowManager {
             self.restart_frame_rate(Instant::now());
         }
         // The same name may now reach another computer: closing the settings
-        // must not take control of that one.
+        // must not take control of that one. A moved or replaced active
+        // source also drops the picture on screen (task D2): a picture of
+        // the old computer must never count for a later pick.
         let endpoint = |list: &[pouncelot_config::ConfigDevice], index: usize| list.get(index).and_then(|d| d.endpoint_key());
         if endpoint(old_rt, old_index) != endpoint(new_rt, new_active) {
             self.panel_resume_kvm = false;
+            self.picture_live = false;
+        }
+        if active_changed {
+            self.picture_live = false;
         }
 
         // KVM: rebuild the target list around the new sources. A removed
@@ -4508,15 +4543,32 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     );
                 }
             }
-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
-                // Task G (6.2): the hook recorded every key; the swallowed
-                // ones recorded before this winit delivery go out first.
-                // Every event, repeats too, before anything else handles it.
-                if let Some(scan) = winit_scan(event.physical_key) {
-                    let pressed = event.state == winit::event::ElementState::Pressed;
-                    self.wm.forward_hook_keys_before(scan, pressed);
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                // Task D2: a real key press cancels the auto-control wish;
+                // repeats (the picking key still held) and synthetic events
+                // do not. The decision takes plain values because a winit
+                // KeyEvent cannot be built in a test.
+                if auto_control::key_cancels_wish(
+                    event.state == winit::event::ElementState::Pressed,
+                    event.repeat,
+                    *is_synthetic,
+                ) {
+                    self.wm.cancel_auto_wish();
                 }
-                self.handle_keyboard_input(&event);
+                // Synthetic events were never handled here before (they
+                // fell through to the catch-all arm), so they are still
+                // ignored below.
+                if !*is_synthetic {
+                    // Task G (6.2): the hook recorded every key; the
+                    // swallowed ones recorded before this winit delivery go
+                    // out first. Every event, repeats too, before anything
+                    // else handles it.
+                    if let Some(scan) = winit_scan(event.physical_key) {
+                        let pressed = event.state == winit::event::ElementState::Pressed;
+                        self.wm.forward_hook_keys_before(scan, pressed);
+                    }
+                    self.handle_keyboard_input(&event);
+                }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 // Update input manager's modifier state from winit's Modifiers event
@@ -4654,6 +4706,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::MouseInput { device_id: _, state, button, .. } => {
+                // Task D2: any button PRESS cancels the auto-control wish;
+                // releases and moves do not. The pick itself arrives later
+                // as a PickFeed command, so the click that made the pick
+                // does not cancel it.
+                if state.is_pressed() {
+                    self.wm.cancel_auto_wish();
+                }
                 // Hold gesture (both mouse buttons): every button feeds the
                 // detector, before anything else claims the event. The event
                 // is NOT consumed — it still goes to KVM or egui below.
@@ -4737,6 +4796,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::MouseWheel { device_id: _, delta, .. } => {
+                // Task D2: scrolling is the user doing something else: it
+                // cancels the auto-control wish.
+                self.wm.cancel_auto_wish();
                 // Scrolling ends any hold gesture; the event is not consumed.
                 self.wm.hold_gesture.on_wheel();
                 // KVM scroll wheel forwarding (when active — regardless of

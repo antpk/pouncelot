@@ -6288,3 +6288,210 @@ fn number_keys_and_list_rows_send_a_pick_feed() {
     assert_eq!(app.wm.active_feed(), 1);
     assert!(app.wm.auto_wish.is_some(), "PickFeed arms the wish");
 }
+
+// ============================================================
+// Task D2: cancelling the wish — other actions stop auto-control.
+// ============================================================
+
+/// Arm the wish on the marked feed with its picture already ready: at the
+/// next poll control starts, unless something cancelled the wish.
+fn armed_with_picture(marked: usize) -> (WindowManager, RecordingSink, Instant) {
+    let (mut wm, sink) = wm_auto_control(marked);
+    let now = Instant::now();
+    wm.pick_feed(marked + 1, now);
+    assert!(wm.auto_wish.is_some(), "the setup must arm the wish");
+    wm.handle_frame(frame_of(wm.switch_seq));
+    (wm, sink, now)
+}
+
+/// After a cancel, the very same state starts control once more: the
+/// trigger was the only difference.
+fn repick_starts_control(wm: &mut WindowManager, now: Instant) {
+    wm.pick_feed(wm.active_feed + 1, now);
+    wm.poll_auto_control(now);
+    assert!(
+        wm.kvm_active(),
+        "without the trigger the same state starts control"
+    );
+}
+
+#[test]
+fn a_mouse_button_press_cancels_the_wish() {
+    // window_event calls cancel_auto_wish on every button PRESS (any
+    // button); the winit event itself cannot be built in a test.
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.cancel_auto_wish();
+    assert!(wm.auto_wish.is_none(), "the press cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn a_mouse_wheel_cancels_the_wish() {
+    // window_event calls cancel_auto_wish on every wheel event.
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.cancel_auto_wish();
+    assert!(wm.auto_wish.is_none(), "the wheel cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn only_a_real_key_press_cancels_the_wish() {
+    use super::auto_control::key_cancels_wish;
+    // A real press cancels; a repeat (the picking key still held), a
+    // synthetic event and a release do not.
+    assert!(key_cancels_wish(true, false, false));
+    assert!(!key_cancels_wish(true, true, false), "a repeat does not cancel");
+    assert!(!key_cancels_wish(true, false, true), "synthetic does not cancel");
+    assert!(!key_cancels_wish(false, false, false), "a release does not cancel");
+}
+
+#[test]
+fn losing_focus_after_having_it_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.set_focused(false);
+    assert!(wm.auto_wish.is_none(), "focus loss cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    // Back and a new pick: the same state starts control again.
+    wm.set_focused(true);
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn a_window_that_never_had_focus_survives_losing_focus() {
+    let (mut wm, _sink) = wm_auto_control(1);
+    wm.focused = false;
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some());
+    // A new window that never had focus keeps waiting.
+    wm.set_focused(false);
+    assert!(wm.auto_wish.is_some(), "it never had focus: the wish waits");
+    // Focus gained marks the wish, so losing it again cancels.
+    wm.set_focused(true);
+    assert!(
+        wm.auto_wish.as_ref().is_some_and(|wish| wish.had_focus),
+        "focus gained marks the wish"
+    );
+    wm.set_focused(false);
+    assert!(wm.auto_wish.is_none(), "focus gained and lost again cancels");
+    wm.handle_frame(frame_of(wm.switch_seq));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+}
+
+#[test]
+fn opening_a_list_cancels_the_wish() {
+    use crate::feed_menu::{ListAction, ListKind};
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+    assert!(wm.auto_wish.is_none(), "opening the list cancels the wish");
+    wm.close_list();
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn opening_the_settings_panel_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.open_settings_panel(crate::settings_panel::Section::Sources);
+    assert!(wm.auto_wish.is_none(), "opening the panel cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    // Close the panel the way the app does (the request returns the action
+    // the window applies), then the same state starts control again.
+    let action = wm.settings_panel.request_close();
+    wm.apply_panel_action(action);
+    assert!(!wm.settings_panel_open(), "the panel must be closed for the re-pick");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn opening_the_welcome_page_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.show_welcome();
+    assert!(wm.welcome_open(), "the setup must open the welcome page");
+    assert!(wm.auto_wish.is_none(), "opening the welcome cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+}
+
+#[test]
+fn a_new_kvm_state_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    // The user takes control by hand while the wish waits: the wish goes.
+    wm.set_kvm_state(KvmState::Active);
+    assert!(wm.auto_wish.is_none(), "a new state cancels the wish");
+    // And stopping it keeps control off until a new pick.
+    wm.set_kvm_state(KvmState::Passive);
+    wm.handle_frame(frame_of(wm.switch_seq));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "staying off until picked again");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn apply_sources_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    let old_rt: Vec<pouncelot_config::ConfigDevice> =
+        crate::live_apply::runtime_devices(&wm.running_config)
+            .into_iter()
+            .cloned()
+            .collect();
+    // The same list: nothing about the sources changed, yet the apply
+    // still cancels the wish (task D2).
+    wm.apply_sources(&old_rt, &old_rt);
+    assert!(wm.auto_wish.is_none(), "an apply cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn an_apply_that_moves_the_source_invalidates_its_picture() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    let old_rt: Vec<pouncelot_config::ConfigDevice> =
+        crate::live_apply::runtime_devices(&wm.running_config)
+            .into_iter()
+            .cloned()
+            .collect();
+    let mut new_rt = old_rt.clone();
+    // The same name now reaches another computer: the picture on screen
+    // belongs to the old one and must never count for a later pick.
+    new_rt[1].by_id = "/dev/v4l/by-id/other-computer".to_string();
+    wm.apply_sources(&old_rt, &new_rt);
+    assert!(
+        !wm.picture_live,
+        "a moved source drops the old picture"
+    );
+    // Re-pick the (marked) active source: the wish arms, but the old
+    // picture does not start control.
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some());
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "the old picture never starts control");
+    // A new frame of this switch starts it.
+    wm.handle_frame(frame_of(wm.switch_seq));
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "a new picture starts control");
+}
+
+#[test]
+fn a_password_request_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+    assert!(wm.auto_wish.is_none(), "the password request cancels at once");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    // Even after the stream comes up, nothing starts without a new pick.
+    wm.set_network_status(Some(NetworkFeedStatus::Streaming));
+    wm.handle_frame(frame_of(wm.switch_seq));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "the password cancel is not undone");
+    repick_starts_control(&mut wm, now);
+}

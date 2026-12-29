@@ -13,6 +13,17 @@ pub(crate) struct AutoWish {
     /// Whether the window has had focus since the wish was armed. Task D's
     /// cancel half uses it; this half only records it.
     pub(crate) had_focus: bool,
+    /// Whether the picked source is a local device, captured at arm time so
+    /// the poll does not rebuild the source list (and allocate) every tick.
+    pub(crate) local_device: bool,
+}
+
+/// Whether a key event cancels the auto-control wish (task D2): a real key
+/// press does; a repeat (the picking key still held) and a synthetic event
+/// (not the user's hand) do not. winit's `KeyEvent` cannot be built in a
+/// test, so the decision takes plain values.
+pub(crate) fn key_cancels_wish(pressed: bool, repeat: bool, synthetic: bool) -> bool {
+    pressed && !repeat && !synthetic
 }
 
 impl WindowManager {
@@ -45,7 +56,15 @@ impl WindowManager {
         self.auto_wish = Some(AutoWish {
             deadline: now + AUTO_CONTROL_WAIT,
             had_focus: self.focused,
+            local_device: source.caps().local_device,
         });
+    }
+
+    /// Cancel the wish (task D2): the user did something else, so control
+    /// must not start by itself any more. Every cancel path ends here; a
+    /// new pick arms a fresh wish.
+    pub(crate) fn cancel_auto_wish(&mut self) {
+        self.auto_wish = None;
     }
 
     /// Called from `about_to_wait` right after [`Self::poll_control_connection`]:
@@ -75,6 +94,10 @@ impl WindowManager {
         if !self.focused {
             return;
         }
+        let local_device = self
+            .auto_wish
+            .as_ref()
+            .map_or(true, |wish| wish.local_device);
         if let Some(wish) = self.auto_wish.as_mut() {
             wish.had_focus = true;
         }
@@ -86,12 +109,10 @@ impl WindowManager {
         if !self.source_connected() || !self.can_control() {
             return;
         }
-        // A network source only once its stream is really up.
-        let sources = crate::live_apply::runtime_devices(&self.running_config);
-        if let Some(source) = sources.get(self.active_feed) {
-            if !source.caps().local_device && self.network_streaming != Some(true) {
-                return;
-            }
+        // A network source only once its stream is really up (the flag was
+        // captured at arm time; no allocation on this hot path).
+        if !local_device && self.network_streaming != Some(true) {
+            return;
         }
         self.auto_wish = None;
         self.set_kvm_state(KvmState::Active);
