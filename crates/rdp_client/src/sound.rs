@@ -93,6 +93,13 @@ impl RdpsndClientHandler for SoundHandler {
             .cloned()
             .collect();
         kept.sort_by_key(preference);
+        let mut seen = Vec::new();
+        kept.retain(|format| {
+            let key = (format.n_channels, format.n_samples_per_sec);
+            let new = !seen.contains(&key);
+            seen.push(key);
+            new
+        });
         kept.truncate(MAX_FORMATS);
         if kept.is_empty() {
             log::warn!(
@@ -175,10 +182,10 @@ impl SvcProcessor for SoundChannel {
         CompressionCondition::Never
     }
 
-    /// One RDPSND message is a few bytes over 65535; anything larger is
-    /// refused by the chunk layer instead of being kept.
+    /// One RDPSND message is at most its 4-byte header and a 16-bit body
+    /// size; anything larger is refused by the chunk layer instead of being kept.
     fn max_message_size(&self) -> Option<usize> {
-        Some(128 * 1024)
+        Some(4 + usize::from(u16::MAX))
     }
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
@@ -334,13 +341,24 @@ mod tests {
         let chosen = handler.choose_formats(&offered);
         assert_eq!(
             chosen,
-            vec![pcm(2, 48_000), pcm(2, 48_000), pcm(1, 44_100)],
+            vec![pcm(2, 48_000), pcm(1, 44_100)],
             "only PCM 16-bit 1-2 channels at 8-192 kHz, preferred format first,\n\
-             the rest in the server's order (a stable sort keeps duplicates together)"
+             the rest in the server's order, each one once"
+        );
+
+        // Duplicates must not crowd other formats out.
+        let mut repeated = vec![pcm(1, 8_000); 20];
+        repeated.push(pcm(1, 44_100));
+        assert_eq!(
+            handler.choose_formats(&repeated),
+            vec![pcm(1, 8_000), pcm(1, 44_100)]
         );
 
         // More than 16 playable formats: only the first 16 are kept.
-        let many: Vec<AudioFormat> = (0..20).map(|_| pcm(1, 8_000)).collect();
+        let many: Vec<AudioFormat> = RATES
+            .iter()
+            .flat_map(|&rate| [pcm(1, rate), pcm(2, rate)])
+            .collect();
         assert_eq!(handler.choose_formats(&many).len(), MAX_FORMATS);
 
         // An unusual rate is refused: converting from it needs a large

@@ -35,6 +35,17 @@ pub(crate) struct RdpDriver {
     sound: Option<(String, Arc<SoundFeed>)>,
 }
 
+#[cfg(feature = "audio")]
+impl RdpDriver {
+    /// Drops the session's sound and empties its ring, so that nothing is
+    /// left to play while the next source opens.
+    fn silence(&mut self) {
+        if let Some((_, feed)) = self.sound.take() {
+            feed.stop();
+        }
+    }
+}
+
 impl SourceDriver for RdpDriver {
     /// Loads the password here, on the capture thread, because the keyring
     /// is an external call. Everything else, the check of the certificate
@@ -130,7 +141,7 @@ impl SourceDriver for RdpDriver {
         #[cfg(feature = "audio")]
         {
             // The session is over: its sound is silent at once (row C4).
-            self.sound = None;
+            self.silence();
         }
         let error = self.error.take().and_then(|handle| handle.last_error());
         let mut action = end_action(error.as_ref());
@@ -148,7 +159,7 @@ impl SourceDriver for RdpDriver {
     /// silent at once (row C4).
     #[cfg(feature = "audio")]
     fn stop(&mut self) {
-        self.sound = None;
+        self.silence();
     }
 
     /// The session's sound (row C1): the ready feed under the source's
@@ -327,6 +338,7 @@ mod tests {
         use crate::network_feed::StreamSound;
         use crate::rdp_feed::RdpDriver;
         use crate::source_driver::{OpenContext, Session, SourceDriver};
+        use core_pipeline::sound_convert::{SampleKind, SoundFormat};
         use core_pipeline::sound_feed::SoundFeed;
         use pouncelot_config::DeviceAudioSettings;
         use remote_input::InputRegistry;
@@ -416,6 +428,30 @@ mod tests {
             let _second = open(&mut driver, &config);
             let second_feed = ready_feed(&driver);
             assert!(!Arc::ptr_eq(&first_feed, &second_feed));
+        }
+
+        /// Row C4: the old sound is silent at once, not only once the next
+        /// source is open.
+        #[test]
+        fn ending_or_stopping_empties_the_ring() {
+            let ends: [fn(&mut RdpDriver); 2] = [
+                |driver| {
+                    let _end = driver.ended(Instant::now());
+                },
+                |driver| driver.stop(),
+            ];
+            for end in ends {
+                let config = rdp_config();
+                let mut driver = RdpDriver::default();
+                let _session = open(&mut driver, &config);
+                let feed = ready_feed(&driver);
+                let format = SoundFormat::new(SampleKind::I16, 2, 48_000).expect("a usual format");
+                feed.start(format);
+                feed.write(&[0u8; 1920]);
+                assert!(feed.ring_buffer().available() > 0, "the ring holds the sound");
+                end(&mut driver);
+                assert_eq!(feed.ring_buffer().available(), 0, "the old sound is gone");
+            }
         }
 
         /// Row C4: the end of the session ends the sound.
