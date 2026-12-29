@@ -3,7 +3,7 @@ title: 'T12: control on a lost connection (6.5) and Windows system keys (6.2)'
 type: feature
 ticket: ''
 created: '2026-12-29'
-status: in-review
+status: done
 baseline_revision: '4c451da'
 route: full
 route_source: pinned
@@ -171,4 +171,6 @@ Lenses: adversarial and edge-case-hunter (Helium, high), verification-gap (Qwen,
 | A15: the thread stays if WM_QUIT cannot be posted | low | the process ends right after | reject |
 | A16: switching raw input off may be needless | low | based on an unconfirmed report; harmless here, on the real-computer list | reject |
 | V: the countdown label during the wait has no test | low | label only | reject |
+| Re-check: the drag fix ended the wait on the first button of the "hold both" gesture, which then started control | medium | only a real drag ends the wait now | patch |
+| Re-check: a dead hook thread could release everything twice | low | the other two reasons are cleared in the same call now | patch |
 

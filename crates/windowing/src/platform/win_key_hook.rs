@@ -322,6 +322,7 @@ impl InhibitBackend for WinKeyHook {
 
     fn collect(&mut self, order: &mut KeyOrder) -> bool {
         self.shared.collected_at.store(now_ms(), Ordering::Release);
+        let mut died = false;
         if let Some(records) = &self.records {
             loop {
                 match records.try_recv() {
@@ -332,7 +333,7 @@ impl InhibitBackend for WinKeyHook {
                             self.reported_dead = true;
                             warn!("The keyboard hook is gone; system keys stay with Windows");
                             // A key it held for the source is never released.
-                            return true;
+                            died = true;
                         }
                         break;
                     }
@@ -344,7 +345,7 @@ impl InhibitBackend for WinKeyHook {
         let away = !in_front(self.window);
         let newly_away = away && !self.away;
         self.away = away;
-        self.shared.lost.swap(false, Ordering::AcqRel) || newly_away
+        self.shared.lost.swap(false, Ordering::AcqRel) || newly_away || died
     }
 }
 

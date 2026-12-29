@@ -2116,7 +2116,7 @@ impl WindowManager {
         };
         // The wait ends when the user did something else: focus left, a list
         // or the settings panel opened, or the window is being dragged.
-        let elsewhere = !self.focused || self.list_open() || self.bar_press != BarPress::None;
+        let elsewhere = !self.focused || self.list_open() || self.bar_press == BarPress::Dragging;
         // A control hold under way decides for itself (it means "leave
         // control"): control must not come back underneath it.
         if !elsewhere && matches!(self.hold_gesture.running(), Some((Held::Control, _))) {

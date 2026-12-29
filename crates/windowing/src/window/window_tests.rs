@@ -5518,6 +5518,19 @@ fn a_drag_on_the_bar_ends_the_wait() {
 }
 
 #[test]
+fn a_button_pressed_on_the_bar_does_not_end_the_wait() {
+    // The first of the two buttons of the "hold both" gesture may land on
+    // the bar; the wait has to live for the gesture to mean "leave control".
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    wm.bar_press = crate::window::BarPress::Down(egui::pos2(1.0, 1.0));
+    wm.poll_control_connection(t0 + Duration::from_millis(16));
+    assert!(wm.resume_until.is_some());
+}
+
+#[test]
 fn a_source_lost_while_the_window_is_away_is_not_waited_for() {
     let t0 = Instant::now();
     let (mut wm, sink) = wm_controlled();
