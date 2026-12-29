@@ -106,6 +106,8 @@ Common fields:
 
 \* Not used when `incus` is set.
 
+An `incus` source uses the servers, certificate and key of the Incus client on this computer, so set up the server there first (`incus remote add`). Pouncelot only reads them, from `~/.config/incus`. Since version 7.0.1, Incus keeps them in `%AppData%\incus` on Windows and in `~/Library/Application Support/incus` on macOS; Pouncelot looks there first, and in `.config/incus` in your user folder if only that one is set up. `INCUS_CONF` overrides the folder (see [command-line.md](command-line.md)).
+
 **`rdp`:** (passwords are never stored in YAML; save them in **Settings > Sources**)
 
 | Field | Type | Default | Allowed values / notes |

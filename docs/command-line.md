@@ -34,7 +34,7 @@ POUNCELOT_MOCK=1 pouncelot
 | `POUNCELOT_LIVE_SOURCES` | Set to `0` so source changes saved in Settings need a restart |
 | `POUNCELOT_STARTUP_BENCHMARK` | Set to `1` to run conversion benchmarks at startup |
 | `POUNCELOT_HOME` | Absolute folder for settings and logs on Windows/macOS (ignored on Linux) |
-| `INCUS_CONF` | Overrides the Incus client config folder (default `~/.config/incus`; on Windows `%AppData%\incus`, or `.config\incus` in your user folder if only that one is set up) |
+| `INCUS_CONF` | Overrides the Incus client config folder (default `~/.config/incus`; on Windows `%AppData%\incus` and on macOS `~/Library/Application Support/incus`, or `.config/incus` in your user folder if only that one is set up) |
 | `RUST_LOG` | Log level filter (`info`, `debug`, etc.). Windows/macOS apps started without a terminal default to `info` in `pouncelot.log`. |
 
 ## Benchmark Mode

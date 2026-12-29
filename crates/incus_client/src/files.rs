@@ -85,15 +85,22 @@ pub fn config_dir(
 }
 
 /// The config folder from the real environment (`INCUS_CONF`, `HOME`).
-/// Windows does not set `HOME`; the profile folder takes its place. There
-/// the Incus client has used `%AppData%\incus` since version 7.0.1, and
-/// moves an older folder to it.
+/// Windows does not set `HOME`; the profile folder takes its place. Since
+/// version 7.0.1 the Incus client uses `%AppData%\incus` there and
+/// `~/Library/Application Support/incus` on macOS, and moves an older
+/// folder to it.
 pub fn default_config_dir() -> Option<PathBuf> {
-    let (app_data, home) = if cfg!(windows) {
-        let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
-        (app_data, std::env::home_dir())
+    let home = if cfg!(windows) {
+        std::env::home_dir()
     } else {
-        (None, std::env::var_os("HOME").map(PathBuf::from))
+        std::env::var_os("HOME").map(PathBuf::from)
+    };
+    let app_data = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home.as_ref().map(|home| home.join("Library/Application Support"))
+    } else {
+        None
     };
     config_dir(std::env::var_os("INCUS_CONF"), app_data, home)
 }
@@ -278,6 +285,27 @@ mod tests {
         std::fs::write(new.join("config.yml"), "").expect("the new setup");
         assert_eq!(find(None).as_ref(), Some(&new), "both are set up");
         assert_eq!(find(Some("/etc/incus-alt")), Some(PathBuf::from("/etc/incus-alt")));
+    }
+
+    /// Every system looks where its Incus client keeps the files. Reads
+    /// only the environment and whether a `config.yml` exists.
+    #[test]
+    fn the_real_folder_is_the_one_of_this_system() {
+        if std::env::var_os("INCUS_CONF").is_some() {
+            return;
+        }
+        let Some(dir) = default_config_dir() else {
+            return;
+        };
+        let old = Path::new(".config").join("incus");
+        let new = if cfg!(windows) {
+            Path::new("Roaming").join("incus")
+        } else if cfg!(target_os = "macos") {
+            Path::new("Library/Application Support").join("incus")
+        } else {
+            old.clone()
+        };
+        assert!(dir.ends_with(&new) || (dir.ends_with(&old) && dir.join("config.yml").is_file()));
     }
 
     const ONE_CONFIG: &str = "\
