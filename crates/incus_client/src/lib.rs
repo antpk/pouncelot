@@ -20,3 +20,9 @@ pub mod api;
 pub mod bridge;
 pub mod files;
 pub mod tls;
+
+// The exclusive socket pairs for the Windows bridge (T13 task B1a). Nothing
+// uses it yet; the bridge takes it in task B3.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod socket_pair;

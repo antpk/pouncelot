@@ -35,6 +35,13 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 # The websocket handshake for a console; the client side only (story 1d).
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
+# socket_pair: the exclusive bind and the WSAPoll wait (T13 task B1a).
+# Same windows-sys version as the other crates use.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+# The random numbers that find a wrong partner in socket_pair.
+ring = "0.17"
+
 [dev-dependencies]
 # The no_secrets test installs a logger, which needs log's std feature.
 log = { version = "0.4", features = ["std"] }
@@ -45,3 +52,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util"
 serde_json = "1"
 # Same as gamestream_client: takes our ClientConfig via tls_backend_preconfigured.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
+
+# The S6 test asks Windows about the inherit flag of a socket handle.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
