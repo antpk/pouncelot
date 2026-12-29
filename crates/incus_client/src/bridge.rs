@@ -26,6 +26,9 @@ use crate::api::{ApiError, Server};
 use crate::api::{Console, Socket};
 
 #[cfg(unix)]
+use tokio::io::{AsyncRead, AsyncWrite};
+
+#[cfg(unix)]
 use tokio::sync::watch;
 
 use crate::files::Remote;
@@ -428,8 +431,8 @@ async fn accept_loop(
 /// Spawns the task that carries one connection over its own data
 /// websocket; the task counts itself down at whatever its end is.
 #[cfg(unix)]
-fn spawn_channel(
-    stream: tokio::net::UnixStream,
+fn spawn_channel<S: AsyncRead + AsyncWrite + Send + 'static>(
+    stream: S,
     console: &Arc<Console>,
     error: &Arc<Mutex<Option<ApiError>>>,
     stage_rx: &watch::Receiver<Stage>,
@@ -552,7 +555,7 @@ const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 /// binary messages are written to the socket. The directions run side by
 /// side, so a slow reader on one side never holds up the other direction.
 #[cfg(unix)]
-async fn carry(stream: tokio::net::UnixStream, channel: Socket) {
+async fn carry<S: AsyncRead + AsyncWrite>(stream: S, channel: Socket) {
     use futures_util::future::{select, Either};
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
