@@ -3,7 +3,7 @@ title: 'T9: the sound player'
 type: feature
 ticket: ''
 created: '2026-12-28'
-status: in-progress
+status: in-review
 baseline_revision: 'd956379cef32fd8aa56c404ed4a08a3972e52f3e'
 route: full
 route_source: pinned
@@ -150,8 +150,8 @@ Rows are grouped by item. "Loop test" means a test in `loop_tests.rs` through th
 - [x] **C7** `core_pipeline/src/audio.rs` -- the capture stream uses `ToPlayer` (rows F9, F10, F11): built for every PCM sample type by the same generic function; it always hands 48 kHz stereo to its ring whatever `sample_rate` and channels the device gives; the per-capture debug line goes; the callback allocates nothing. Tests: a mono 44.1 kHz input through the conversion path lands in the ring as 48 kHz stereo (the conversion functions are tested in C3/C4; here the wiring and the ring content are checked with a fake callback, no device).
 - [x] **D1** `core_pipeline/src/sound_feed.rs` (new), `core_pipeline/src/lib.rs` -- tests first (rows W1 to W3): `SoundFeed` with `new()`, `start(SoundFormat) -> Result`, `write(&self, bytes: &[u8])`, `stop()`; `start` while running is a format change (converter new, ring empty); `stop` is silent at once; writes before `start` or after `stop` are ignored; it can start again; the ring holds 200 ms; the source's thread calls it and converts there, never blocking on the player.
 - [x] **D2** `core_pipeline/src/audio.rs` -- tests first (rows W5, W6): `remove_external_source` of the active source puts an empty ring into the player at once; `set_active_device` empties the new source's ring first. `stop_capture` of the active card does the same as the removal. Then the changes in `AudioPipeline`.
-- [ ] **D3** `core_pipeline/src/sound_feed.rs`, `cli_interface/src/feeds/network_feed.rs`, `cli_interface/src/feeds/source_driver.rs`, `cli_interface/src/feeds/gamestream_feed.rs`, `cli_interface/src/tests/loop_tests.rs` -- `StreamAudio` becomes `{ name, sound: StreamSound }` with `StreamSound::Opus { packets, config }` (as today) and `StreamSound::Ready(Arc<SoundFeed>)`; `sync_network_audio` tells sessions apart by the channel or by `Arc::ptr_eq` (row W4). Loop tests first (rows W4, W7): a test driver hands a `Ready` feed through the loop and the player gets its sound; switching away stops it; only the test driver uses `Ready` — SPICE, Incus and RDP drivers stay untouched.
-- [ ] **E** `_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md`, `_bmad-output/initiative-kvm-extension/deferred-work.md` -- tick 5.1 to 5.5 in step 5; add 5.11 to step 5 and to the T9 row; close the three T5e sound entries in `deferred-work.md` (the player's `stop`: closed; the card with no sound until a restart: closed; the default input at start-up: only the part about a missing card is closed, the part about a card that is there stays open) and add one entry: after the player's device fails, nothing opens the player again until a restart; list what must be listened to on real devices under step 1 (any-format device playback, mono and 44.1 kHz cards, ready sound from a test source, the retry path with a real card).
+- [x] **D3** `core_pipeline/src/sound_feed.rs`, `cli_interface/src/feeds/network_feed.rs`, `cli_interface/src/feeds/source_driver.rs`, `cli_interface/src/feeds/gamestream_feed.rs`, `cli_interface/src/tests/loop_tests.rs` -- `StreamAudio` becomes `{ name, sound: StreamSound }` with `StreamSound::Opus { packets, config }` (as today) and `StreamSound::Ready(Arc<SoundFeed>)`; `sync_network_audio` tells sessions apart by the channel or by `Arc::ptr_eq` (row W4). Loop tests first (rows W4, W7): a test driver hands a `Ready` feed through the loop and the player gets its sound; switching away stops it; only the test driver uses `Ready` — SPICE, Incus and RDP drivers stay untouched.
+- [x] **E** `_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md`, `_bmad-output/initiative-kvm-extension/deferred-work.md` -- tick 5.1 to 5.5 in step 5; add 5.11 to step 5 and to the T9 row; close the three T5e sound entries in `deferred-work.md` (the player's `stop`: closed; the card with no sound until a restart: closed; the default input at start-up: only the part about a missing card is closed, the part about a card that is there stays open) and add one entry: after the player's device fails, nothing opens the player again until a restart; list what must be listened to on real devices under step 1 (any-format device playback, mono and 44.1 kHz cards, ready sound from a test source, the retry path with a real card).
 
 **Acceptance Criteria:**
 - WHEN a capture card's path does not exist at start-up, the system shall register it as missing and open no sound device for it, and the default input shall never be played for it.
@@ -169,6 +169,7 @@ Rows are grouped by item. "Loop test" means a test in `loop_tests.rs` through th
 
 - A1, A2: built by Qwen as planned. A blank name set by hand counts as "not set" (A3), so it cannot end in a search for an empty name.
 - A4: Qwen left it uncommitted; two tests that could fail on a slow computer were rewritten, and no loop test uses the real search any more.
+- E: the owner's decision of 2026-12-28 (A5) came after the text of task E, so the default-input entry is closed completely.
 - Found while planning A5: the exact search of T5e never matched on systems whose ALSA lists `plughw:CARD=0,DEV=0` only, so a card that came back stayed silent there.
 
 ## Plan Change Log
