@@ -90,7 +90,7 @@ Switching away drops the driver's session and `sync_network_audio` (T9) stops an
 
 ## Tasks
 
-- [ ] A0 (own first commit) `gst_block.rs` (new), `glib_thread.rs`, `lib.rs`: the GStreamer block. G1, G2.
+- [x] A0 (own first commit) `gst_block.rs` (new), `glib_thread.rs`, `lib.rs`: the GStreamer block. G1, G2.
 - [ ] A1 `playback_sound.rs` (new), `lib.rs`: `SoundEvent`, `SoundSink`, `PlaybackSound` (format, gain, closed). Plain code. P1-P5.
 - [ ] A2 `playback_signals.rs` (new), `lib.rs`: connect a playback channel's signals. Unsafe. F1, F2.
 - [ ] A3 `session.rs`, `provider.rs`: wire the session. S1-S6.
