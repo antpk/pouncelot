@@ -530,6 +530,23 @@ impl Session {
             sound: connection.static_channels.get_channel_id_by_type::<SoundChannel>(),
             device: connection.static_channels.get_channel_id_by_type::<DeviceChannel>(),
         };
+        // Sound is on: say how far the two channels got, once per
+        // connection; a machine with no sound must be explainable from
+        // the log. The client name and the host stay out of these lines.
+        if connection.static_channels.get_by_type::<SoundChannel>().is_some() {
+            match channels.sound {
+                Some(id) if id != 0 => {
+                    info!("RDP sound: the server opened the sound channel");
+                }
+                _ => warn!("RDP sound: the server gave the sound channel no id"),
+            }
+            match channels.device {
+                Some(id) if id != 0 => {
+                    info!("RDP device channel: the server opened the device channel");
+                }
+                _ => warn!("RDP device channel: the server gave the device channel no id"),
+            }
+        }
         let stage = ActiveStageBuilder {
             static_channels: connection.static_channels,
             user_channel_id: connection.user_channel_id,

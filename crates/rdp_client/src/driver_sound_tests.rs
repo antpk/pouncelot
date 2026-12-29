@@ -225,6 +225,9 @@ async fn read_until_sound_reply(reader: &mut TokioFramed<ServerTlsStream<TcpStre
 /// the broken chunk sent before it.
 #[test]
 fn stream_answers_sound_and_ends_on_the_closed_connection() {
+    // L1: the login lines come once per connection and carry no name.
+    crate::log_capture_tests::install();
+    crate::log_capture_tests::take_lines();
     let rt = runtime().expect("the runtime starts");
     rt.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
@@ -287,6 +290,27 @@ fn stream_answers_sound_and_ends_on_the_closed_connection() {
             "the stream ended because the connection closed, not with a decode error: {ended:?}"
         );
     });
+
+    // L1: `Session::new` ran once on this thread; its two channel lines
+    // came once each, no channel went without an id, and the client name
+    // the hand-built result carries is in no line.
+    let lines = crate::log_capture_tests::take_lines();
+    let count = |needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
+    assert_eq!(
+        count("RDP sound: the server opened the sound channel"),
+        1,
+        "the sound channel line exactly once: {lines:?}"
+    );
+    assert_eq!(
+        count("RDP device channel: the server opened the device channel"),
+        1,
+        "the device channel line exactly once: {lines:?}"
+    );
+    assert_eq!(count("no id"), 0, "no warning about a missing id: {lines:?}");
+    assert!(
+        lines.iter().all(|line| !line.contains("pouncelot")),
+        "no line carries the client name: {lines:?}"
+    );
 }
 
 /// Test B: `Session::reactivate` answers a sound format message while the

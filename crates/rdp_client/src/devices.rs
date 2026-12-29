@@ -12,6 +12,7 @@
 //! little-endian u16) and small fixed bodies. Every message gets its
 //! answer on its own; the channel keeps no order and no device state.
 
+use std::cell::Cell;
 use std::fmt;
 
 use ironrdp_core::impl_as_any;
@@ -59,6 +60,11 @@ pub(crate) struct DeviceChannel {
     /// The server's minor version, clamped to 13; 13 until an announce
     /// says otherwise.
     server_minor: u16,
+    /// The start, the empty device list and the first refusal are logged
+    /// once per connection, however often the server repeats them.
+    started_logged: Cell<bool>,
+    device_list_logged: Cell<bool>,
+    refused_logged: Cell<bool>,
 }
 
 impl DeviceChannel {
@@ -66,6 +72,9 @@ impl DeviceChannel {
         Self {
             client_name,
             server_minor: VERSION_MINOR_MAX,
+            started_logged: Cell::new(false),
+            device_list_logged: Cell::new(false),
+            refused_logged: Cell::new(false),
         }
     }
 }
@@ -113,6 +122,9 @@ impl SvcProcessor for DeviceChannel {
                 let minor = u16::from_le_bytes([body[2], body[3]]);
                 let client_id = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
                 self.server_minor = minor.min(VERSION_MINOR_MAX);
+                if !self.started_logged.replace(true) {
+                    log::info!("RDP device channel: the server started it; nothing is shared");
+                }
                 Ok(vec![
                     SvcMessage::from(announce_reply(self.server_minor, client_id)),
                     SvcMessage::from(client_name(&self.client_name)),
@@ -122,6 +134,9 @@ impl SvcProcessor for DeviceChannel {
                 capability_response(self.server_minor),
             )]),
             (COMPONENT_CORE, PACKET_CLIENT_ID_CONFIRM) if body.len() >= VERSION_AND_ID_SIZE => {
+                if !self.device_list_logged.replace(true) {
+                    log::info!("RDP device channel: answered with an empty device list");
+                }
                 Ok(vec![SvcMessage::from(empty_device_list())])
             }
             // Every device request is refused, whatever the major
@@ -129,6 +144,11 @@ impl SvcProcessor for DeviceChannel {
             // A request cut short of its five numbers gets no reply at
             // all.
             (COMPONENT_CORE, PACKET_DEVICE_IO_REQUEST) if body.len() >= IO_REQUEST_BODY_SIZE => {
+                if !self.refused_logged.replace(true) {
+                    log::warn!(
+                        "RDP device channel: the server asked for a device although none is shared; refused"
+                    );
+                }
                 let device_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
                 let completion_id = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
                 let major_function = u32::from_le_bytes([body[12], body[13], body[14], body[15]]);
@@ -537,5 +557,61 @@ mod tests {
         let mut one = new_channel();
         assert_eq!(start(&mut one), first, "the same channel answers the same");
         assert_eq!(start(&mut one), first, "and again after logon");
+    }
+
+    /// One device I/O request, as the server sends it, for the given
+    /// major function: DeviceId, FileId, CompletionId, MajorFunction and
+    /// MinorFunction, each a little-endian u32.
+    fn io_request(major: u32) -> Vec<u8> {
+        let mut request = vec![0x72, 0x44, 0x52, 0x49]; // core, 0x4952
+        request.extend_from_slice(&[0x78, 0x56, 0x34, 0x12]); // DeviceId
+        request.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]); // FileId
+        request.extend_from_slice(&[0xDE, 0xFB, 0x9A, 0x11]); // CompletionId
+        request.extend_from_slice(&major.to_le_bytes()); // MajorFunction
+        request.extend_from_slice(&0x07u32.to_le_bytes()); // MinorFunction
+        request
+    }
+
+    /// L1: the device channel's log lines come at most once per connection,
+    /// however often the server repeats the start or asks for a device, and
+    /// carry nothing private.
+    #[test]
+    fn l1_the_device_channel_log_lines_come_once_per_connection() {
+        crate::log_capture_tests::install();
+        // Lines earlier tests left on this thread must not count.
+        crate::log_capture_tests::take_lines();
+
+        let mut channel = new_channel();
+
+        // The start and two device requests, repeated twice on the same
+        // channel object, as a server does after logon.
+        for _ in 0..2 {
+            assert!(!channel.process(&SERVER_ANNOUNCE).unwrap().is_empty());
+            assert!(!channel.process(&CLIENT_ID_CONFIRM).unwrap().is_empty());
+            assert!(!channel.process(&io_request(0x00)).unwrap().is_empty());
+            assert!(!channel.process(&io_request(0x04)).unwrap().is_empty());
+        }
+
+        let lines = crate::log_capture_tests::take_lines();
+        let count = |needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
+        assert_eq!(
+            count("RDP device channel: the server started it"),
+            1,
+            "the start line exactly once: {lines:?}"
+        );
+        assert_eq!(
+            count("RDP device channel: answered with an empty device list"),
+            1,
+            "the device list line exactly once: {lines:?}"
+        );
+        assert_eq!(
+            count("RDP device channel: the server asked for a device"),
+            1,
+            "the refusal warning exactly once: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("pouncelot")),
+            "no line may carry the client name: {lines:?}"
+        );
     }
 }

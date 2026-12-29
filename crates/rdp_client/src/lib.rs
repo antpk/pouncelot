@@ -19,6 +19,9 @@ mod devices;
 mod driver;
 mod error;
 mod input;
+// The capturing logger for this crate's unit tests (plan T11b task C).
+#[cfg(test)]
+mod log_capture_tests;
 mod login_log;
 // The RDPSND sound handler and channel (plan T11 task B1); the driver
 // wires it in through [`RdpProvider::connect_with_sound`] (task B2).
