@@ -3,8 +3,7 @@
 //! wrapper around [`Rdpsnd`] that bounds message size.
 //!
 //! The handler runs inside the session on the driver thread; nothing here
-//! touches a sound device or the network. Wired into the driver by task
-//! B2; until then the module is inert.
+//! touches a sound device or the network.
 
 use std::borrow::Cow;
 use std::cell::Cell;

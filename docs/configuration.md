@@ -117,7 +117,7 @@ Common fields:
 | `resolution` | object | `{ width: 1920, height: 1080 }` | Desktop size to ask for, `200`–`8192` each; the machine may choose another one |
 | `certificate` | string | none | `sha256:` and 64 hex digits. Written by **Trust this certificate** in **Settings > Sources**; without it nothing is sent to the machine |
 
-**Sound over RDP** (not tried on a real machine yet) is on unless `audio.enabled` or the source's `audio_enabled` is `false`, or `audio.per_device` turns it off. While it is on, Windows plays the machine's sound where you are watching and no longer on the machine's own speakers. With it off, nothing changes on the machine. Only sound is shared: no microphone, clipboard or drives, and it uses the same connection as the picture. A change needs a restart.
+**Sound over RDP** (not tried on a real machine yet) is on unless `audio.enabled` or the source's `audio_enabled` is `false`, or `audio.per_device` turns it off. While it is on, Windows plays the machine's sound where you are watching and no longer on the machine's own speakers. With it off, nothing changes on the machine. Only sound is shared: no microphone, clipboard or drives, and it uses the same connection as the picture. Windows sends no sound unless its device redirection channel is announced too, so Pouncelot announces it with nothing shared: no drives, printers, ports or smart cards, and every request for a device is refused. A change needs a restart. If there is no sound, the log lines that begin with `RDP sound` and `RDP device channel` say how far it got (on Linux, start Pouncelot with `RUST_LOG=info`).
 
 **`kvm` (per device):**
 

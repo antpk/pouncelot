@@ -96,7 +96,7 @@ FreeRDP at 6484471, IronRDP at a0d1161, Microsoft Open Specifications as publish
 - [x] A2 `devices.rs` -- refusals and broken input, P5, P6 -- nothing is ever served
 - [x] B `driver.rs`, `driver_sound_tests.rs`, `tests/sound_announce.rs` -- wire it in, S1, S2, D1
 - [x] C `sound.rs`, `devices.rs`, `driver.rs` -- log lines, L1
-- [ ] D `README.md`, `docs/configuration.md`, `plan-t11-rdp-sound.md` -- one sentence: the channel is announced with nothing shared; short correction of finding 5 (the thread itself)
+- [x] D `README.md`, `docs/configuration.md`, `plan-t11-rdp-sound.md` -- one sentence: the channel is announced with nothing shared; short correction of finding 5 (the thread itself)
 
 **Acceptance Criteria:**
 - WHEN sound is on, the system shall announce `rdpsnd` and `rdpdr` and complete the `rdpdr` start with an empty device list.
