@@ -10,7 +10,7 @@ route_source: pinned
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 review_loop_iteration: 0
 context:
   - _bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md
@@ -178,7 +178,30 @@ Rows are grouped by item. "Loop test" means a test in `loop_tests.rs` through th
 
 ## Review Triage Log
 
-(Empty until the first review pass.)
+Helium: blind hunter (BH), edge cases (EC), verification gaps (nothing found), intent alignment (IA), each on the whole branch.
+
+| Finding | Claim | Verdict | Evidence | Route |
+|---|---|---|---|---|
+| BH1, IA1 | card there at start whose sound failed is never searched for again | medium | The restart returned Ok without searching: only missing or stopped captures were marked. Breaks the third acceptance criterion. | patch: `start_captures` marks a capture that failed; test `a_capture_that_failed_at_start_is_searched_for_again` |
+| BH2 | a retry that works does not make the card active | false | `switch_audio` makes the card active also when its sound was not found, the ring stays the same `Arc` over a restart, and a lost card drops the pending tries. | reject |
+| BH3, EC7 | text and result for a poisoned pipeline lock | false | The release build aborts on a panic, so no lock can be poisoned there. | reject |
+| BH4 | `cards_line_id` also reads the description lines | low | At worst one full device search more; the search itself is exact. | reject |
+| BH5, EC10a | names without a comma skip the quick card check | low | True for names set by hand such as `sysdefault:CARD=HID`. | patch: `alsa_card_text` replaces the second parser |
+| BH6, EC8 | the looser start search may take another DEV or prefix of the same card | low | Row N2 keeps today's behaviour on purpose; it stays on the same card. | reject |
+| BH7, EC10b, EC11 | spaces around a name set by hand break the search after a return | medium | The start search trims, the exact one does not. | patch: trimmed once in `by_hand_name`; test |
+| BH8, EC13 | no `catch_unwind` in the input callback | false | The release build aborts on a panic either way; as before T9. | reject |
+| BH9, EC1, EC2 | an odd number of samples swaps left and right | false | Every writer and reader of the ring works in stereo frames: `ToPlayer`, `FromPlayer::fill` and the Opus worker. | reject |
+| BH10 | `usb_sound_card` always answers DEV=0 | low | Row N14 asks for this; a card with its sound on another device number can be named by hand. | reject |
+| BH11 | the start line logs the stored name | low | Showed `None` for a card that was missing at start. | patch: logs the opened device's id |
+| EC3 | the resampler keeps old samples when the ring changes | low | Under 1 ms, only when the device does not run at 48 kHz; known and written under Checked after the draft. | reject |
+| EC4 | a retry reads the list of sound devices on the capture thread | low | The same thread as the search at a switch since T5e. The list is read only when the card is listed, or for a hand-set name that is not an ALSA name; the window never waits. | defer |
+| EC5 | the retry waits for the pipeline lock | false | After the start only the capture thread uses the pipeline. | reject |
+| EC6 | the wait counts from before the try | low | A slow try shortened the next wait. | patch |
+| EC9 | `SUBDEV=` read as the device number | low | cpal's ids never have it; only an unusual name set by hand. | reject |
+| EC12 | `add_capture` without a by-hand name while the per-device config has one | false | Meant: that name is the detected one, and the USB lookup comes before it (row N4). | reject |
+| EC14 | `SoundFeed::start` returns no `Result` | false | `SoundFormat` cannot be made with unusable values, so nothing can fail. | reject |
+| IA2 | `Opus` with a config has no test | low | The code around it was rewritten. | patch: `an_opus_session_with_a_config_is_registered_until_it_ends` |
+| IA3 | real streams are never opened in tests | low | Required by the constraints; the listening list is 1.6 of the initiative. | reject |
 
 ## Design Notes
 

@@ -107,7 +107,7 @@
 - source_plan: `_bmad-output/plan-t5e-lost-capture-card.md`
   summary: A capture card whose sound could not start with Pouncelot has no sound until a restart, also when it is plugged in and chosen later.
   evidence: Found by reading. `restart_capture` (`core_pipeline/src/audio.rs`) leaves a capture alone that never had a stream, and nothing else starts one after `AudioPipeline::start`. The strict restart could be used for it. Since T8c this also shows when such a card comes back by itself.
-  status: done 2026-12-29 — fixed in T9 (5.11) for a card, or a card's sound, that was missing at start-up. A sound device that was there but failed to start has its own entry below.
+  status: done 2026-12-29 — fixed in T9 (5.11) for a card, or a card's sound, that was missing or could not be opened at start-up.
 - source_plan: `_bmad-output/plan-t6-tidy-repository.md`
   summary: The test `vnc_input_a_b_a_keeps_each_source_clean` (`crates/cli_interface/src/vnc_e2e_tests.rs`) failed once in the Mac build on 28 December 2026 and passed on the second run of the same commit; the cause is unknown.
   evidence: It checks that key presses do not reach the wrong source. It did not fail again on the same commit, so it looks like a flake; left to watch for a repeat before digging in. T7 found and fixed a gap that can cause it: the VNC driver released nothing when it was stopped while sending a refresh request (`fix(vnc)`, shown on a Mac with the sibling test `vnc_input_switch_away_and_back_releases_everything`). That this test failed for the same reason is likely but not shown.
@@ -163,5 +163,5 @@
   summary: After the sound player's device fails, nothing opens the player again until a restart.
   evidence: Found by reading. The error handler marks the player as closed and logs it (`core_pipeline/src/audio.rs`); only `AudioPipeline::start` opens it. True before T9 too. A dropout no longer counts as such a failure.
 - source_plan: `_bmad-output/plan-t9-sound-player.md`
-  summary: A capture card whose sound device was there at start-up but failed to open stays silent, also after it is plugged in again.
-  evidence: Found by reading. `stop_capture` (`core_pipeline/src/audio.rs`) marks a capture for a restart only when it had a stream, and only a missing one is marked at start-up. Not new in T9.
+  summary: Searching for a card's sound reads the list of sound devices on the capture thread, so the picture can hitch for a moment.
+  evidence: Found by the T9 review. `restart_capture` runs in the capture loop, at a switch and at up to four tries after it. A card that is away is ruled out before the list is read. How long the list takes on a real computer is not measured.
