@@ -68,18 +68,10 @@ fn remove_elements(names: &[&CStr]) -> bool {
         let text = if error.is_null() {
             "no reason given".to_string()
         } else {
-            unsafe {
-                // SAFETY: GStreamer set `error` to a GError it owns when
-                // it failed; `message` is a valid NUL-terminated string
-                // while the error lives, and the error is freed below.
-                let message = if (*error).message.is_null() {
-                    "no message".to_string()
-                } else {
-                    CStr::from_ptr((*error).message).to_string_lossy().into_owned()
-                };
-                glib::ffi::g_error_free(error);
-                message
-            }
+            // SAFETY: GStreamer set `error` to a GError when it failed and
+            // handed it over; `glib::Error` takes it and frees it.
+            let error: glib::Error = unsafe { glib::translate::from_glib_full(error) };
+            error.to_string()
         };
         log::warn!("GStreamer could not start, the SPICE audio elements stay: {text}");
         return false;
