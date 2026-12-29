@@ -3,14 +3,15 @@ title: 'T11: RDP sound'
 type: feature
 ticket: ''
 created: '2026-12-29'
-status: in-progress
+status: built
 baseline_revision: '35f988f'
 route: full
 route_source: pinned
 risk: medium
-review: thorough
+review: none
 review_source: pinned
 lenses_ran: []
+followup_review_recommended: false
 review_loop_iteration: 0
 context:
   - '_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md'
@@ -125,3 +126,12 @@ Switching away drops the driver's session and `sync_network_audio` (T9) stops an
 - A1 (commit 171daf0): `SoundEvent`/`SoundSink` now live in `core_pipeline/src/sound_event.rs`, declared ungated in `core_pipeline/src/lib.rs`; `spice_client` re-exports them from `core_pipeline` in its `lib.rs`, and `playback_sound.rs` re-exports them too so the existing `crate::playback_sound::SoundEvent` paths in its tests keep working. Doc comments name both sources. `cargo test -p spice_client -p core_pipeline` and `cargo check --all` pass in the build container.
 - B1: `rdp_client/Cargo.toml` pins `ironrdp-rdpsnd = "=0.12.0"` and `ironrdp-svc = "=0.11.0"`; the only new package in `Cargo.lock` is `ironrdp-rdpsnd 0.12.0`. `crates/rdp_client/src/sound.rs` (new, declared `#[allow(dead_code)]` in `lib.rs` until B2) holds `SoundHandler` (the `RdpsndClientHandler`) and `SoundChannel` (the `SvcProcessor` wrapper with `max_message_size` 128 KiB). Tests H1-H6 feed encoded `ServerAudioOutputPdu`s (AudioFormat, Training, Wave2, Close, Volume, Pitch) into `SoundChannel::process`, no server, no timing; the red phase ran with the handler logic stubbed (h1, h2, h3, h6 failed, the robustness rows h4/h5 passed because the stub does nothing). One surprise: the preference sort key was inverted at first write (`u8::from(bool)` is 1 for the preferred format), caught by the failing test.
 - Not done in this run: B2-B4, C1, D1 (driver wiring, session-loop errors, reactivation, `cli_interface`, docs). `make ci-local`, `make check-windows`, `make check-macos` were not run (container-only verification per the invocation).
+
+## Auto Run Result
+
+- Status: built
+- Summary of implemented change: tasks A1 and B1 only. A1 moved `SoundEvent`/`SoundSink` from `spice_client` into a new ungated `core_pipeline::sound_event` module, re-exported by `spice_client` so every existing path keeps working. B1 added the RDPSND sound path to `rdp_client`: `SoundHandler` (an `ironrdp_rdpsnd::client::RdpsndClientHandler` that keeps only uncompressed 16-bit PCM the player takes, advertises at most 16 formats with 48 kHz stereo first, cuts each wave to whole frames, starts the sink on a format change and stops it once on close) and `SoundChannel` (a static-channel `SvcProcessor` wrapper around `Rdpsnd` with a 128 KiB `max_message_size`). Nothing is wired into the driver yet (task B2); the module is declared `#[allow(dead_code)]`.
+- Files changed: `crates/core_pipeline/src/sound_event.rs` (new, the shared event types); `crates/core_pipeline/src/lib.rs` (declare and re-export, ungated); `crates/spice_client/src/playback_sound.rs` (re-export instead of defining); `crates/spice_client/src/lib.rs` (re-export from `core_pipeline`); `crates/rdp_client/Cargo.toml` (pin `ironrdp-rdpsnd = "=0.12.0"`, `ironrdp-svc = "=0.11.0"`); `crates/rdp_client/src/sound.rs` (new, handler + channel + tests H1-H6); `crates/rdp_client/src/lib.rs` (declare `mod sound`); `Cargo.lock` (only new package: `ironrdp-rdpsnd 0.12.0`).
+- Review: none, no lenses launched.
+- Verification performed (all inside image `pouncelot-build-t8`, single-threaded): `cargo test -p rdp_client` 20 + 7 passed, 0 failed (sound tests h1-h6 all pass; red phase confirmed h1/h2/h3/h6 failing with the handler logic stubbed); `cargo test -p spice_client -p core_pipeline` all suites pass (248+1+6+135+1+1, 0 failed); `cargo check --all` exit 0, only pre-existing warnings. The full unified diff since `35f988f` was reviewed; the `gst_block.rs` hunk in it belongs to the pre-existing commit `8f8c671`, not this run. Not run: `make ci-local`, `make check-windows`, `make check-macos`, `cargo check --no-default-features` (container-only verification per the invocation).
+- Residual risks: tasks B2-B4, C1 and D1 are still open (driver wiring, session-loop error handling, reactivation, `cli_interface` wiring, docs); the sound path is not yet reachable at runtime. The manual listening checks (initiative 1.6) remain for the owner. `make ci-local` and the cross-platform checks were not run.
