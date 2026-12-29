@@ -1007,17 +1007,31 @@ pub fn render_list(
                             ui.allocate_exact_size(Vec2::new(width, hint_h), Sense::hover());
                         // Task E: the C hint sits at the right end of the
                         // same row, and only when at least one row offers
-                        // the toggle. The two hints each keep half the row
-                        // so they never overlap, in a narrow window too.
+                        // the toggle. It is laid out first, so the Enter
+                        // hint gets all the room that is left and the two
+                        // never overlap, in a narrow window too.
                         let c_hint = sections
                             .iter()
                             .flat_map(|sec| sec.rows.iter())
                             .any(|row| row.auto_control.is_some());
-                        let enter_rect = if c_hint {
-                            Rect::from_min_max(rect.min, Pos2::new(rect.center().x, rect.max.y))
-                        } else {
-                            rect
-                        };
+                        let mut enter_rect = rect;
+                        if c_hint {
+                            let galley = overlay::layout_truncated(
+                                ui.painter().ctx(),
+                                "C: auto control",
+                                FontId::proportional(18.0 * s),
+                                overlay::OVERLAY_TEXT_DIM,
+                                width / 2.0,
+                            );
+                            let left = rect.right() - 12.0 * s - galley.size().x;
+                            // `paint_label` keeps its own margin at the right.
+                            enter_rect.max.x = left;
+                            ui.painter().galley(
+                                Pos2::new(left, rect.center().y - galley.size().y / 2.0),
+                                galley,
+                                overlay::OVERLAY_TEXT_DIM,
+                            );
+                        }
                         paint_label(
                             ui.painter(),
                             "Enter: pounce (switch source)",
@@ -1026,23 +1040,6 @@ pub fn render_list(
                             rect.left() + 12.0 * s,
                             enter_rect,
                         );
-                        if c_hint {
-                            let galley = overlay::layout_truncated(
-                                ui.painter().ctx(),
-                                "C: take control on pick",
-                                FontId::proportional(18.0 * s),
-                                overlay::OVERLAY_TEXT_DIM,
-                                width / 2.0,
-                            );
-                            ui.painter().galley(
-                                Pos2::new(
-                                    rect.right() - 12.0 * s - galley.size().x,
-                                    rect.center().y - galley.size().y / 2.0,
-                                ),
-                                galley,
-                                overlay::OVERLAY_TEXT_DIM,
-                            );
-                        }
                     }
                 });
         });
@@ -2104,11 +2101,11 @@ mod tests {
     fn the_c_hint_shows_only_when_a_row_offers_the_toggle() {
         let mut sections = feed_sections(&[card("A"), card("B")], &[], &[], 99, None);
         let plain = list_texts(ListKind::Feeds, &sections);
-        assert!(!plain.contains("C: take control"), "texts: {plain}");
+        assert!(!plain.contains("C: auto control"), "texts: {plain}");
         sections[0].rows[0].auto_control = Some(false);
         let with_button = list_texts(ListKind::Feeds, &sections);
         assert!(
-            with_button.contains("C: take control on pick"),
+            with_button.contains("C: auto control"),
             "texts: {with_button}"
         );
         // The Enter hint stays next to it.

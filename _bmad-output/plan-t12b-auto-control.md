@@ -87,7 +87,7 @@ Each task: failing test first, then code.
 - [x] B. `device_manager/src/auto_control.rs` (new), `config_save.rs` -- change one source's line under a file lock, verified; `run_save` takes the same lock.
 - [x] C. `capture_loop.rs`, `window.rs` -- `IncomingFrame.switch_seq`: the newest switch the capture thread has carried out.
 - [x] D. `window/auto_control.rs` (new), `window.rs` -- the wish: armed by `WindowCommand::PickFeed`, cancelled and fulfilled as in the table.
-- [ ] E. `feed_menu.rs`, `window.rs` -- row button, key C on the selected row, pinned hint.
+- [x] E. `feed_menu.rs`, `window.rs` -- row button, key C on the selected row, pinned hint.
 - [ ] F. `window.rs`, `window/auto_control_save.rs` (new) -- the toggle applies in memory at once and is saved by one writer thread.
 - [ ] G. `new_window.rs`, `cli_commands.rs`/`window_start.rs`, `config_save.rs` -- `--picked`; dropped on restart.
 - [ ] H. `source_editor.rs`, snapshot tests -- switch "Take control when I pick this source".
