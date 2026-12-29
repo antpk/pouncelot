@@ -180,3 +180,9 @@
 - source_plan: `_bmad-output/plan-t11-rdp-sound.md`
   summary: After a sound message out of order, RDP sound stays off until the next connection.
   evidence: Found by reading ironrdp-rdpsnd 0.12. A message other than the expected one during the format or training step stops the channel for good.
+- source_plan: `_bmad-output/plan-t11-rdp-sound.md`
+  summary: No test sees that the RDP driver hands its sound sink to the connection.
+  evidence: Found by the T11 review. Passing `None` in `rdp_feed.rs` would break no test. A test needs a trusted certificate and a stored password, so a secret store that tests may use.
+- source_plan: `_bmad-output/plan-t11-rdp-sound.md`
+  summary: A server that sends a control message where old-style sound data is due gets it played as noise.
+  evidence: Found by the T11 review in ironrdp-rdpsnd 0.12 (`ExpectingWave`). Needs a server that breaks the protocol.

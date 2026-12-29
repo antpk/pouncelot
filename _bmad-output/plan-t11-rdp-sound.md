@@ -3,14 +3,14 @@ title: 'T11: RDP sound'
 type: feature
 ticket: ''
 created: '2026-12-29'
-status: in-review
+status: done
 baseline_revision: '35f988f'
 route: full
 route_source: pinned
 risk: medium
-review: none
+review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [adversarial, edge-case-hunter, verification-gap]
 followup_review_recommended: false
 review_loop_iteration: 0
 context:
@@ -138,3 +138,29 @@ Switching away drops the driver's session and `sync_network_audio` (T9) stops an
 - Review: none, no lenses launched.
 - Verification performed (image `pouncelot-build-t8`, single-threaded): `cargo test -p rdp_client` 26 + 7 + 2 passed, 0 failed, including the two new R1 tests (run five times in a row, all pass); `cargo check --all` exit 0, no new warnings. Red phase: with the sound routing removed, `r1_a_sound_pdu_during_reactivation_never_reaches_the_sequence` failed with the sequence's `invalid pdu type` decode error. Matrix row R1 is covered by both new tests and both ran and passed. Not run: `make ci-local`, `make check-windows`, `make check-macos` (container-only verification per the invocation).
 - Residual risks: tasks C1 and D1 are still open (`cli_interface` wiring and docs); the sound path is not yet reachable at runtime. `make ci-local` and the cross-platform checks were not run.
+
+## Review Triage Log
+
+Adversarial and edge-case lenses: Gemini Helium. Verification-gap lens: Qwen (medium). Reviewed against `origin/main`.
+
+| Finding | Verdict | Evidence | Route |
+|---|---|---|---|
+| Unusual sample rates make the converter build a large table on the session loop, again at every change (adversarial, edge) | medium | `ToPlayer::new` builds a table for any rate that is not the player's. | patch: usual rates only, test seen failing |
+| PCM with extra data is echoed and can make the reply too long to send (adversarial, edge) | medium | The reply's body size is 16 bits. | patch: refused, test seen failing |
+| Sound that keeps arriving keeps `reactivate` open past its deadline (adversarial, edge) | medium | A timeout does not end a read that is ready at once. | patch: deadline checked for sound PDUs, test seen failing |
+| Repeated formats fill the 16 places (adversarial, edge) | low | No duplicates were removed. | patch: test seen failing |
+| A sound message may be 128 KiB, twice the protocol's limit (adversarial, edge) | low | `Wave2` takes all bytes that are there. | patch: 65539 |
+| `stop` and `ended` leave up to 200 ms of sound playing while the next source opens (adversarial, edge) | low | The feed was dropped, not stopped. | patch: test seen failing |
+| No test runs `Session::stream` or `Session::reactivate` with sound (verification-gap) | medium | The tests called the inner functions only. | patch: `driver_sound_tests.rs`, both seen failing |
+| No test sees the RDP driver hand its sink to the provider (verification-gap) | medium | The connector is only reachable with a trusted certificate and a stored password, so the test would need the secret store. | defer |
+| Control messages after an old-style `SNDC_WAVE` are played as sound (adversarial, edge) | low | In `ironrdp-rdpsnd`; needs a server that breaks the protocol. | defer |
+| The library stops for good on a message out of order (adversarial, edge) | low | Finding already known. | deferred before the review |
+| A compressed sound chunk uses the decompressor the picture shares (adversarial, edge) | low | Accepted in the plan: a hostile server can break its own picture only. | reject |
+| Only the first sound fault is logged (adversarial, edge) | low | Meant so, against log floods. | reject |
+| The sound keeps going through a reactivation; other outputs are dropped there (adversarial, edge) | false | The intent is "keep or cleanly restart"; the ring holds 200 ms at most; the sound channel returns reply frames only. | reject |
+| `wave` does not check the format again (edge) | false | The library resolves the number in the list we sent, which is filtered. | reject |
+| A refused format is logged at every start in the shared sink (adversarial, edge) | low | RDP only starts filtered formats. | reject |
+| The test's fake server panics on a length under 4 (edge) | low | Test code, fed by our own client. | reject |
+| With sound off the client info flags are not read on the wire (adversarial) | false | `add_sound_sets_up_the_sink_and_leaves_everything_else_alone` checks the settings stay as before. | reject |
+| Sound header decoded up to three times; missing trailing newlines (adversarial, verification-gap) | low | No harm in use. | reject |
+
