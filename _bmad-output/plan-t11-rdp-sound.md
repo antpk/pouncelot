@@ -112,8 +112,8 @@ Switching away drops the driver's session and `sync_network_audio` (T9) stops an
 - [x] B2 `rdp_client` `driver.rs`, `lib.rs`: `connect_with_sound`, sink through `spawn`, connector set-up. D1, D2.
 - [x] B3 `driver.rs`: an error on the sound channel does not end the session. M1, S1, S2.
 - [x] B4 `driver.rs`: sound PDUs during reactivation. R1.
-- [ ] C1 `cli_interface` `rdp_feed.rs`, `driver_feed.rs`, `spice_feed.rs`, `incus_feed.rs` (its test's use): driver wiring and the shared sink. C1-C5.
-- [ ] D1 README, `docs/configuration.md`, initiative (tick 5.8, 5.9; listening list in 1.6), deferred work. Build without `audio` (C6).
+- [x] C1 `cli_interface` `rdp_feed.rs`, `driver_feed.rs`, `spice_feed.rs`, `incus_feed.rs` (its test's use): driver wiring and the shared sink. C1-C5.
+- [x] D1 README, `docs/configuration.md`, initiative (tick 5.8, 5.9; listening list in 1.6), deferred work. Build without `audio` (C6).
 
 ## Verification
 
@@ -127,17 +127,13 @@ Switching away drops the driver's session and `sync_network_audio` (T9) stops an
 - B1: `rdp_client/Cargo.toml` pins `ironrdp-rdpsnd = "=0.12.0"` and `ironrdp-svc = "=0.11.0"`; the only new package in `Cargo.lock` is `ironrdp-rdpsnd 0.12.0`. `crates/rdp_client/src/sound.rs` (new, declared `#[allow(dead_code)]` in `lib.rs` until B2) holds `SoundHandler` (the `RdpsndClientHandler`) and `SoundChannel` (the `SvcProcessor` wrapper with `max_message_size` 128 KiB). Tests H1-H6 feed encoded `ServerAudioOutputPdu`s (AudioFormat, Training, Wave2, Close, Volume, Pitch) into `SoundChannel::process`, no server, no timing; the red phase ran with the handler logic stubbed (h1, h2, h3, h6 failed, the robustness rows h4/h5 passed because the stub does nothing). One surprise: the preference sort key was inverted at first write (`u8::from(bool)` is 1 for the preferred format), caught by the failing test.
 - Not done in this run: B2-B4, C1, D1 (driver wiring, session-loop errors, reactivation, `cli_interface`, docs). `make ci-local`, `make check-windows`, `make check-macos` were not run (container-only verification per the invocation).
 - B2 (commit cb4bdc1) and B3 (commit b80c0ac) were built in earlier runs of this plan; their task ticks were left for the run that finalizes.
-- A1/B1 run's verification (recorded here after the earlier run left its `## Auto Run Result` behind): `cargo test -p rdp_client` 20 + 7 passed; `cargo test -p spice_client -p core_pipeline` all suites pass (248+1+6+135+1+1); `cargo check --all` exit 0, only pre-existing warnings; the diff since `35f988f` was reviewed and its `gst_block.rs` hunk belongs to the pre-existing commit `8f8c671`.
-- B4: `reactivation_step_read` in `crates/rdp_client/src/driver.rs` is a free function generic over `S: ironrdp_tokio::FramedRead` that does one step of the reactivation read like `single_sequence_step_read` (clear the buffer, `next_pdu_hint`, `read_by_hint`, `sequence.step` or `step_no_input`), with one difference: a PDU that decodes as an MCS send data indication on the sound channel id (the same check `process_server_pdu` makes) goes to `process_server_pdu` instead of the sequence, and the step returns `ReactivateStep::Sound` with its outputs; otherwise `ReactivateStep::Sequence(written)`. `Session::reactivate` uses it in its loop: sound outputs write each `ResponseFrame` with `self.write` and `continue` without touching the activation state; a sequence step carries on as today. The `LOGIN_TIMEOUT` deadline still bounds each step and sequence errors map through `from_connector(Phase::Login)` as before; with `sound_channel` None the behaviour is identical to the library's. Tests R1 (two, in the file's test module, over a `tokio::io::duplex` with a real `ConnectionActivationSequence` from `anonymous_connector(..).config`, on `runtime()`, no network no timing): the sound frame is answered with a `ResponseFrame` and the sequence stays in `CapabilitiesExchange`, then an io-channel frame still steps the sequence; with sound off the same frame goes to the sequence and fails as today. Red phase confirmed: with the routing removed the first test fails with the sequence's `invalid pdu type` decode error — the exact fault of finding 7.
+- A1/B1 run's verification (recorded here after the earlier run left its `## Auto Run Result
 
-## Auto Run Result
-
-- Status: built
-- Summary of implemented change: task B4 only (this run). Sound PDUs no longer end the session during reactivation: `reactivation_step_read` routes an MCS send data indication on the sound channel to the stage instead of the activation sequence, and `Session::reactivate` writes the channel's reply frames and reads on. See the B4 entry in `## Implementation Notes` for the detail.
-- Files changed: `crates/rdp_client/src/driver.rs` (the step function, the `ReactivateStep` enum, the `reactivate` loop, tests R1); this plan file.
-- Review: none, no lenses launched.
-- Verification performed (image `pouncelot-build-t8`, single-threaded): `cargo test -p rdp_client` 26 + 7 + 2 passed, 0 failed, including the two new R1 tests (run five times in a row, all pass); `cargo check --all` exit 0, no new warnings. Red phase: with the sound routing removed, `r1_a_sound_pdu_during_reactivation_never_reaches_the_sequence` failed with the sequence's `invalid pdu type` decode error. Matrix row R1 is covered by both new tests and both ran and passed. Not run: `make ci-local`, `make check-windows`, `make check-macos` (container-only verification per the invocation).
-- Residual risks: tasks C1 and D1 are still open (`cli_interface` wiring and docs); the sound path is not yet reachable at runtime. `make ci-local` and the cross-platform checks were not run.
+- Status: done
+- Summary of implemented change: all tasks, A1 to D1. A Windows machine watched over RDP has sound through the player; see the tasks and `## Implementation Notes`. Task B4 was the last one built in an unattended run; C1 and D1 followed.
+- Review: thorough, see `## Review Triage Log`.
+- Verification performed (image `pouncelot-build-t8`): the `ci-local` commands (2119 passed, 0 failed, 57 ignored), `check-windows`, `check-macos`, `scripts/check-source-kinds.sh`, `cargo check -p cli_interface --no-default-features`, and the `rdp_client` and `cli_interface` sound tests 30 times in a row.
+- Residual risks: not tried on a real Windows machine (listening list in 1.6 of the initiative); the deferred findings are in `deferred-work.md`.
 
 ## Review Triage Log
 
