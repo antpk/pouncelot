@@ -1,5 +1,6 @@
-use super::{BarPress, WindowManager};
+use super::{BarPress, WindowCommand, WindowManager};
 use crate::kvm_gesture::KvmState;
+use log::{debug, warn};
 use std::time::{Duration, Instant};
 
 /// How long a picked source may take to show its picture before the wish is
@@ -155,15 +156,92 @@ impl WindowManager {
         }
         // One place for the later save task (F): persisting the flip to
         // disk hangs off here, once, after both configs carry it.
-        self.persist_auto_control_change();
+        let on = self
+            .running_config
+            .devices
+            .iter()
+            .find(|device| device.name == name)
+            .map_or(false, |device| device.auto_control);
+        self.persist_auto_control_change(&name, on);
         // An open list redraws its buttons from the config.
         self.list_sections_dirty = true;
     }
 
-    /// Task E placeholder for the later save task (F): write the flipped
-    /// setting to disk. Until then the flip lives in memory only — a
-    /// restart loses it, by design.
-    fn persist_auto_control_change(&self) {
-        // Intentionally empty: saving to disk is task F.
+    /// Task F: hand the flipped setting to the writer thread. The channel
+    /// send is the only thing the event loop does here — no disk I/O, no
+    /// blocking. With no config path the flip stays in memory only; a save
+    /// failure is reported through [`WindowCommand::AutoControlSaveFailed`].
+    /// `name` is the source whose flag changed, `on` its new value.
+    fn persist_auto_control_change(&mut self, name: &str, on: bool) {
+        let Some(path) = self.config_path.clone() else {
+            debug!("Auto-control toggle: no config path; the flip stays in memory");
+            return;
+        };
+        let job = crate::window::auto_control_save::AutoControlJob {
+            path,
+            source: name.to_string(),
+            on,
+        };
+        if !self.auto_control_saver.submit(job) {
+            // The thread could not start or died: report it like a failed
+            // save (the value that failed to save is `on`) so the flag goes
+            // back and the user hears about it.
+            self.send_auto_control_save_failed(
+                name,
+                on,
+                "the auto-control writer thread could not be started or reached",
+            );
+        }
+    }
+
+    /// Task F: pick up the writer thread's outcomes, one per tick, from the
+    /// event loop. A success needs nothing here — the writer thread already
+    /// recorded the new fingerprint in the shared slot (only when it was
+    /// still the one the edit observed — Design Note 1), before the outcome
+    /// travelled — so it is only logged. A failure is sent to the event loop
+    /// through the proxy, which rolls the flag back and shows the notice.
+    /// Returns whether an outcome was handled (the caller marks the frame
+    /// dirty).
+    pub(crate) fn poll_auto_control_saves(&mut self) -> bool {
+        let outcomes = self.auto_control_saver.drain();
+        if outcomes.is_empty() {
+            return false;
+        }
+        for outcome in outcomes {
+            match outcome {
+                crate::window::auto_control_save::AutoControlOutcome::Saved => {
+                    debug!("Auto-control toggle: saved");
+                }
+                crate::window::auto_control_save::AutoControlOutcome::Failed {
+                    source,
+                    wanted,
+                    message,
+                } => {
+                    self.send_auto_control_save_failed(&source, wanted, &message);
+                }
+            }
+        }
+        true
+    }
+
+    /// Tell the event loop that a save failed (task F). Used by both the
+    /// writer's failure report and the "thread unavailable" case. The
+    /// event-loop handler (`on_auto_control_save_failed`) rolls the flag
+    /// back and shows the notice; the warning here records why.
+    fn send_auto_control_save_failed(&self, source: &str, wanted: bool, message: &str) {
+        warn!("Auto-control save failed for {source} (wanted {wanted}): {message}");
+        let Some(proxy) = self.event_loop_proxy.as_ref() else {
+            // No event loop (tests, headless): the flag stays as it is;
+            // the warning above is the record.
+            return;
+        };
+        let cmd = WindowCommand::AutoControlSaveFailed {
+            name: source.to_string(),
+            wanted,
+            message: message.to_string(),
+        };
+        if let Err(e) = proxy.send_event(cmd) {
+            warn!("Auto-control save failure could not be reported to the event loop: {e}");
+        }
     }
 }

@@ -114,6 +114,15 @@ pub enum WindowCommand {
     /// that is no longer the window's latest switch (or predates the
     /// current epoch) is stale and ignored.
     SwitchRejected { active: usize, seq: u64, epoch: u64 },
+    /// T12b task F: the auto-control writer thread could not save the
+    /// flag to `config.yaml` (or could not be reached). Sent by
+    /// `WindowManager::poll_auto_control_saves` through the event-loop
+    /// proxy: the window puts the flag back and shows a notice.
+    AutoControlSaveFailed {
+        name: String,
+        wanted: bool,
+        message: String,
+    },
     Hide,
     Show,
     RedrawRequested,
@@ -348,6 +357,10 @@ pub struct WindowManager {
     /// window's own saves apart from another window's changes.
     config_path: Option<std::path::PathBuf>,
     config_snapshot: crate::config_watch::KnownFingerprint,
+    /// T12b task F: the writer thread that persists the sources list's
+    /// auto-control toggle to `config.yaml`. Started on the first toggle;
+    /// joined on drop, so a toggle just before quitting is not lost.
+    auto_control_saver: crate::window::auto_control_save::AutoControlSaver,
     /// Watcher for config changes made in another window (ticket 12); started
     /// in `run()` once the event-loop proxy exists, stopped on exit.
     config_watcher: Option<crate::config_watch::ConfigWatcher>,
@@ -430,6 +443,10 @@ impl WindowManager {
         let kvm_gesture = input_config.kvm_gesture;
         let kvm_hold_seconds = input_config.kvm_hold_seconds;
         let kvm_lost_timeout = sanitize_lost_timeout_seconds(input_config.kvm_lost_timeout_seconds);
+        // The shared "known fingerprint" slot: the auto-control writer
+        // thread holds a clone and records its own saves there before the
+        // outcome reaches this thread (the ticket-12 watcher race fix).
+        let config_snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
         Self {
             config,
             window: None,
@@ -513,7 +530,8 @@ impl WindowManager {
             running_config: pouncelot_config::AppConfig::default(),
             settings_panel: SettingsPanel::default(),
             config_path: None,
-            config_snapshot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            config_snapshot: config_snapshot.clone(),
+            auto_control_saver: crate::window::auto_control_save::AutoControlSaver::new(config_snapshot),
             config_watcher: None,
             save_rx: None,
             welcome: crate::welcome::WelcomeScreen::default(),
@@ -723,6 +741,24 @@ impl WindowManager {
         }
         if let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    /// T12b task F: the auto-control writer thread could not save the
+    /// flag. Puts it back in both configs by source name — only while it
+    /// still holds the value that failed to save (a later toggle or an
+    /// external change wins) — marks the list rows dirty and shows the
+    /// notice the window already uses for config problems.
+    fn on_auto_control_save_failed(&mut self, name: String, wanted: bool, message: String) {
+        warn!("Auto-control save failed for {name}: {message}");
+        if crate::window::auto_control_save::roll_back_failed_toggle(self, &name, wanted) {
+            let notice = crate::window::auto_control_save::failure_notice(&name);
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.show_notice(&notice);
+            }
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
         }
     }
 
@@ -4061,6 +4097,9 @@ impl WindowAppHandler {
             }
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
             WindowCommand::PickFeed(feed) => { self.wm.pick_feed(feed, Instant::now()); }
+            WindowCommand::AutoControlSaveFailed { name, wanted, message } => {
+                self.wm.on_auto_control_save_failed(name, wanted, message);
+            }
             WindowCommand::SwitchRejected { active, seq, epoch } => {
                 if self.wm.on_switch_rejected(active, seq, epoch) {
                     // The feeds list and OSD state moved back: repaint.
@@ -4962,6 +5001,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         if self.wm.poll_save_result() {
             self.frame_dirty = true;
         }
+        // T12b task F: the auto-control writer's outcomes, if any.
+        if self.wm.poll_auto_control_saves() {
+            self.frame_dirty = true;
+        }
         // Story 9.2 review P: VNC password saves relayed to the capture
         // thread (un-park + retry a feed parked on the missing password).
         if self.wm.poll_vnc_password_saved() {
@@ -5571,6 +5614,9 @@ fn active_edges_mask(edges: &HashSet<Edge>) -> u8 {
 
 #[path = "auto_control.rs"]
 mod auto_control;
+
+#[path = "auto_control_save.rs"]
+pub(crate) mod auto_control_save;
 
 #[path = "forward_flow.rs"]
 mod forward_flow;

@@ -6611,3 +6611,178 @@ fn a_password_request_cancels_the_wish() {
     assert!(!wm.kvm_active(), "the password cancel is not undone");
     repick_starts_control(&mut wm, now);
 }
+
+// ============================================================
+// Task F: the auto-control toggle is saved to config.yaml by one
+// writer thread; the event loop never does the disk I/O.
+// ============================================================
+
+/// A config file on disk with two sources (A and B), no `auto_control`
+/// keys, and a comment that must survive the edit.
+fn auto_control_save_config(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    let path = dir.path().join("config.yaml");
+    std::fs::write(
+        &path,
+        "# keep me\ndevices:\n  - name: \"A\"\n    by_id: \"/dev/v4l/by-id/a\"\n  - name: \"B\"\n    by_id: \"/dev/v4l/by-id/b\"\n",
+    )
+    .expect("write config");
+    path
+}
+
+#[test]
+fn a_toggle_reaches_the_file_and_only_that_source_changes() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = auto_control_save_config(&dir);
+    let fp = device_manager::fingerprint(&path);
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(path.clone(), Some(fp));
+
+    // Feed 2 (B) is unmarked: the toggle turns it on.
+    wm.toggle_auto_control(2);
+    // Join the writer through the saver (no sleeping): the channel is
+    // closed and the thread joined, so the file is final.
+    wm.auto_control_saver.join();
+
+    let text = std::fs::read_to_string(&path).expect("read config");
+    assert!(
+        text.contains("  - name: \"B\"\n    by_id: \"/dev/v4l/by-id/b\"\n    auto_control: true\n"),
+        "B must carry the new flag: {text}"
+    );
+    assert!(text.contains("# keep me"), "comments survive: {text}");
+    assert!(
+        !text.contains("A\"\n    by_id: \"/dev/v4l/by-id/a\"\n    auto_control"),
+        "A must not gain a flag: {text}"
+    );
+
+    // The writer thread already recorded the new fingerprint as known (it
+    // was current before); polling only drains the outcome.
+    assert!(wm.poll_auto_control_saves(), "the success outcome is handled");
+    let snap = wm.current_snapshot().expect("snapshot recorded");
+    assert_eq!(snap, device_manager::fingerprint(&path));
+}
+
+#[test]
+fn two_quick_toggles_end_with_the_second_value() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = auto_control_save_config(&dir);
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(path.clone(), None);
+
+    // Two toggles of the same source back to back: on, then off. The
+    // writer's channel is FIFO, so the file must end with the second.
+    wm.toggle_auto_control(2);
+    wm.toggle_auto_control(2);
+    wm.auto_control_saver.join();
+
+    let text = std::fs::read_to_string(&path).expect("read config");
+    assert!(
+        text.contains("auto_control: false"),
+        "the second toggle's value must win: {text}"
+    );
+    assert!(
+        !text.contains("auto_control: true"),
+        "the first toggle's value must not survive: {text}"
+    );
+    assert!(!wm.running_config.devices[1].auto_control);
+}
+
+#[test]
+fn the_known_fingerprint_follows_only_when_it_was_current_before() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = auto_control_save_config(&dir);
+    let fp = device_manager::fingerprint(&path);
+    // A fingerprint of something else: stands in for "somebody else edited
+    // the file and the watcher already applied it" — the snapshot must not
+    // be overwritten by our own save's fingerprint.
+    let other = dir.path().join("other.yaml");
+    std::fs::write(&other, "devices: []\n").expect("write other");
+    let other_fp = device_manager::fingerprint(&other);
+
+    // Case 1: the snapshot was current before the save — it follows.
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(path.clone(), Some(fp.clone()));
+    wm.toggle_auto_control(2);
+    wm.auto_control_saver.join();
+    wm.poll_auto_control_saves();
+    assert_eq!(
+        wm.current_snapshot(),
+        Some(device_manager::fingerprint(&path)),
+        "a current snapshot follows the save"
+    );
+
+    // Case 2: the snapshot moved on before the save landed — it stays.
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(path.clone(), Some(other_fp.clone()));
+    wm.toggle_auto_control(2);
+    wm.auto_control_saver.join();
+    wm.poll_auto_control_saves();
+    assert_eq!(
+        wm.current_snapshot(),
+        Some(other_fp),
+        "a snapshot that moved on is left alone, so the watcher still sees the file"
+    );
+}
+
+#[test]
+fn a_failed_save_is_reported_and_puts_the_flag_back() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    // A path whose parent does not exist: the writer cannot even take the
+    // lock, so the save fails.
+    let bad = dir.path().join("nope").join("config.yaml");
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(bad, None);
+
+    // Feed 2 (B) off -> on in memory; the save of `true` will fail.
+    wm.toggle_auto_control(2);
+    assert!(wm.running_config.devices[1].auto_control, "the flip lands in memory first");
+    wm.auto_control_saver.join();
+    let outcomes = wm.auto_control_saver.drain();
+    assert_eq!(outcomes.len(), 1, "exactly one outcome");
+    match &outcomes[0] {
+        crate::window::auto_control_save::AutoControlOutcome::Failed { source, wanted, .. } => {
+            assert_eq!(source, "B");
+            assert!(*wanted, "the failed value is the one it tried to write");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+
+    // The event loop's handler (what the WindowCommand reaches) puts the
+    // flag back and marks the list dirty.
+    let mut app = WindowAppHandler::new(wm);
+    app.handle_window_command(super::WindowCommand::AutoControlSaveFailed {
+        name: "B".to_string(),
+        wanted: true,
+        message: "test failure".to_string(),
+    });
+    assert!(
+        !app.wm.running_config.devices[1].auto_control,
+        "the flag goes back in the running config"
+    );
+    assert!(
+        !app.wm.full_config.devices[1].auto_control,
+        "the flag goes back in the save config"
+    );
+    assert!(app.wm.list_sections_dirty, "the list rows are marked dirty");
+
+    // A later toggle wins: with the flag already back, a stale failure for
+    // `wanted: true` changes nothing.
+    app.wm.running_config.devices[1].auto_control = false;
+    app.handle_window_command(super::WindowCommand::AutoControlSaveFailed {
+        name: "B".to_string(),
+        wanted: true,
+        message: "stale".to_string(),
+    });
+    assert!(!app.wm.running_config.devices[1].auto_control);
+}
+
+#[test]
+fn no_config_path_means_memory_only() {
+    let (mut wm, _sink) = wm_two_control_sources();
+    // No set_config_path: the flip stays in memory, no thread starts.
+    wm.toggle_auto_control(2);
+    assert!(wm.running_config.devices[1].auto_control);
+    assert!(wm.full_config.devices[1].auto_control);
+    assert!(!wm.auto_control_saver.is_running(), "no writer thread without a config path");
+    // Dropping the window manager must not hang or panic.
+    drop(wm);
+}
