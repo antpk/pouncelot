@@ -12,7 +12,7 @@ Pouncelot — say "pounce a lot" — shows your other computers in one window an
 | GameStream (streaming from a PC that runs Sunshine) | yes | yes, sound not tested | yes |
 | SPICE virtual machines | yes | not tested | yes |
 | Incus virtual machines | yes | no | yes |
-| Windows machines over Remote Desktop (RDP) | yes, no sound yet | not tested | not tested |
+| Windows machines over Remote Desktop (RDP) | yes (sound not tried on a real machine yet) | not tested | not tested |
 | Capture cards and webcams | yes | no | no |
 
 A computer on a capture card is controlled through a CH9329 USB keyboard and mouse adapter (alpha, Linux only). Pouncelot only sends input and leaves the adapter's own settings alone.

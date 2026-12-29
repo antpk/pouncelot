@@ -13,7 +13,9 @@ ironrdp-connector = "=0.14.0"
 ironrdp-core = "=0.3.1"
 ironrdp-graphics = "=0.12.0"
 ironrdp-pdu = "=0.12.0"
+ironrdp-rdpsnd = "=0.12.0"
 ironrdp-session = "=0.15.0"
+ironrdp-svc = "=0.11.0"
 ironrdp-tokio = "=0.14.0"
 # TLS directly instead of ironrdp-tls, whose permissive mode does not check
 # the handshake signature, so a pinned certificate would prove nothing.

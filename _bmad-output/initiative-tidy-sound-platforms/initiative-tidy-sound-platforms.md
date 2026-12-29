@@ -136,6 +136,17 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - `audio_enabled: false` on the source: silent, and no playback channel.
     - A VM without a sound device works as before.
     - In a native Linux build with a guest agent, check that the desktop shows no microphone in use when the VM connects.
+  - A real Windows machine over RDP (5.8, 5.9, 5.10), which nothing has tried yet:
+    - It has sound at all. If it stays silent, check the log first: Windows may want the device redirection channel (`rdpdr`) as well, which Pouncelot does not announce; adding it is the owner's decision.
+    - The first connection works with sound on. If the login breaks off only with sound on, switch `audio_enabled` off and report it.
+    - A tone of known pitch, for example 440 Hz: right pitch, left and right the right way round, heard once.
+    - While connected with sound on, the machine's own speakers stay quiet. With `audio_enabled: false` it behaves as before and nothing is heard here.
+    - The volume slider and mute on the Windows side change what is heard.
+    - One hour of sound: does the delay to the picture grow, does it click? Also watch a video for lip sync.
+    - Switch to another source and back: silent at once, nothing old comes back.
+    - Cut the connection and let it come back: the sound returns without old sound.
+    - Change the screen resolution on the machine while sound plays: the session stays and the sound goes on.
+    - Stop the sound and start it again after a minute; change the machine's default sound format while it plays.
   - A card whose sound appears later than its picture gets its sound within a few seconds. A card whose sound is never found stays silent, and the log says so once.
 
 ## Step 2: Tidy the repository
@@ -215,10 +226,11 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 5.5 Convert mono and other rates to 48 kHz stereo; also used when a device cannot play 48 kHz. 180 lines. **Done 2026-12-29.**
 - 5.6 SPICE: collect the sound. Turn it on, keep the playback channel, connect the data signal by hand (the Rust library leaves it out). 200 lines. Check that spice-gtk does not also play it itself. **Done 2026-12-29.** spice-gtk could also open the microphone by itself (found by reading, not reproduced); that is blocked now.
 - 5.7 SPICE and Incus: connect it to the player. 80 lines. **Done 2026-12-29.** Not tried on a real VM yet (1.6).
-- 5.8 RDP: add `ironrdp-rdpsnd` 0.12, whose requirements match our pinned versions, uncompressed sound only. 200 lines.
-- 5.9 RDP: connect it to the player; silence on switch and reconnect. 100 lines.
+- 5.8 RDP: add `ironrdp-rdpsnd` 0.12, whose requirements match our pinned versions, uncompressed sound only. 200 lines. **Done 2026-12-29.**
+- 5.9 RDP: connect it to the player; silence on switch and reconnect. 100 lines. **Done 2026-12-29.** Not tried on a real Windows machine yet (1.6).
 - 5.10 One hour of sound from each kind: does the delay grow, does it click? Only then decide whether clock correction is needed.
   - SPICE, in made-up time (`sound_feed.rs` tests): a source whose clock is fast makes the delay grow until the ring is full (about 190 to 200 ms) and then loses the excess; a slow one keeps no delay and leaves short gaps. At 0.01 % difference that is 360 ms of drift per hour. Open until a real VM was listened to (1.6).
+  - RDP: the same ring, and nothing differs. Pouncelot confirms every block at once, so Windows is never slowed down. Open until a real machine was listened to (1.6).
 - 5.11 A capture card that was missing when Pouncelot started, or whose sound was, gets its sound when it is plugged in, without a restart. Built in T9 before 5.1 (`plan-t9-sound-player.md`). **Done 2026-12-29.**
   - Decided by the owner on 2026-12-28: Pouncelot never opens the computer's default input for a card, because that can be a microphone. When a card's sound is not found, it stays silent, and one line in the log names the card and says how to set its sound by hand. Names set by hand (`audio_input_device`) that work today keep working. Someone who got a card's sound through the default input has to set the device once.
 

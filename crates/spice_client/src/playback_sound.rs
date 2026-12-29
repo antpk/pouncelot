@@ -7,19 +7,12 @@
 //! are reassembled into whole 16-bit frames; volume is applied with
 //! spice-gtk's own cubic curve `(v / 65535)^3`, clamped to i16. Task A3
 //! wires it into the session ([`crate::playback_signals::connect_playback`]).
+//!
+//! The event types themselves live in `core_pipeline` (plan T11 task A1):
+//! the RDP source emits the same events, and neither client crate knows
+//! the player. They are re-exported here so existing paths keep working.
 
-/// One thing the playback channel said, for the sink.
-pub enum SoundEvent<'a> {
-    /// 16-bit little-endian sound starts, or changes its format.
-    Start { channels: u32, rate: u32 },
-    /// Bytes of the running format, always whole frames.
-    Data(&'a [u8]),
-    /// Sound stopped.
-    Stop,
-}
-
-/// Where [`SoundEvent`]s go. `Send` so the GLib thread can hold one.
-pub type SoundSink = Box<dyn FnMut(SoundEvent<'_>) + Send>;
+pub use core_pipeline::{SoundEvent, SoundSink};
 
 /// The most channels the player converts. A frame is kept until it is
 /// whole, so a number from the server must have a limit.

@@ -1,14 +1,20 @@
 //! RDP as a [`SourceDriver`]: a Windows machine's desktop.
 
+#[cfg(feature = "audio")]
+use std::sync::Arc;
 use std::time::Instant;
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
+#[cfg(feature = "audio")]
+use core_pipeline::sound_feed::SoundFeed;
 use device_manager::Password;
 use log::info;
 use pouncelot_config::SourceKind;
 use rdp_client::{EndReason, LoginRefusal, RdpError, RdpErrorHandle, RdpProvider, RdpTarget};
 use windowing::{NetworkFeedStatus, StatusTone};
 
+#[cfg(feature = "audio")]
+use crate::driver_feed::sound_sink;
 use crate::driver_feed::{
     after_password_saved, load_password_fallback, load_stored_password, missing_password_action,
     store_failed_action,
@@ -22,6 +28,22 @@ pub(crate) struct RdpDriver {
     /// Outlives the provider, which belongs to the capture.
     error: Option<RdpErrorHandle>,
     password_saved: bool,
+    /// The session's sound (T11 row C1): the source's name and the feed
+    /// its sink writes into. A new feed per `open` (row C3), dropped
+    /// with the session at `ended` and `stop` (row C4).
+    #[cfg(feature = "audio")]
+    sound: Option<(String, Arc<SoundFeed>)>,
+}
+
+#[cfg(feature = "audio")]
+impl RdpDriver {
+    /// Drops the session's sound and empties its ring, so that nothing is
+    /// left to play while the next source opens.
+    fn silence(&mut self) {
+        if let Some((_, feed)) = self.sound.take() {
+            feed.stop();
+        }
+    }
 }
 
 impl SourceDriver for RdpDriver {
@@ -30,6 +52,11 @@ impl SourceDriver for RdpDriver {
     /// before the login included, happens on the driver's own thread.
     fn open(&mut self, ctx: &OpenContext<'_>) -> Result<Session, DriverFeedAction> {
         self.password_saved = false;
+        #[cfg(feature = "audio")]
+        {
+            // A re-open starts a new session: the old sound is gone.
+            self.sound = None;
+        }
         let device = ctx.device()?;
         let SourceKind::Rdp(rdp) = device.kind() else {
             return Err(cannot_open(format!("device '{}' has no RDP config", device.name)));
@@ -56,19 +83,42 @@ impl SourceDriver for RdpDriver {
             Ok(None) => return Err(missing_password_action()),
             Err(_) => return Err(store_failed_action()),
         };
-        let provider = RdpProvider::connect(RdpTarget {
-            host: rdp.host.trim().to_string(),
-            port: rdp.port,
-            user: rdp.user.trim().to_string(),
-            domain: rdp.domain.clone(),
-            password,
-            width: size(rdp.resolution.width),
-            height: size(rdp.resolution.height),
-            max_fps: ctx.config.pipeline.fps,
-            certificate: rdp.certificate.clone(),
-            input: if trusted { ctx.claim_input(device) } else { None },
-        });
+        // The session's sound: a new feed per open, only when the
+        // settings allow it (rows C1-C3) — the same question the SPICE
+        // driver asks. The sink goes to the session; the feed stays with
+        // the driver until the session ends (row C4). Without the
+        // `audio` feature there is no sound at all.
+        #[cfg(feature = "audio")]
+        let (sink, feed) = match ctx.config.audio_enabled_for(device) {
+            true => {
+                let feed = Arc::new(SoundFeed::new());
+                (Some(sound_sink("RDP", Arc::clone(&feed))), Some(feed))
+            }
+            false => (None, None),
+        };
+        #[cfg(not(feature = "audio"))]
+        let sink = None;
+        let provider = RdpProvider::connect_with_sound(
+            RdpTarget {
+                host: rdp.host.trim().to_string(),
+                port: rdp.port,
+                user: rdp.user.trim().to_string(),
+                domain: rdp.domain.clone(),
+                password,
+                width: size(rdp.resolution.width),
+                height: size(rdp.resolution.height),
+                max_fps: ctx.config.pipeline.fps,
+                certificate: rdp.certificate.clone(),
+                input: if trusted { ctx.claim_input(device) } else { None },
+            },
+            sink,
+        );
         self.error = Some(provider.error_handle());
+        // The session runs: the feed is the driver's sound from now on.
+        #[cfg(feature = "audio")]
+        if let Some(feed) = feed {
+            self.sound = Some((device.name.clone(), feed));
+        }
         info!("Feed '{}': RDP network feed active — {}:{}", device.name, rdp.host, rdp.port);
         Ok(Session {
             video: Box::new(provider),
@@ -88,6 +138,11 @@ impl SourceDriver for RdpDriver {
     }
 
     fn ended(&mut self, _now: Instant) -> SessionEnd {
+        #[cfg(feature = "audio")]
+        {
+            // The session is over: its sound is silent at once (row C4).
+            self.silence();
+        }
         let error = self.error.take().and_then(|handle| handle.last_error());
         let mut action = end_action(error.as_ref());
         if std::mem::take(&mut self.password_saved) {
@@ -98,6 +153,24 @@ impl SourceDriver for RdpDriver {
 
     fn password_saved(&mut self) {
         self.password_saved = true;
+    }
+
+    /// Ends the session before another source is opened: the sound goes
+    /// silent at once (row C4).
+    #[cfg(feature = "audio")]
+    fn stop(&mut self) {
+        self.silence();
+    }
+
+    /// The session's sound (row C1): the ready feed under the source's
+    /// name, as [`crate::network_feed::sync_network_audio`] expects it.
+    #[cfg(feature = "audio")]
+    fn audio(&self) -> Option<crate::network_feed::StreamAudio<'_>> {
+        let (name, feed) = self.sound.as_ref()?;
+        Some(crate::network_feed::StreamAudio {
+            name: name.as_str(),
+            sound: crate::network_feed::StreamSound::Ready(Arc::clone(feed)),
+        })
     }
 }
 
@@ -248,6 +321,156 @@ mod tests {
                 panic!("{error:?}: nothing asked");
             };
             assert!(request.contains("settings"), "{request}");
+        }
+    }
+
+    /// The sound of an RDP source (T11 rows C1 to C4): the driver makes a
+    /// feed when the settings allow it, hands it out under the source's
+    /// name, and drops it with the session. No server, no password and no
+    /// sound device: without a certificate the driver needs neither a
+    /// password nor the keyring, and the session fails fast on its own
+    /// thread, which is none of this's business.
+    #[cfg(feature = "audio")]
+    mod sound {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use crate::network_feed::StreamSound;
+        use crate::rdp_feed::RdpDriver;
+        use crate::source_driver::{OpenContext, Session, SourceDriver};
+        use core_pipeline::sound_convert::{SampleKind, SoundFormat};
+        use core_pipeline::sound_feed::SoundFeed;
+        use pouncelot_config::DeviceAudioSettings;
+        use remote_input::InputRegistry;
+
+        /// One RDP device named "Fake RDP" on port 1 of this machine and
+        /// without a certificate: no password and no keyring, and the
+        /// session fails fast on its own thread.
+        fn rdp_config() -> device_manager::AppConfig {
+            let mut device = device_manager::ConfigDevice::with_defaults("Fake RDP", "");
+            device.rdp = Some(pouncelot_config::RdpConfig {
+                host: "127.0.0.1".into(),
+                port: 1,
+                certificate: None,
+                ..Default::default()
+            });
+            device_manager::AppConfig { devices: vec![device], ..Default::default() }
+        }
+
+        /// Opens the first source of `config`, as the capture loop does.
+        fn open(driver: &mut RdpDriver, config: &device_manager::AppConfig) -> Session {
+            let ctx = OpenContext { config, index: 0, input: &InputRegistry::new(), app: None };
+            driver.open(&ctx).expect("the source opens")
+        }
+
+        /// The ready feed the driver hands out.
+        fn ready_feed(driver: &RdpDriver) -> Arc<SoundFeed> {
+            let audio = driver.audio().expect("the source has sound");
+            match audio.sound {
+                StreamSound::Ready(feed) => feed,
+                StreamSound::Opus { .. } => panic!("an RDP source never brings Opus"),
+            }
+        }
+
+        /// Row C1: sound on — `open` leaves a ready feed under the source's
+        /// name.
+        #[test]
+        fn sound_on_gives_a_ready_feed_under_the_source_name() {
+            let config = rdp_config();
+            let mut driver = RdpDriver::default();
+            let _session = open(&mut driver, &config);
+            let audio = driver.audio().expect("sound is on by default");
+            assert_eq!(audio.name, "Fake RDP");
+            assert!(matches!(audio.sound, StreamSound::Ready(_)));
+        }
+
+        /// Row C2: sound off — globally or for this source — `open` makes no
+        /// feed and `audio` gives nothing.
+        #[test]
+        fn sound_off_gives_no_feed() {
+            // Globally off: the global switch wins over everything.
+            let mut config = rdp_config();
+            config.audio.enabled = false;
+            let mut driver = RdpDriver::default();
+            let _session = open(&mut driver, &config);
+            assert!(driver.audio().is_none());
+
+            // Off for this source alone, through the per-device map.
+            let mut config = rdp_config();
+            config.audio.per_device.insert(
+                "Fake RDP".to_string(),
+                DeviceAudioSettings {
+                    audio_enabled: Some(false),
+                    audio_input_device: None,
+                    sample_rate: None,
+                },
+            );
+            let mut driver = RdpDriver::default();
+            let _session = open(&mut driver, &config);
+            assert!(driver.audio().is_none());
+
+            // Off for this source alone, through the device's own setting.
+            let mut config = rdp_config();
+            config.devices[0].audio_enabled = Some(false);
+            let mut driver = RdpDriver::default();
+            let _session = open(&mut driver, &config);
+            assert!(driver.audio().is_none());
+        }
+
+        /// Row C3: opening again makes a new feed, not the old one.
+        #[test]
+        fn opening_again_gives_a_new_feed() {
+            let config = rdp_config();
+            let mut driver = RdpDriver::default();
+            let first = open(&mut driver, &config);
+            let first_feed = ready_feed(&driver);
+            drop(first);
+            let _second = open(&mut driver, &config);
+            let second_feed = ready_feed(&driver);
+            assert!(!Arc::ptr_eq(&first_feed, &second_feed));
+        }
+
+        /// Row C4: the old sound is silent at once, not only once the next
+        /// source is open.
+        #[test]
+        fn ending_or_stopping_empties_the_ring() {
+            let ends: [fn(&mut RdpDriver); 2] = [
+                |driver| {
+                    let _end = driver.ended(Instant::now());
+                },
+                |driver| driver.stop(),
+            ];
+            for end in ends {
+                let config = rdp_config();
+                let mut driver = RdpDriver::default();
+                let _session = open(&mut driver, &config);
+                let feed = ready_feed(&driver);
+                let format = SoundFormat::new(SampleKind::I16, 2, 48_000).expect("a usual format");
+                feed.start(format);
+                feed.write(&[0u8; 1920]);
+                assert!(feed.ring_buffer().available() > 0, "the ring holds the sound");
+                end(&mut driver);
+                assert_eq!(feed.ring_buffer().available(), 0, "the old sound is gone");
+            }
+        }
+
+        /// Row C4: the end of the session ends the sound.
+        #[test]
+        fn the_end_of_a_session_drops_the_feed() {
+            let config = rdp_config();
+            let mut driver = RdpDriver::default();
+            let session = open(&mut driver, &config);
+            assert!(driver.audio().is_some());
+            let _end = driver.ended(Instant::now());
+            assert!(driver.audio().is_none(), "ended drops the feed");
+            drop(session);
+
+            let mut driver = RdpDriver::default();
+            let session = open(&mut driver, &config);
+            assert!(driver.audio().is_some());
+            driver.stop();
+            assert!(driver.audio().is_none(), "stop drops the feed");
+            drop(session);
         }
     }
 }

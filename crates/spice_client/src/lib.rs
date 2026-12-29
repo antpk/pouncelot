@@ -23,7 +23,9 @@ mod gst_block;
 mod input;
 mod pacing;
 pub mod picture;
-// Sound events for a sink (task A1); wired in by A2/A3.
+// Sound events for a sink (task A1); wired in by A2/A3. The event types
+// themselves live in `core_pipeline` (plan T11 task A1) and are re-exported
+// here, so `spice_client::SoundEvent` keeps working.
 mod playback_sound;
 // Connects a playback channel's signals to `PlaybackSound` (task A2);
 // the crate's unsafe sound boundary, kept in this one file.
@@ -39,6 +41,6 @@ mod session;
 mod surface;
 pub mod target;
 
-pub use playback_sound::{SoundEvent, SoundSink};
+pub use core_pipeline::{SoundEvent, SoundSink};
 pub use provider::{SpiceErrorHandle, SpiceProvider};
 pub use target::{Endpoint, SpiceError, SpiceTarget};

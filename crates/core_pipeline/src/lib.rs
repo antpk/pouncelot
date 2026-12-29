@@ -42,6 +42,11 @@ pub use benchmark::{BenchmarkResult, BenchmarkError, LatencyStats};
 #[cfg(feature = "benchmark")]
 pub use benchmark::{run_real_benchmark, validate_target};
 
+// Shared sound events for the source drivers (SPICE and RDP); plain code,
+// deliberately not behind the `audio` feature.
+pub mod sound_event;
+pub use sound_event::{SoundEvent, SoundSink};
+
 #[cfg(feature = "audio")]
 pub mod audio;
 #[cfg(feature = "audio")]

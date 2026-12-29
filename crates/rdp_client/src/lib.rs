@@ -17,6 +17,9 @@ mod driver;
 mod error;
 mod input;
 mod login_log;
+// The RDPSND sound handler and channel (plan T11 task B1); the driver
+// wires it in through [`RdpProvider::connect_with_sound`] (task B2).
+mod sound;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -29,6 +32,7 @@ use remote_input::InputSlot;
 use tokio::sync::watch;
 
 pub use certificate::fetch_certificate;
+pub use core_pipeline::{SoundEvent, SoundSink};
 pub use login_log::is_login_target;
 pub use error::{EndReason, LoginRefusal, RdpError};
 
@@ -112,9 +116,16 @@ pub struct RdpProvider {
 impl RdpProvider {
     /// Start a session on its own thread. Returns at once.
     pub fn connect(target: RdpTarget) -> Self {
+        Self::connect_with_sound(target, None)
+    }
+
+    /// Start a session on its own thread with a sound sink: the server's
+    /// audio is redirected to this machine and plays through it. `None`
+    /// is the same as [`connect`](Self::connect): no audio at all.
+    pub fn connect_with_sound(target: RdpTarget, sound: Option<SoundSink>) -> Self {
         let (stop, stopped) = watch::channel(false);
         let error = RdpErrorHandle::default();
-        let (rx, driver) = driver::spawn(target, stopped, error.clone());
+        let (rx, driver) = driver::spawn(target, sound, stopped, error.clone());
         Self {
             rx,
             error,
