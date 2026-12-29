@@ -200,7 +200,7 @@ The pair's code needs a few direct Windows calls (`unsafe`): one file, reviewed 
 
 ## Review Triage Log
 
-Final review of the whole branch at f873af9. Helium (high) and Qwen (medium), each with the lenses adversarial, edge cases and verification gaps.
+Final review of the whole branch at 4affb95. Helium (high) and Qwen (medium), each with the lenses adversarial, edge cases and verification gaps.
 
 ### Helium
 
@@ -233,7 +233,7 @@ The bridge test `input_arrives_while_pictures_wait` failed on Windows after many
 
 ### Qwen
 
-Read 94234e8, so also the fix above. Main question: "No, not even for a moment, on the steps this branch controls."
+Read 502b2ac, so also the fix above. Main question: "No, not even for a moment, on the steps this branch controls."
 
 | # | Finding | Verdict and what was done |
 |---|---|---|
