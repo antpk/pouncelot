@@ -178,7 +178,7 @@ Rows are grouped by item. "Loop test" means a test in `loop_tests.rs` through th
 
 ## Review Triage Log
 
-Helium: blind hunter (BH), edge cases (EC), verification gaps (nothing found), intent alignment (IA), each on the whole branch. Qwen: edge cases (QE) on the conversion and `SoundFeed`.
+Helium: blind hunter (BH), edge cases (EC), verification gaps (nothing found), intent alignment (IA), each on the whole branch. Qwen: edge cases (QE) on the conversion and `SoundFeed`, blind hunter (QB) on the player and the capture loop after the first fixes.
 
 | Finding | Claim | Verdict | Evidence | Route |
 |---|---|---|---|---|
@@ -204,6 +204,9 @@ Helium: blind hunter (BH), edge cases (EC), verification gaps (nothing found), i
 | IA3 | real streams are never opened in tests | low | Required by the constraints; the listening list is 1.6 of the initiative. | reject |
 | QE1 | the plan says `SoundFeed::start` returns a `Result` | false | As EC14. | reject |
 | QE2 | the chosen format differs from the old search when a device lists float before 16-bit | false | Meant (row F7): the old search ignored the sample type. | reject |
+| QB1 | a device that fails while it is opened is marked active afterwards and never tried again | medium | The mark was set after `play()`; a narrow window, but the silence stays. | patch: `open_stream_and_activate`; test `a_stream_that_fails_while_it_opens_is_not_active` |
+| QB2 | an Opus worker that fails to start is not tried again in that session | low | As before T9 and written so in the code; it fails for an unsupported sound layout, which another try does not change. | reject |
+| QB3 | an unchanged Opus source takes one short lock per turn to read its config | low | As before T9; the pipeline is not locked. | reject |
 
 ## Design Notes
 
