@@ -15,7 +15,8 @@ use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use ironrdp_connector::{
     AudioPlaybackMode, BitmapConfig, ClientConnector, Config, ConnectionOutcome, ConnectionResult,
-    ConnectorError, ConnectorErrorExt as _, ConnectorResult, Credentials, DesktopSize,
+    ConnectorError, ConnectorErrorExt as _, ConnectorResult, Credentials, DesktopSize, Sequence,
+    Written,
 };
 use ironrdp_core::{MonotonicInstant, WriteBuf};
 use ironrdp_graphics::image_processing::PixelFormat;
@@ -30,7 +31,7 @@ use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneI
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason};
 use ironrdp_tokio::{
-    single_sequence_step_read, split_tokio_framed, FramedWrite as _, NetworkClient, TokioFramed,
+    split_tokio_framed, Framed, FramedRead, FramedWrite as _, NetworkClient, TokioFramed,
 };
 use log::{debug, info, warn};
 use remote_input::{ConnectionGuard, RemoteInput};
@@ -373,6 +374,79 @@ fn process_server_pdu(
     }
 }
 
+/// What one step of the reactivation read produced.
+#[derive(Debug)]
+enum ReactivateStep {
+    /// The activation sequence took the PDU; the `Written` says what the
+    /// sequence wants sent back.
+    Sequence(Written),
+    /// A sound PDU went to the stage instead of the sequence.
+    Sound(Vec<ActiveStageOutput>),
+}
+
+/// One step of the reactivation read: what `single_sequence_step_read`
+/// does, with one difference. A PDU that is an MCS send data indication
+/// on the sound channel is not activation traffic: the stage answers it
+/// and the sequence never sees it, so a wave arriving while the desktop
+/// is set up again cannot end the session. With no sound channel the
+/// behaviour is exactly the library's.
+async fn reactivation_step_read<S>(
+    framed: &mut Framed<S>,
+    sequence: &mut dyn Sequence,
+    stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    sound_channel: Option<u16>,
+    sound_fault: &mut SoundFault,
+    buf: &mut WriteBuf,
+) -> Result<ReactivateStep, RdpError>
+where
+    S: FramedRead,
+{
+    buf.clear();
+
+    let Some(next_pdu_hint) = sequence.next_pdu_hint() else {
+        let written = sequence
+            .step_no_input(buf)
+            .map_err(|e| from_connector(&e, Phase::Login))?;
+        return Ok(ReactivateStep::Sequence(written));
+    };
+
+    let pdu = framed
+        .read_by_hint(next_pdu_hint)
+        .await
+        .map_err(|e| {
+            from_connector(
+                &ironrdp_connector::custom_err!("read frame by hint", e),
+                Phase::Login,
+            )
+        })?;
+
+    // The check `process_server_pdu` makes: a send data indication on the
+    // sound channel is sound, not activation traffic, so the sequence must
+    // not see it.
+    let on_the_sound_channel = sound_channel.is_some_and(|channel_id| {
+        ironrdp_pdu::mcs::decode_send_data_indication(&pdu)
+            .is_ok_and(|ctx| ctx.channel_id == channel_id)
+    });
+    if on_the_sound_channel {
+        let outputs = process_server_pdu(
+            stage,
+            image,
+            sound_channel,
+            sound_fault,
+            ironrdp_pdu::Action::X224,
+            &pdu,
+            framed.last_read_at(),
+        )?;
+        return Ok(ReactivateStep::Sound(outputs));
+    }
+
+    let written = sequence
+        .step(&pdu, framed.last_read_at(), buf)
+        .map_err(|e| from_connector(&e, Phase::Login))?;
+    Ok(ReactivateStep::Sequence(written))
+}
+
 /// What woke the session up.
 enum Event {
     Server(std::io::Result<(ironrdp_pdu::Action, Vec<u8>)>),
@@ -590,13 +664,35 @@ impl Session {
         let mut buffer = WriteBuf::new();
         let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
         loop {
-            let step = single_sequence_step_read(&mut self.reader, &mut activation, &mut buffer);
-            let written = tokio::time::timeout_at(deadline, step)
+            let step = reactivation_step_read(
+                &mut self.reader,
+                &mut activation,
+                &mut self.stage,
+                &mut self.image,
+                self.sound_channel,
+                &mut self.sound_fault,
+                &mut buffer,
+            );
+            let step = tokio::time::timeout_at(deadline, step)
                 .await
                 .map_err(|_| RdpError::ConnectionLost("the desktop did not come back".to_string()))?
-                .map_err(|e| from_connector(&e, Phase::Login))?;
-            if written.size().is_some() {
-                self.write(buffer.filled()).await?;
+                ?;
+            match step {
+                // The channel answered a sound PDU; the activation state
+                // is untouched, so the loop reads on.
+                ReactivateStep::Sound(outputs) => {
+                    for output in outputs {
+                        if let ActiveStageOutput::ResponseFrame(frame) = output {
+                            self.write(&frame).await?;
+                        }
+                    }
+                    continue;
+                }
+                ReactivateStep::Sequence(written) => {
+                    if written.size().is_some() {
+                        self.write(buffer.filled()).await?;
+                    }
+                }
             }
             match activation.connection_activation_state() {
                 ConnectionActivationState::Redirected { .. } => return Err(redirected()),
@@ -970,6 +1066,144 @@ mod tests {
                 .any(|output| matches!(output, ActiveStageOutput::ResponseFrame(_))),
             "the format message is answered: {outputs:?}"
         );
+    }
+
+    /// Row R1 of T11-B4: a sound PDU arriving while the desktop is set up
+    /// again is answered by the channel and the activation sequence never
+    /// sees it; the next frame, on the io channel, still goes to the
+    /// sequence. No network and no timing: the framed reader sits over one
+    /// end of an in-memory duplex with the bytes already written.
+    #[test]
+    fn r1_a_sound_pdu_during_reactivation_never_reaches_the_sequence() {
+        let runtime = runtime().expect("the runtime starts");
+        runtime.block_on(async {
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            server
+                .write_all(&server_frame(1004, &format_message()))
+                .await
+                .expect("the sound frame is queued");
+
+            let connector = anonymous_connector(1280, 720);
+            let factory =
+                ironrdp_connector::connection_activation::ConnectionActivationFactory::new(
+                    connector.config, 1002, 1003,
+                );
+            let mut sequence = factory.create();
+            let mut stage = sound_stage();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+            let mut fault = SoundFault::default();
+            let mut framed = TokioFramed::new(client);
+            let mut buffer = WriteBuf::new();
+
+            // The sound format message: the channel answers it, the
+            // sequence stays where it was.
+            let step = reactivation_step_read(
+                &mut framed,
+                &mut sequence,
+                &mut stage,
+                &mut image,
+                Some(1004),
+                &mut fault,
+                &mut buffer,
+            )
+            .await
+            .expect("a sound PDU never ends the reactivation");
+            match step {
+                ReactivateStep::Sound(outputs) => assert!(
+                    outputs
+                        .iter()
+                        .any(|output| matches!(output, ActiveStageOutput::ResponseFrame(_))),
+                    "the format message is answered: {outputs:?}"
+                ),
+                ReactivateStep::Sequence(written) => {
+                    panic!("the sound PDU went to the activation sequence: {written:?}")
+                }
+            }
+            assert!(
+                matches!(
+                    sequence.connection_activation_state(),
+                    ConnectionActivationState::CapabilitiesExchange
+                ),
+                "the sequence is still in the state it was in"
+            );
+
+            // A frame on the io channel still goes to the sequence: the
+            // server Deactivate All PDU is skipped by the sequence, which
+            // stays in the same state — but the sequence took the frame.
+            let deactivate_all = encode_vec(&ironrdp_pdu::rdp::headers::ShareControlHeader {
+                share_control_pdu:
+                    ironrdp_pdu::rdp::headers::ShareControlPdu::ServerDeactivateAll(
+                        ironrdp_pdu::rdp::headers::ServerDeactivateAll,
+                    ),
+                pdu_source: 0,
+                share_id: 0,
+            })
+            .expect("the PDU encodes");
+            server
+                .write_all(&server_frame(1002, &deactivate_all))
+                .await
+                .expect("the io frame is queued");
+            let step = reactivation_step_read(
+                &mut framed,
+                &mut sequence,
+                &mut stage,
+                &mut image,
+                Some(1004),
+                &mut fault,
+                &mut buffer,
+            )
+            .await
+            .expect("the io frame steps the sequence");
+            assert!(
+                matches!(step, ReactivateStep::Sequence(_)),
+                "the io channel frame went to the sequence, not to sound"
+            );
+        });
+    }
+
+    /// Row R1 of T11-B4, the other half: with sound off there is no sound
+    /// channel to route on, so the same frame goes to the sequence as
+    /// today — the sequence decodes it as a Share Control PDU and fails,
+    /// which is exactly the behaviour before the sound path existed.
+    #[test]
+    fn r1_with_sound_off_the_sound_frame_goes_to_the_sequence() {
+        let runtime = runtime().expect("the runtime starts");
+        runtime.block_on(async {
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            server
+                .write_all(&server_frame(1004, &format_message()))
+                .await
+                .expect("the sound frame is queued");
+
+            let connector = anonymous_connector(1280, 720);
+            let factory =
+                ironrdp_connector::connection_activation::ConnectionActivationFactory::new(
+                    connector.config, 1002, 1003,
+                );
+            let mut sequence = factory.create();
+            let mut stage = sound_stage();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+            let mut fault = SoundFault::default();
+            let mut framed = TokioFramed::new(client);
+            let mut buffer = WriteBuf::new();
+
+            let error = reactivation_step_read(
+                &mut framed,
+                &mut sequence,
+                &mut stage,
+                &mut image,
+                None,
+                &mut fault,
+                &mut buffer,
+            )
+            .await
+            .expect_err("with sound off the sequence takes the frame and fails as today");
+            assert!(matches!(error, RdpError::Protocol(_)), "{error}");
+            assert!(
+                !fault.warned,
+                "a frame that went to the sequence is not the sound fault"
+            );
+        });
     }
 
     /// Row S2 of T11-B3: the same broken chunk is still an error when it
