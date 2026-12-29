@@ -1,9 +1,10 @@
-//! Row D1 of T11-B2: the channel list the client announces in its Connect
-//! Initial. With a sound sink the `rdpsnd` static channel is in it; without
-//! one it is not. Everything happens on 127.0.0.1 against a fake server in
-//! the manner of `certificate.rs`: it speaks RDP up to the first MCS
-//! message and writes down what the client sent. No test depends on
-//! timing: the server reads exactly the length each message announces.
+//! Row D1 of T11b: the channel list the client announces in its Connect
+//! Initial. With a sound sink the `rdpsnd` and `rdpdr` static channels are
+//! in it; without one neither is. Everything happens on 127.0.0.1 against
+//! a fake server in the manner of `certificate.rs`: it speaks RDP up to
+//! the first MCS message and writes down what the client sent. No test
+//! depends on timing: the server reads exactly the length each message
+//! announces.
 
 use std::io::{Read, Write as _};
 use std::net::TcpListener;
@@ -140,10 +141,10 @@ fn trusted_fingerprint(config: Arc<ServerConfig>) -> (String, JoinHandle<()>) {
     (fingerprint, done)
 }
 
-/// Row D1: with a sink, the Connect Initial announces the `rdpsnd`
-/// static channel.
+/// Row D1: with a sink, the Connect Initial announces both the `rdpsnd`
+/// and the `rdpdr` static channels.
 #[test]
-fn the_connect_initial_announces_rdpsnd_with_a_sink() {
+fn the_connect_initial_announces_rdpsnd_and_rdpdr_with_a_sink() {
     let config = tls_config();
     let (fingerprint, done) = trusted_fingerprint(Arc::clone(&config));
     done.join().unwrap();
@@ -159,12 +160,16 @@ fn the_connect_initial_announces_rdpsnd_with_a_sink() {
         announces(&first, b"rdpsnd"),
         "the announced channels are missing rdpsnd"
     );
+    assert!(
+        announces(&first, b"rdpdr"),
+        "the announced channels are missing rdpdr"
+    );
 }
 
-/// Row D1 without a sink: the Connect Initial carries no `rdpsnd`, as
-/// before the sound work.
+/// Row D1 without a sink: the Connect Initial carries neither `rdpsnd`
+/// nor `rdpdr`, as before the sound work.
 #[test]
-fn the_connect_initial_carries_no_rdpsnd_without_a_sink() {
+fn the_connect_initial_carries_neither_channel_without_a_sink() {
     let config = tls_config();
     let (fingerprint, done) = trusted_fingerprint(Arc::clone(&config));
     done.join().unwrap();
@@ -176,5 +181,9 @@ fn the_connect_initial_carries_no_rdpsnd_without_a_sink() {
     assert!(
         !announces(&first, b"rdpsnd"),
         "rdpsnd was announced without a sink"
+    );
+    assert!(
+        !announces(&first, b"rdpdr"),
+        "rdpdr was announced without a sink"
     );
 }

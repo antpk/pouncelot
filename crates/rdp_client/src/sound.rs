@@ -3,10 +3,10 @@
 //! wrapper around [`Rdpsnd`] that bounds message size.
 //!
 //! The handler runs inside the session on the driver thread; nothing here
-//! touches a sound device or the network. Wired into the driver by task
-//! B2; until then the module is inert.
+//! touches a sound device or the network.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fmt;
 
 use core_pipeline::{SoundEvent, SoundSink};
@@ -53,6 +53,24 @@ fn preference(format: &AudioFormat) -> u8 {
     )
 }
 
+/// Up to eight formats as `tag/rate/channels/bits`, for the log line.
+fn format_list(formats: &[AudioFormat]) -> String {
+    formats
+        .iter()
+        .take(8)
+        .map(|format| {
+            format!(
+                "{}/{}/{}/{}",
+                format.format,
+                format.n_samples_per_sec,
+                format.n_channels,
+                format.bits_per_sample
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Turns the library's audio output PDUs into [`SoundEvent`]s for one
 /// sink. The format the sink is running in is kept here, so a wave in a
 /// new format starts the sink again and `close` stops it once.
@@ -60,6 +78,11 @@ pub(crate) struct SoundHandler {
     sink: SoundSink,
     /// `(channels, rate)` of the running format; `None` when not started.
     running: Option<(u32, u32)>,
+    /// The format offer and the first wave are logged once per connection,
+    /// however often the server negotiates; `Cell` because the library
+    /// calls `choose_formats` on `&self`.
+    formats_logged: Cell<bool>,
+    first_sound_logged: Cell<bool>,
 }
 
 impl SoundHandler {
@@ -67,6 +90,8 @@ impl SoundHandler {
         Self {
             sink,
             running: None,
+            formats_logged: Cell::new(false),
+            first_sound_logged: Cell::new(false),
         }
     }
 }
@@ -101,11 +126,20 @@ impl RdpsndClientHandler for SoundHandler {
             new
         });
         kept.truncate(MAX_FORMATS);
-        if kept.is_empty() {
-            log::warn!(
-                "the machine offers no sound format Pouncelot can play ({} offered)",
-                server_formats.len()
+        if !self.formats_logged.replace(true) {
+            log::info!(
+                "RDP sound: the server offers {} formats ({}), we accept {} ({})",
+                server_formats.len(),
+                format_list(server_formats),
+                kept.len(),
+                format_list(&kept)
             );
+            if kept.is_empty() {
+                log::warn!(
+                    "RDP sound: the machine offers no sound format Pouncelot can play ({} offered)",
+                    server_formats.len()
+                );
+            }
         }
         kept
     }
@@ -124,6 +158,9 @@ impl RdpsndClientHandler for SoundHandler {
         let whole = data.len() / frame * frame;
         if whole == 0 {
             return;
+        }
+        if !self.first_sound_logged.replace(true) {
+            log::info!("RDP sound: the first sound arrived ({rate} Hz, {channels} channels)");
         }
         if self.running != Some((channels, rate)) {
             (self.sink)(SoundEvent::Start { channels, rate });
@@ -530,6 +567,64 @@ mod tests {
                 Seen::Data(vec![1, 2, 3, 4]),
                 Seen::Data(vec![6, 7, 8, 9]),
             ]
+        );
+    }
+
+    /// L1: the sound log lines come at most once per connection, however
+    /// often the server negotiates or waves arrive, and carry nothing
+    /// private.
+    #[test]
+    fn l1_the_sound_log_lines_come_once_per_connection() {
+        crate::log_capture_tests::install();
+        // Lines earlier tests left on this thread must not count.
+        crate::log_capture_tests::take_lines();
+
+        let recorder = Recorder::new();
+        let mut channel = SoundChannel::new(sink_from(&recorder));
+
+        // One negotiation and one wave ...
+        channel
+            .process(&formats_pdu(vec![pcm(2, 48_000)]))
+            .unwrap();
+        channel.process(&training_pdu()).unwrap();
+        channel.process(&wave2_pdu(0, &[0; 64])).unwrap();
+
+        // ... then the same again on the same channel object: the server
+        // may repeat the formats (a reactivation does), and waves keep
+        // coming.
+        channel
+            .process(&formats_pdu(vec![pcm(2, 48_000)]))
+            .unwrap();
+        channel.process(&training_pdu()).unwrap();
+        channel.process(&wave2_pdu(0, &[0; 64])).unwrap();
+
+        let lines = crate::log_capture_tests::take_lines();
+        let count = |needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
+        assert_eq!(
+            count("RDP sound: the server offers"),
+            1,
+            "the offer line exactly once: {lines:?}"
+        );
+        assert_eq!(
+            count("RDP sound: the first sound arrived"),
+            1,
+            "the first-sound line exactly once: {lines:?}"
+        );
+        let offer = lines
+            .iter()
+            .find(|line| line.contains("the server offers"))
+            .expect("the offer line");
+        assert!(
+            offer.contains("offers 1 formats") && offer.contains("we accept 1"),
+            "the counts of the offer: {offer}"
+        );
+        assert!(
+            offer.contains("48000/2/16"),
+            "the entry is tag/rate/channels/bits: {offer}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("pouncelot")),
+            "no line may carry the client name: {lines:?}"
         );
     }
 }

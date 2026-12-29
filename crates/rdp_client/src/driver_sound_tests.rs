@@ -7,7 +7,7 @@
 //! lookup in `Session::new`, the sound-channel branch in the stream loop and
 //! the reply path all run exactly as they do against a real server. If
 //! someone rewires those call sites back to `self.stage.process` or
-//! `single_sequence_step_read`, or drops the `sound_channel` lookup, these
+//! `single_sequence_step_read`, or drops the `channels` lookup, these
 //! tests fail even though the unit tests stay green.
 
 use std::any::TypeId;
@@ -40,6 +40,7 @@ use tokio_rustls::rustls::{
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::devices::DeviceChannel;
 use crate::error::RdpError;
 use crate::sound::SoundChannel;
 
@@ -133,8 +134,12 @@ fn client_config() -> ClientConfig {
     config
 }
 
-/// A `ConnectionResult` by hand, with the sound channel at 1004 — the only
-/// way these tests reach `Session::new` without a real login.
+/// The device channel id the fake server uses, as in the unit tests.
+const DEVICE_CHANNEL: u16 = 1006;
+
+/// A `ConnectionResult` by hand, with the sound channel at 1004 and the
+/// device channel at 1006 — the only way these tests reach `Session::new`
+/// without a real login.
 fn connection_result() -> ConnectionResult {
     let connector = anonymous_connector(64, 64);
     let mut static_channels = StaticChannelSet::new();
@@ -144,6 +149,13 @@ fn connection_result() -> ConnectionResult {
         static_channels.get_channel_id_by_type::<SoundChannel>(),
         Some(SOUND_CHANNEL),
         "the session looks the sound channel up by type"
+    );
+    static_channels.insert(DeviceChannel::new("pouncelot".to_string()));
+    static_channels.attach_channel_id(TypeId::of::<DeviceChannel>(), DEVICE_CHANNEL);
+    assert_eq!(
+        static_channels.get_channel_id_by_type::<DeviceChannel>(),
+        Some(DEVICE_CHANNEL),
+        "the session looks the device channel up by type"
     );
     ConnectionResult {
         selected_protocol: SecurityProtocol::HYBRID,
@@ -213,6 +225,9 @@ async fn read_until_sound_reply(reader: &mut TokioFramed<ServerTlsStream<TcpStre
 /// the broken chunk sent before it.
 #[test]
 fn stream_answers_sound_and_ends_on_the_closed_connection() {
+    // L1: the login lines come once per connection and carry no name.
+    crate::log_capture_tests::install();
+    crate::log_capture_tests::take_lines();
     let rt = runtime().expect("the runtime starts");
     rt.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
@@ -224,15 +239,24 @@ fn stream_answers_sound_and_ends_on_the_closed_connection() {
             SOUND_CHANNEL,
             &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]),
         );
+        let broken_device = server_frame(
+            DEVICE_CHANNEL,
+            &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]),
+        );
         let good = server_frame(SOUND_CHANNEL, &format_message());
 
-        // The fake server: one broken sound chunk, then a good format
-        // message, then it waits for the client's reply and closes.
+        // The fake server: one broken sound chunk, one broken device
+        // chunk, then a good format message, then it waits for the
+        // client's reply and closes.
         let server = async {
             let (stream, _) = listener.accept().await.expect("accept");
             let tls = acceptor.accept(stream).await.expect("the handshake");
             let mut framed = TokioFramed::new(tls);
             framed.write_all(&broken).await.expect("the broken chunk writes");
+            framed
+                .write_all(&broken_device)
+                .await
+                .expect("the broken device chunk writes");
             framed.write_all(&good).await.expect("the format message writes");
             let replied = read_until_sound_reply(&mut framed).await;
             let mut inner = framed.into_inner_no_leftover();
@@ -275,6 +299,27 @@ fn stream_answers_sound_and_ends_on_the_closed_connection() {
             "the stream ended because the connection closed, not with a decode error: {ended:?}"
         );
     });
+
+    // L1: `Session::new` ran once on this thread; its two channel lines
+    // came once each, no channel went without an id, and the client name
+    // the hand-built result carries is in no line.
+    let lines = crate::log_capture_tests::take_lines();
+    let count = |needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
+    assert_eq!(
+        count("RDP sound: the server opened the sound channel"),
+        1,
+        "the sound channel line exactly once: {lines:?}"
+    );
+    assert_eq!(
+        count("RDP device channel: the server opened the device channel"),
+        1,
+        "the device channel line exactly once: {lines:?}"
+    );
+    assert_eq!(count("no id"), 0, "no warning about a missing id: {lines:?}");
+    assert!(
+        lines.iter().all(|line| !line.contains("pouncelot")),
+        "no line carries the client name: {lines:?}"
+    );
 }
 
 /// Test B: `Session::reactivate` answers a sound format message while the

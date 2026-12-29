@@ -197,3 +197,7 @@
 - source_plan: `_bmad-output/plan-t12-system-keys.md`
   summary: Unverified: Windows+L during control may not lock this computer, because the hook keeps the Windows key from Windows (medium).
   evidence: Press Windows+L on a real Windows computer while control is on.
+
+- source_plan: `_bmad-output/plan-t11b-rdp-sound-rdpdr.md`
+  summary: A device channel message that arrives during the RDP login would probably end the login.
+  evidence: Found by reading (unverified, would be serious). The login library reads every frame as its own message. Teleport and IronRDP's client use the same channels and login against Windows, so it is not expected; a login that fails only with sound on would show it.
