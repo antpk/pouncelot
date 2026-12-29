@@ -675,8 +675,7 @@ impl Session {
             );
             let step = tokio::time::timeout_at(deadline, step)
                 .await
-                .map_err(|_| RdpError::ConnectionLost("the desktop did not come back".to_string()))?
-                ?;
+                .map_err(|_| RdpError::ConnectionLost("the desktop did not come back".to_string()))??;
             match step {
                 // The channel answered a sound PDU; the activation state
                 // is untouched, so the loop reads on.

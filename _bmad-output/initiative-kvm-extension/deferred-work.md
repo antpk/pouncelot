@@ -174,3 +174,9 @@
 - source_plan: `_bmad-output/plan-t10-spice-sound.md`
   summary: No automatic check builds Pouncelot without the `audio` feature.
   evidence: Found by the T10 review. `ci-local` uses `--all-features` and default features; `cargo check -p cli_interface --no-default-features` was run by hand only.
+- source_plan: `_bmad-output/plan-t11-rdp-sound.md`
+  summary: A sound message that arrives during the RDP login would probably end the login.
+  evidence: Found by reading. The library's login loop hands every message to its own steps. Windows starts sound for a logged-on session, so this is not expected; a real machine has to show it.
+- source_plan: `_bmad-output/plan-t11-rdp-sound.md`
+  summary: After a sound message out of order, RDP sound stays off until the next connection.
+  evidence: Found by reading ironrdp-rdpsnd 0.12. A message other than the expected one during the format or training step stops the channel for good.

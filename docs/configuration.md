@@ -67,7 +67,7 @@ Common fields:
 | `yuv_color_matrix` | enum | `bt601` | `bt601` or `bt709` |
 | `brightness_offset` | float | none | Brightness correction, read from the first active source only |
 | `contrast` | float | none | Contrast correction (`0.0`–`4.0`), read from the first active source only |
-| `audio_enabled` | bool | none (treated as `true`) | Per-device sound toggle (capture cards, SPICE and Incus sources) |
+| `audio_enabled` | bool | none (treated as `true`) | Per-device sound toggle (capture cards, SPICE, Incus and RDP sources) |
 | `audio_input_device` | string | none | ALSA device name (auto-detected if omitted) |
 | `controls` | object | none | Optional `brightness`, `contrast`, `saturation`, `hue` (integers) |
 
@@ -116,6 +116,8 @@ Common fields:
 | `domain` | string | none | Only in company networks |
 | `resolution` | object | `{ width: 1920, height: 1080 }` | Desktop size to ask for, `200`–`8192` each; the machine may choose another one |
 | `certificate` | string | none | `sha256:` and 64 hex digits. Written by **Trust this certificate** in **Settings > Sources**; without it nothing is sent to the machine |
+
+**Sound over RDP** (not tried on a real machine yet) is on unless `audio.enabled` or the source's `audio_enabled` is `false`, or `audio.per_device` turns it off. While it is on, Windows plays the machine's sound where you are watching and no longer on the machine's own speakers. With it off, nothing changes on the machine. Only sound is shared: no microphone, clipboard or drives, and it uses the same connection as the picture. A change needs a restart.
 
 **`kvm` (per device):**
 
