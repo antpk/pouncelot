@@ -2699,6 +2699,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpsnd"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a59219c3dc715c65e61594bdc0c55a0a9e6da20b69a16cabfbc18aee289af67b"
+dependencies = [
+ "bitflags 2.13.2",
+ "ironrdp-core",
+ "ironrdp-dvc",
+ "ironrdp-pdu",
+ "ironrdp-svc",
+ "sha1",
+ "tracing",
+]
+
+[[package]]
 name = "ironrdp-session"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4624,7 +4639,9 @@ dependencies = [
  "ironrdp-core",
  "ironrdp-graphics",
  "ironrdp-pdu",
+ "ironrdp-rdpsnd",
  "ironrdp-session",
+ "ironrdp-svc",
  "ironrdp-tokio",
  "log",
  "png",

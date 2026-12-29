@@ -106,8 +106,8 @@ Switching away drops the driver's session and `sync_network_audio` (T9) stops an
 
 ## Tasks
 
-- [ ] A1 `core_pipeline/src/sound_event.rs` (new), `core_pipeline/src/lib.rs`, `spice_client` (`lib.rs`, `playback_sound.rs`): move `SoundEvent`/`SoundSink`, keep the re-exports. Pure move.
-- [ ] B1 `rdp_client/Cargo.toml`, `sound.rs` (new), `lib.rs`: handler and channel wrapper. H1-H6.
+- [x] A1 `core_pipeline/src/sound_event.rs` (new), `core_pipeline/src/lib.rs`, `spice_client` (`lib.rs`, `playback_sound.rs`): move `SoundEvent`/`SoundSink`, keep the re-exports. Pure move.
+- [x] B1 `rdp_client/Cargo.toml`, `sound.rs` (new), `lib.rs`: handler and channel wrapper. H1-H6.
 - [ ] B2 `rdp_client` `driver.rs`, `lib.rs`: `connect_with_sound`, sink through `spawn`, connector set-up. D1, D2.
 - [ ] B3 `driver.rs`: an error on the sound channel does not end the session. M1, S1, S2.
 - [ ] B4 `driver.rs`: sound PDUs during reactivation. R1.
@@ -122,3 +122,6 @@ Switching away drops the driver's session and `sync_network_audio` (T9) stops an
 
 - Draft by Qwen (medium); checked and corrected by the thread (findings 4, 7, 9 and the task split).
 - `feat/spice-sound` is merged into the branch (8f8c671).
+- A1 (commit 171daf0): `SoundEvent`/`SoundSink` now live in `core_pipeline/src/sound_event.rs`, declared ungated in `core_pipeline/src/lib.rs`; `spice_client` re-exports them from `core_pipeline` in its `lib.rs`, and `playback_sound.rs` re-exports them too so the existing `crate::playback_sound::SoundEvent` paths in its tests keep working. Doc comments name both sources. `cargo test -p spice_client -p core_pipeline` and `cargo check --all` pass in the build container.
+- B1: `rdp_client/Cargo.toml` pins `ironrdp-rdpsnd = "=0.12.0"` and `ironrdp-svc = "=0.11.0"`; the only new package in `Cargo.lock` is `ironrdp-rdpsnd 0.12.0`. `crates/rdp_client/src/sound.rs` (new, declared `#[allow(dead_code)]` in `lib.rs` until B2) holds `SoundHandler` (the `RdpsndClientHandler`) and `SoundChannel` (the `SvcProcessor` wrapper with `max_message_size` 128 KiB). Tests H1-H6 feed encoded `ServerAudioOutputPdu`s (AudioFormat, Training, Wave2, Close, Volume, Pitch) into `SoundChannel::process`, no server, no timing; the red phase ran with the handler logic stubbed (h1, h2, h3, h6 failed, the robustness rows h4/h5 passed because the stub does nothing). One surprise: the preference sort key was inverted at first write (`u8::from(bool)` is 1 for the preferred format), caught by the failing test.
+- Not done in this run: B2-B4, C1, D1 (driver wiring, session-loop errors, reactivation, `cli_interface`, docs). `make ci-local`, `make check-windows`, `make check-macos` were not run (container-only verification per the invocation).

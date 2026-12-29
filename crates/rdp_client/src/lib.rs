@@ -17,6 +17,10 @@ mod driver;
 mod error;
 mod input;
 mod login_log;
+// The RDPSND sound handler and channel (plan T11 task B1); wired into the
+// driver by B2, so nothing uses it yet.
+#[allow(dead_code)]
+mod sound;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
