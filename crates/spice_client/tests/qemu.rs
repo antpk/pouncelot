@@ -12,7 +12,7 @@
 
 use core_pipeline::{RgbaOutcome, VideoCaptureProvider};
 use remote_input::{InputSendError, InputSlot, PointerMode, RemoteInput};
-use spice_client::{Endpoint, SpiceError, SpiceProvider, SpiceTarget};
+use spice_client::{Endpoint, SocketSource, SpiceError, SpiceProvider, SpiceTarget};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -1776,6 +1776,40 @@ impl UnixRelay {
         });
         Self { path }
     }
+}
+
+/// U3 (T13, task B4): with a ready socket for each channel, the picture,
+/// the input and the pointer channel work as over a port.
+#[test]
+#[ignore = "needs QEMU and the test guest"]
+fn u3_ready_sockets_carry_every_channel() {
+    let guest = Guest::start();
+    wait_for_serial(&guest, "USB Tablet", Duration::from_secs(15));
+    let port = guest.spice_port;
+    let given = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&given);
+    let source = SocketSource::new(move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        TcpStream::connect(("127.0.0.1", port)).ok()
+    });
+    let slot = Arc::new(InputSlot::new());
+    let gen = slot.begin_connection();
+    let target = SpiceTarget {
+        host: "guest".to_string(),
+        endpoint: Endpoint::Sockets(source),
+        password: None,
+        ca_file: None,
+        max_fps: 30,
+    };
+    let mut provider = SpiceProvider::connect_with_input(target, Some((Arc::clone(&slot), gen)));
+    assert!(!frames_for(&mut provider, Duration::from_secs(2)).is_empty());
+    wait_online(&mut provider, &slot, gen, PointerMode::Absolute);
+    send_and_expect(&guest, &slot, gen, &[(
+        &[RemoteInput::Key { code: 0x1e, down: true }, RemoteInput::Key { code: 0x1e, down: false }],
+        &["KEY 30 1", "KEY 30 0"],
+    )]);
+    // Main, display, cursor and inputs: one socket each, no more.
+    assert_eq!(given.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
 
 /// U1 (plan task 3b): a SPICE session over a Unix socket against real

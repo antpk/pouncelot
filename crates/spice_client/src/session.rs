@@ -118,8 +118,9 @@ struct Inner {
     /// otherwise. Each channel gets its socket through the open-fd
     /// signal, at most one per channel.
     sockets: Option<SocketSource>,
-    /// The teardown rounds so far (task B4); bounds the retry loop.
-    teardown_rounds: Cell<u32>,
+    /// The channels that asked for a ready socket and got none (task B4).
+    /// Nothing runs for them, so the teardown does not wait for them.
+    refused: RefCell<Vec<Channel>>,
     limits: Limits,
     closed: Cell<bool>,
     main_open: Cell<bool>,
@@ -284,7 +285,7 @@ fn start_session(
         tls,
         local,
         sockets,
-        teardown_rounds: Cell::new(0),
+        refused: RefCell::new(Vec::new()),
         limits,
         closed: Cell::new(false),
         main_open: Cell::new(false),
@@ -340,47 +341,29 @@ fn start_session(
 /// Answers one channel's open-fd request with a ready socket (task B4).
 ///
 /// `tls` says the server asked for encryption and `used` says this
-/// channel already got its one socket. A socket is handed over at most
-/// once per channel; every way out ends the session with a protocol
-/// error, and the session closing stops the handler before any socket
-/// is taken.
+/// channel already got its one socket. Every other answer than a socket
+/// ends the session, and the teardown then does not wait for the channel.
 fn give_socket(inner: &Rc<Inner>, channel: &Channel, tls: bool, used: &Cell<bool>) {
-    if inner.closed.get() {
-        return;
-    }
-    if tls {
-        end(
-            inner,
-            SpiceError::Protocol(
-                "the server requires encryption, which this connection cannot carry".to_string(),
-            ),
-        );
-        return;
-    }
-    if used.get() {
-        end(
-            inner,
-            SpiceError::Protocol("a channel wanted a second connection".to_string()),
-        );
-        return;
-    }
-    used.set(true);
-    let stream = match inner.sockets.as_ref().and_then(SocketSource::take) {
-        Some(stream) => stream,
-        None => {
-            end(
-                inner,
-                SpiceError::Protocol("no local connection was ready".to_string()),
-            );
-            return;
+    let refusal = if inner.closed.get() {
+        // The end is on its way already.
+        "the session has ended"
+    } else if tls {
+        "the server requires encryption, which this connection cannot carry"
+    } else if used.replace(true) {
+        "a channel wanted a second connection"
+    } else {
+        match inner.sockets.as_ref().and_then(SocketSource::take) {
+            None => "no local connection was ready",
+            Some(stream) => {
+                if hand_over(channel, stream) {
+                    return;
+                }
+                "the local connection was not accepted"
+            }
         }
     };
-    if !hand_over(channel, stream) {
-        end(
-            inner,
-            SpiceError::Protocol("the local connection was not accepted".to_string()),
-        );
-    }
+    inner.refused.borrow_mut().push(channel.clone());
+    end(inner, SpiceError::Protocol(refusal.to_string()));
 }
 
 /// Hands one connected socket to the channel and answers whether the
@@ -1223,13 +1206,6 @@ fn connect_mouse_mode(weak: &Weak<Inner>, main: &MainChannel) {
 /// event.
 const TEARDOWN_RETRY: Duration = Duration::from_millis(50);
 
-/// How many teardown rounds a channel may take before the teardown gives
-/// up on it (task B4): a channel waiting for a socket that never arrives
-/// never reaches `UNCONNECTED`, and its entry would stay in the session
-/// map forever. Twenty rounds are a second, far more than a channel
-/// that can still finish needs.
-const TEARDOWN_MAX_ROUNDS: u32 = 20;
-
 /// Put the answer timer for `after` in place, replacing any running
 /// one; when it fires the session ends with `text`.
 fn arm_timer(inner: &Rc<Inner>, after: Duration, text: &'static str) {
@@ -1381,18 +1357,15 @@ fn step(id: u64) {
     };
     let channels = inner.channels.borrow().clone();
     let mut unfinished = false;
-    let rounds = inner.teardown_rounds.get() + 1;
-    inner.teardown_rounds.set(rounds);
-    if rounds <= TEARDOWN_MAX_ROUNDS {
-        for channel in &channels {
-            inner.event_seen.set(false);
-            if let Some(socket) = ChannelExt::socket(channel) {
-                let _ = socket.shutdown(true, true);
-            }
-            ChannelExt::disconnect(channel, ChannelEvent::Closed);
-            if inner.event_seen.get() {
-                unfinished = true;
-            }
+    for channel in &channels {
+        inner.event_seen.set(false);
+        if let Some(socket) = ChannelExt::socket(channel) {
+            let _ = socket.shutdown(true, true);
+        }
+        ChannelExt::disconnect(channel, ChannelEvent::Closed);
+        // A channel without a socket answers with an event every time.
+        if inner.event_seen.get() && !inner.refused.borrow().contains(channel) {
+            unfinished = true;
         }
     }
     if unfinished {
@@ -1983,6 +1956,7 @@ mod tests {
         let handle = open_sockets(source, move |error| {
             let _ = tx.send(error);
         });
+        let id = handle.id;
         let error = rx.recv_timeout(WAIT).expect("the session ended by itself");
         assert_eq!(
             error,
@@ -1990,6 +1964,10 @@ mod tests {
             "got {error:?}"
         );
         assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(
+            eventually(|| entry_gone(id), WAIT),
+            "the entry stayed in the session map"
+        );
         drop(handle);
     }
 
@@ -2034,10 +2012,12 @@ mod tests {
         );
         let id = handle.id;
         let error = rx.recv_timeout(WAIT).expect("the session ended by itself");
-        // The report quotes this error; the test only holds the session
-        // to ending with a protocol error.
-        println!("NEED_SECURED test ended with: {error:?}");
-        assert!(matches!(error, SpiceError::Protocol(_)), "got {error:?}");
+        assert_eq!(
+            error,
+            SpiceError::Protocol(
+                "the server requires encryption, which this connection cannot carry".to_string()
+            )
+        );
         assert_eq!(count.load(Ordering::Relaxed), 1, "the source was asked again");
         ends_rx.recv_timeout(WAIT).expect("the server read its end");
         assert!(
@@ -2139,7 +2119,7 @@ mod tests {
             tls: false,
             local: false,
             sockets: None,
-            teardown_rounds: Cell::new(0),
+            refused: RefCell::new(Vec::new()),
             limits: Limits::default(),
             closed: Cell::new(false),
             main_open: Cell::new(false),
@@ -2227,7 +2207,7 @@ mod tests {
             tls: false,
             local: false,
             sockets: None,
-            teardown_rounds: Cell::new(0),
+            refused: RefCell::new(Vec::new()),
             limits: Limits {
                 input: input_limit,
                 ..Limits::default()
