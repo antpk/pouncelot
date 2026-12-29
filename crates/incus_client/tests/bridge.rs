@@ -75,6 +75,17 @@ fn folder_of(bridge: &Bridge) -> Option<PathBuf> {
     }
 }
 
+/// The client writes nothing more and goes. Windows loses bytes that are on
+/// their way when a TCP connection closes with something unread, so there the
+/// client ends the sending and reads until the end first.
+fn go(mut client: Stream) {
+    if cfg!(windows) {
+        client.shutdown(std::net::Shutdown::Write).expect("the end of the sending");
+        let mut rest = [0u8; 64 * 1024];
+        while client.read(&mut rest).is_ok_and(|size| size > 0) {}
+    }
+}
+
 /// Reads until `want` bytes arrived; a timeout or an early end fails.
 fn read_until(stream: &mut Stream, want: usize) -> Vec<u8> {
     let mut got = Vec::new();
@@ -370,7 +381,7 @@ fn input_arrives_while_pictures_wait() {
     client.write_all(b"key").expect("the write");
     assert_eq!(read_until(&mut machine, 3), b"key");
     client.write_all(b"last").expect("the write");
-    drop(client);
+    go(client);
     assert_eq!(read_until(&mut machine, 4), b"last");
     drop(machine);
     drop(bridge);

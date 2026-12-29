@@ -648,6 +648,9 @@ async fn carry<S: AsyncRead + AsyncWrite>(stream: S, channel: Socket) {
         });
         matches!(select(up, down).await, Either::Left(_))
     };
+    // Closed before the wait below: the SPICE driver on Windows waits for
+    // this end, to know that its last input was read.
+    drop((sock_read, sock_write));
     if finished {
         // Closing TCP with unread pictures would reset the connection, and
         // the server could lose the last input: read until it answers.
@@ -688,6 +691,9 @@ impl ChannelSockets {
     /// Takes one ready socket and starts carrying the other end. Returns
     /// `None` when the pairs are used up, when the bridge has been dropped,
     /// or when the stage is no longer `Run`. Never waits for the network.
+    ///
+    /// Whoever closes the socket with unread bytes in it can lose the last
+    /// bytes written: end the sending first and read until the end.
     pub fn take(&self) -> Option<std::net::TcpStream> {
         let mut guard = self
             .0

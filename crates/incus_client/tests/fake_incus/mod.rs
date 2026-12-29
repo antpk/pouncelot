@@ -793,6 +793,7 @@ async fn socket_data<S: AsyncRead + AsyncWrite + Send + 'static>(
                 break;
             }
         }
+        let _ = stream_write.shutdown().await;
         let _ = ended_tx.send(());
     });
     // The local stream to the websocket.
@@ -808,8 +809,14 @@ async fn socket_data<S: AsyncRead + AsyncWrite + Send + 'static>(
                     }
                 }
             },
-            // The websocket ended; the local side ends with it.
-            _ = &mut ended_rx => break,
+            // The websocket ended; the local side ends with it. What it still
+            // sends is read first: a TCP connection closed with unread bytes
+            // is reset, and the other side loses what it has not read yet.
+            _ = &mut ended_rx => {
+                let rest = async { while let Ok(1..) = stream_read.read(&mut buf).await {} };
+                let _ = tokio::time::timeout(Duration::from_secs(5), rest).await;
+                break;
+            }
         }
     }
     // This task ends the websocket; its half of the copy goes too.

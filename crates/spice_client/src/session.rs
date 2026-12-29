@@ -1314,9 +1314,33 @@ fn close(id: u64, done: mpsc::Sender<()>) {
     glib::spawn_future_local(async move {
         let _ = glib::future_with_timeout(Duration::from_millis(200), channel.flush_future())
             .await;
+        if inner.sockets.is_some() {
+            finish_sending(channel.upcast_ref()).await;
+        }
         step(id);
         drop(done);
     });
+}
+
+/// How long the other end of a ready socket gets to read the last input.
+const LAST_INPUT_WAIT: Duration = Duration::from_millis(300);
+
+/// Ends only the sending on the channel's ready socket and waits until the
+/// other end has read everything and closes. Windows resets a TCP connection
+/// that is closed with unread bytes, and the other end then loses what it
+/// has not read yet: the releases of the held keys.
+async fn finish_sending(channel: &Channel) {
+    let Some(socket) = ChannelExt::socket(channel) else {
+        return;
+    };
+    if socket.shutdown(false, true).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + LAST_INPUT_WAIT;
+    // The library lets go of the socket when the other end has closed.
+    while ChannelExt::socket(channel).is_some() && Instant::now() < deadline {
+        glib::timeout_future(Duration::from_millis(5)).await;
+    }
 }
 
 /// Mark the session closed and stop its timers. `false` when it was closed
@@ -1373,6 +1397,7 @@ fn step(id: u64) {
         return;
     }
     inner.channels.borrow_mut().clear();
+    inner.refused.borrow_mut().clear();
     inner.session.disconnect();
     SESSIONS.with(|sessions| sessions.borrow_mut().remove(&id));
 }
@@ -2026,6 +2051,46 @@ mod tests {
         );
         drop(handle);
         drop(server);
+    }
+
+    /// Case C5 and C8: a channel that asks for a second socket, and one that
+    /// asks after the session has ended, get none; no socket is even taken,
+    /// and the teardown does not wait for them.
+    #[test]
+    fn a_second_or_late_request_gets_no_socket() {
+        // (the channel has had its socket, the session has ended, the error)
+        let second = "a channel wanted a second connection";
+        for (used, closed, error) in [(true, false, Some(second)), (false, true, None)] {
+            let (taken, refused, ended) = on_thread(move || {
+                let (inner, _frames) = test_inner(30);
+                let mut inner = Rc::try_unwrap(inner).ok().expect("the only owner");
+                let taken = Arc::new(AtomicUsize::new(0));
+                let count = Arc::clone(&taken);
+                inner.sockets = Some(SocketSource::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    None
+                }));
+                inner.closed.set(closed);
+                let keep = Arc::new(Mutex::new(None));
+                let kept = Arc::clone(&keep);
+                *inner.on_end.borrow_mut() = Some(Box::new(move |error| {
+                    *kept.lock().expect("the error") = Some(error);
+                }));
+                let inner = Rc::new(inner);
+                let channel = Channel::new(&inner.session, 1, 0);
+                give_socket(&inner, &channel, false, &Cell::new(used));
+                let refused = inner.refused.borrow().contains(&channel);
+                let ended = keep.lock().expect("the error").take();
+                // As in the teardown: no channel outlives the session.
+                inner.refused.borrow_mut().clear();
+                drop(channel);
+                inner.session.disconnect();
+                (taken.load(Ordering::Relaxed), refused, ended)
+            });
+            assert_eq!(taken, 0, "used {used}, closed {closed}");
+            assert!(refused, "used {used}, closed {closed}");
+            assert_eq!(ended, error.map(|text| SpiceError::Protocol(text.to_string())));
+        }
     }
 
     /// Dropping the handle while the server is silent (task B4): the
