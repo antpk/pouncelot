@@ -167,6 +167,8 @@ The pair's code needs a few direct Windows calls (`unsafe`): one file, reviewed 
 
 - **B1a** Qwen (`plan-t13-task-b1a.md`), 817fb76. The thread's own reading found two faults that the tests had missed: the 300 ms counted for each read, and the check ran on non-blocking sockets, hidden by the second try. Tests first, then fixed.
 - **B1b, B2** by the thread itself while Qwen was in use elsewhere. B1b has the control described above; it runs in a Windows 11 VM only.
+- 2026-12-29: B1 to B3b done. The VM test found that `take()` started the channel outside the runtime (a panic), and my reading that the drop did not take the unused sockets out; both fixed, the second with a test that failed first (141 handles before, 238 after).
+- 2026-12-29: The Incus client keeps its settings elsewhere since commit f843eaf2ae (2026-06-25, in 7.0.1 and later): `%AppData%\incus` on Windows, `~/Library/Application Support/incus` on macOS. Pouncelot looked only in `.config/incus`. Rule now: `INCUS_CONF`, else the new folder, else the old one when only that one holds a `config.yml`. The planning thread agreed to the same rule for macOS; Linux stays. Everything comes from the one folder and is only read.
 
 ## Reviews of the recommendation
 
