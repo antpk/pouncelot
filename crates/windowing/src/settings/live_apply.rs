@@ -328,6 +328,8 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
         // The password-store id is a config identifier, not a runtime
         // value: it follows the source, as the live path does (review F).
         dev.id = nd.id.clone();
+        // T12b: "take control when picked" is read at use and applies live.
+        dev.auto_control = nd.auto_control;
         dev.yuv_color_range = nd.yuv_color_range;
         dev.yuv_color_matrix = nd.yuv_color_matrix;
         if first_running.as_deref() != Some(dev.name.as_str()) {
@@ -532,6 +534,8 @@ pub fn same_pipeline_config(a: &ConfigDevice, b: &ConfigDevice) -> bool {
     // The stable password-store id follows the source across renames and is
     // not a pipeline setting (story 9.4).
     rest.id = a.id.clone();
+    // T12b: the auto-control wish is not a capture pipeline setting.
+    rest.auto_control = a.auto_control;
     rest.enabled = a.enabled;
     rest.yuv_color_range = a.yuv_color_range;
     rest.yuv_color_matrix = a.yuv_color_matrix;
@@ -866,6 +870,31 @@ mod tests {
     }
 
     // ---- review fixes (live sources) ----
+
+    // T12b task A: a saved change of only `auto_control` applies live and
+    // never asks for a restart, on either the live or the restart path.
+    #[test]
+    fn auto_control_only_change_needs_no_restart() {
+        for live_sources in [true, false] {
+            let mut new = base();
+            new.devices[0].auto_control = true;
+            let p = plan_with(&base(), &new, live_sources);
+            assert!(
+                p.restart_reasons.is_empty(),
+                "live_sources={live_sources}: {:?}",
+                p.restart_reasons
+            );
+            let merged = merge_live_with(&base(), &new, live_sources);
+            assert!(
+                merged.devices[0].auto_control,
+                "live_sources={live_sources}: merged lost the new value"
+            );
+            // The running source's pipeline is not reconfigured by it.
+            let diff = diff_sources(&base().devices, &new.devices, Some("PC"));
+            assert!(!diff.active_reconfigured, "live_sources={live_sources}");
+            assert!(diff.is_empty(), "live_sources={live_sources}: {diff:?}");
+        }
+    }
 
     #[test]
     fn rename_alone_applies_sources_live() {
@@ -1474,10 +1503,10 @@ mod tests {
     #[test]
     fn every_device_field_is_classified() {
         let ConfigDevice {
-            name: _, id: _, enabled: _, by_id: _, video_node: _, yuv_color_range: _, yuv_color_matrix: _,
-            brightness_offset: _, contrast: _, preferred_format: _, target_resolution: _,
-            target_fps: _, audio_enabled: _, audio_input_device: _, controls: _, kvm: _, gamestream: _,
-            vnc: _, spice: _, rdp: _, unknown: _,
+            name: _, id: _, enabled: _, auto_control: _, by_id: _, video_node: _, yuv_color_range: _,
+            yuv_color_matrix: _, brightness_offset: _, contrast: _, preferred_format: _,
+            target_resolution: _, target_fps: _, audio_enabled: _, audio_input_device: _,
+            controls: _, kvm: _, gamestream: _, vnc: _, spice: _, rdp: _, unknown: _,
         } = dev("x", "y");
     }
 

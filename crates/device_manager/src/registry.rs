@@ -46,6 +46,7 @@ impl DeviceRegistry {
                     // assigns one when it first saves a password (story 9.2).
                     id: None,
                     enabled: true,
+                    auto_control: false,
                     by_id: m.by_id_path,
                     video_node: m.video_node,
                     yuv_color_range: YuvColorRange::default(),

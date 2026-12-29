@@ -1092,6 +1092,7 @@ mod tests {
             name: name.to_string(),
             id: None,
             enabled: true,
+            auto_control: false,
             by_id: format!("/dev/v4l/by-id/usb-Test_{}_video-if00", name),
             video_node: None,
             yuv_color_range: pouncelot_config::YuvColorRange::Full,
