@@ -194,3 +194,6 @@
 - source_plan: `_bmad-output/plan-t11-rdp-sound.md`
   summary: While the next source opens, a sound that newly begins on the old RDP or SPICE connection can be heard for a moment.
   evidence: Found by the T11 fix review. `SoundFeed::stop` does not prevent a later `start`, and the old connection runs until the new source is in place.
+- source_plan: `_bmad-output/plan-t12-system-keys.md`
+  summary: Unverified: Windows+L during control may not lock this computer, because the hook keeps the Windows key from Windows (medium).
+  evidence: Press Windows+L on a real Windows computer while control is on.
