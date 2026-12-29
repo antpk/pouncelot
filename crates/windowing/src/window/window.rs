@@ -4822,16 +4822,26 @@ impl WindowManager {
         bar.contains(egui::pos2(x / scale, y / scale))
     }
 
+    /// What cursor visibility to apply: `None` while controlling (the pointer
+    /// belongs to the target and `toggle_to_active` manages its look), else
+    /// the current visibility state.
+    fn cursor_visibility_decision(&self) -> Option<bool> {
+        if self.kvm_active_state() {
+            None
+        } else {
+            Some(self.cursor_visible)
+        }
+    }
+
     /// Apply cursor visibility to the winit window.
     fn apply_cursor_visibility(&mut self) {
         // While controlling, `toggle_to_active` has already made the pointer
         // see-through; hiding it as well would pin it (see there).
-        #[cfg(windows)]
-        if self.kvm_active_state() {
+        let Some(visible) = self.cursor_visibility_decision() else {
             return;
-        }
+        };
         if let Some(ref window) = self.window {
-            window.set_cursor_visible(self.cursor_visible);
+            window.set_cursor_visible(visible);
         }
     }
 

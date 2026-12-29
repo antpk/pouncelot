@@ -3656,6 +3656,36 @@ fn dot_is_shown_follows_the_switches_and_the_control_state() {
     }
 }
 
+/// The cursor visibility decision: `None` while controlling (the pointer
+/// belongs to the target), else the current visibility state.
+#[test]
+fn cursor_visibility_decision_is_none_while_controling_and_some_otherwise() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    // wm_with_fake_sink turns control on; turn it off for the first part.
+    set_kvm(&mut wm, false);
+
+    // Control off: the decision is the current visibility state.
+    wm.cursor_visible = false;
+    assert_eq!(wm.cursor_visibility_decision(), Some(false));
+    wm.cursor_visible = true;
+    assert_eq!(wm.cursor_visibility_decision(), Some(true));
+
+    // Control on: no visibility change is applied (None).
+    set_kvm(&mut wm, true);
+    wm.cursor_visible = false;
+    assert_eq!(
+        wm.cursor_visibility_decision(),
+        None,
+        "controlling: the decision is None regardless of cursor_visible"
+    );
+    wm.cursor_visible = true;
+    assert_eq!(
+        wm.cursor_visibility_decision(),
+        None,
+        "controlling: the decision is None regardless of cursor_visible"
+    );
+}
+
 #[test]
 fn live_apply_screenshot_directory() {
     let mut wm = wm_running(two_source_config());
