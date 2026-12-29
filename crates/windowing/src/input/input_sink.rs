@@ -184,6 +184,12 @@ pub trait InputSink: Send {
         true
     }
 
+    /// Whether the source can take input right now; `None` when the sink
+    /// cannot tell.
+    fn connected(&self) -> Option<bool> {
+        None
+    }
+
     /// Another handle to the same transport. Used to keep a ReleaseAll pending
     /// for an old target after a feed switch.
     fn clone_sink(&self) -> Box<dyn InputSink>;
@@ -335,6 +341,9 @@ pub(crate) mod fake {
         /// the CH9329 rule) means an accepted press supersedes pending
         /// releases; false (VNC) means a pending release survives a press.
         press_replaces: bool,
+        /// The `InputSink::connected` answer: `None` (the default) is the
+        /// "cannot tell" case; a test scripts the other two.
+        connected: Option<bool>,
     }
 
     impl Default for State {
@@ -343,6 +352,7 @@ pub(crate) mod fake {
                 calls: Vec::new(),
                 errors: VecDeque::new(),
                 press_replaces: true,
+                connected: None,
             }
         }
     }
@@ -374,6 +384,12 @@ pub(crate) mod fake {
         /// true — the CH9329 rule. Story 9.3 tests use false for VNC.
         pub(crate) fn set_press_replaces_state(&self, replaces: bool) {
             self.state.lock().expect("recording sink lock").press_replaces = replaces;
+        }
+
+        /// Script whether the target can take input right now (the
+        /// `InputSink::connected` hook). Default: `None`, "cannot tell".
+        pub(crate) fn set_connected(&self, connected: Option<bool>) {
+            self.state.lock().expect("recording sink lock").connected = connected;
         }
 
         /// Return the calls recorded since the last `take`.
@@ -421,6 +437,9 @@ pub(crate) mod fake {
         }
         fn press_replaces_state(&self) -> bool {
             self.state.lock().expect("recording sink lock").press_replaces
+        }
+        fn connected(&self) -> Option<bool> {
+            self.state.lock().expect("recording sink lock").connected
         }
         fn clone_sink(&self) -> Box<dyn InputSink> {
             Box::new(self.clone())
@@ -678,5 +697,22 @@ mod tests {
         assert_eq!(key_text(&enter, None, KeyCode::Enter), KeyText::Named(NamedKey::Enter));
         let alt_graph = Key::Named(NamedKey::AltGraph);
         assert_eq!(key_text(&alt_graph, None, KeyCode::AltRight), KeyText::AltGraph);
+    }
+
+    /// A sink that does not override the hook answers "cannot tell", and the
+    /// fake scripts either answer for call-site tests.
+    #[test]
+    fn connected_defaults_to_unknown_and_the_fake_scripts_it() {
+        let (sink, _rx) = sink();
+        assert_eq!(sink.connected(), None, "CH9329 cannot tell");
+
+        let fake = RecordingSink::default();
+        assert_eq!(fake.connected(), None);
+        fake.set_connected(Some(true));
+        assert_eq!(fake.connected(), Some(true));
+        fake.set_connected(Some(false));
+        assert_eq!(fake.connected(), Some(false));
+        fake.set_connected(None);
+        assert_eq!(fake.connected(), None);
     }
 }

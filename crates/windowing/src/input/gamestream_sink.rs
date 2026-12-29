@@ -286,10 +286,12 @@ impl InputSink for GameStreamSink {
         if !enabled {
             // Best-effort release so the host is not left with stuck keys or
             // buttons; always report success — a failed disable must not make
-            // callers retry forever.
+            // callers retry forever. A release that was *not* accepted stays
+            // tracked, so a later release re-emits it: clearing the state here
+            // would strand those keys on the host for good.
             let _ = self.release_tracked();
-            self.held_keys.clear();
-            self.last_mask = 0;
+            // Absolute mode is reset either way — it is local state about how
+            // the pointer was last sent, not something the host holds down.
             self.absolute_active = false;
         }
         Ok(true)
@@ -365,11 +367,27 @@ mod tests {
         let mut sink = GameStreamSink::new();
         assert_eq!(sink.set_forwarding(false), Ok(true));
         assert_eq!(sink.set_forwarding(true), Ok(true));
-        // Disabling resets tracked state even when releases fail.
-        sink.last_mask = 0x01;
-        assert_eq!(sink.set_forwarding(false), Ok(true));
-        assert_eq!(sink.last_mask, 0);
-        assert!(sink.held_keys.is_empty());
+    }
+
+    /// Disabling must never fail the caller, but a release the host did not
+    /// accept has to stay tracked: clearing it here would strand those keys
+    /// on the host for good, because nothing would ever send their release.
+    #[test]
+    fn set_forwarding_keeps_a_refused_release_tracked() {
+        let mut sink = GameStreamSink::new();
+        // No session is running in tests, so every release is refused.
+        sink.held_keys.push(KeyCode::KeyA);
+        sink.last_mask = MASK_BIT_LEFT;
+        sink.absolute_active = true;
+
+        assert_eq!(sink.set_forwarding(false), Ok(true), "a failed disable still reports success");
+        assert_eq!(sink.held_keys, vec![KeyCode::KeyA], "the refused release stays tracked");
+        assert_eq!(sink.last_mask, MASK_BIT_LEFT);
+        assert!(!sink.absolute_active, "absolute mode is reset either way");
+
+        // A later release re-emits them once the host is reachable again.
+        assert_eq!(sink.release_all(), Err(SinkError::Full));
+        assert_eq!(sink.held_keys, vec![KeyCode::KeyA]);
     }
 
     #[test]
