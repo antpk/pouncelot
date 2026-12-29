@@ -6017,3 +6017,274 @@ fn a_disengaged_inhibitor_is_never_asked_to_collect() {
     wm.forward_hook_keys_idle(Instant::now());
     assert_eq!(hook.0.borrow().collect_calls, 0);
 }
+
+// ============================================================
+// Task D: auto-control on pick — the wish (first half).
+// ============================================================
+
+/// A two-source config where source `marked` asks for auto-control and has
+/// the serial KVM it needs to take control.
+fn auto_control_config(marked: usize) -> pouncelot_config::AppConfig {
+    let mut cfg = two_source_config();
+    let dev = &mut cfg.devices[marked];
+    dev.auto_control = true;
+    dev.kvm = Some(pouncelot_config::KvmConfig {
+        enabled: true,
+        serial_port: Some("/dev/ttyUSB0".to_string()),
+        ..pouncelot_config::KvmConfig::default()
+    });
+    cfg
+}
+
+/// A window with control off, focus on, and one source marked for
+/// auto-control: the wish is the only thing that can turn control on.
+fn wm_auto_control(marked: usize) -> (WindowManager, RecordingSink) {
+    let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    wm.set_app_config(auto_control_config(marked));
+    wm.focused = true;
+    (wm, sink)
+}
+
+/// A frame of the capture output carrying the given switch number.
+fn frame_of(switch_seq: u64) -> super::IncomingFrame {
+    super::IncomingFrame {
+        width: 1,
+        height: 1,
+        y_plane: vec![0; 4],
+        uv_plane: Vec::new(),
+        switch_seq,
+    }
+}
+
+#[test]
+fn pick_of_a_marked_source_starts_control_on_its_own_picture() {
+    let (mut wm, _sink) = wm_auto_control(1); // feed 2 is the marked one
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert_eq!(wm.active_feed(), 1);
+    assert!(wm.auto_wish.is_some(), "picking a marked source arms the wish");
+    assert!(!wm.kvm_active());
+
+    // A picture of the old switch is not a picture of the new source.
+    wm.handle_frame(frame_of(0));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "an old picture does not start control");
+    assert!(wm.auto_wish.is_some(), "the wish waits for the new picture");
+
+    // The picture of this switch starts control.
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "the source's own picture starts control");
+    assert!(wm.auto_wish.is_none(), "starting consumes the wish");
+}
+
+#[test]
+fn an_unmarked_source_never_starts_control() {
+    let (mut wm, _sink) = wm_auto_control(0); // feed 1 is the marked one
+    let now = Instant::now();
+    wm.pick_feed(2, now); // the unmarked source
+    assert!(wm.auto_wish.is_none(), "an unmarked pick arms nothing");
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "an unmarked source never starts control");
+
+    // Picking the marked source does arm — the difference is the config.
+    wm.pick_feed(1, now);
+    assert!(wm.auto_wish.is_some());
+}
+
+#[test]
+fn a_watch_only_source_never_starts_control() {
+    // auto_control without a usable input path: watched, never controlled.
+    let mut cfg = auto_control_config(1);
+    cfg.devices[1].kvm = None;
+    let (mut wm, _sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    wm.set_app_config(cfg);
+    wm.focused = true;
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert!(
+        wm.auto_wish.is_none(),
+        "a source that cannot take control arms nothing"
+    );
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active());
+}
+
+#[test]
+fn repicking_the_shown_source_starts_at_once_or_waits_for_a_picture() {
+    // Live picture: the re-pick starts control at the next poll.
+    let (mut wm, _sink) = wm_auto_control(0); // feed 1 is marked and shown
+    let now = Instant::now();
+    wm.handle_frame(frame_of(0));
+    wm.pick_feed(1, now);
+    assert!(wm.auto_wish.is_some());
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "a live picture starts the re-pick at once");
+
+    // Stopped picture: the same re-pick waits for a new picture.
+    let (mut wm, _sink) = wm_auto_control(0);
+    wm.handle_frame(frame_of(0));
+    wm.picture_stopped(); // the picture dims: not a picture to start on
+    wm.pick_feed(1, now);
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a stopped picture waits");
+    assert!(wm.auto_wish.is_some());
+    wm.handle_frame(frame_of(0));
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "the next picture starts it");
+}
+
+#[test]
+fn a_network_source_waits_for_its_stream() {
+    let mut cfg = auto_control_config(1);
+    cfg.devices[1].gamestream = Some(pouncelot_config::GameStreamConfig {
+        host: "pc".to_string(),
+        ..pouncelot_config::GameStreamConfig::default()
+    });
+    let (mut wm, _sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    wm.set_app_config(cfg);
+    wm.focused = true;
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some(), "a marked network source arms the wish");
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(
+        !wm.kvm_active(),
+        "a picture alone is not enough for a network source"
+    );
+    assert!(wm.auto_wish.is_some());
+    wm.set_network_status(Some(NetworkFeedStatus::Streaming));
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "the stream coming up starts control");
+}
+
+#[test]
+fn plain_switches_and_rejected_switches_never_start_control() {
+    let (mut wm, _sink) = wm_auto_control(1); // feed 2 is marked; feed 1 shown
+    let now = Instant::now();
+
+    // A pick of the marked source arms the wish…
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some());
+
+    // …but the capture thread refuses the switch: the window is really
+    // still on the unmarked feed, and the wish goes with the switch.
+    assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+    assert_eq!(wm.active_feed(), 0);
+    assert!(wm.auto_wish.is_none(), "a rejected switch clears the wish");
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a rejected switch never starts control");
+
+    // The cycling/stdin path is a plain switch even on a marked source:
+    // it arms nothing and never starts control.
+    wm.switch_feed(2);
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(wm.auto_wish.is_none(), "a plain switch arms nothing");
+    assert!(!wm.kvm_active(), "a plain switch never starts control");
+}
+
+#[test]
+fn the_wish_expires_after_the_wait_and_nothing_starts() {
+    use super::auto_control::AUTO_CONTROL_WAIT;
+    let (mut wm, _sink) = wm_auto_control(1);
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    wm.handle_frame(frame_of(1)); // picture ready — only the deadline holds it
+    wm.poll_auto_control(now + AUTO_CONTROL_WAIT + Duration::from_millis(1));
+    assert!(wm.auto_wish.is_none(), "the wish ran out");
+    assert!(!wm.kvm_active(), "nothing starts after the wait");
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now + AUTO_CONTROL_WAIT + Duration::from_millis(1));
+    assert!(!wm.kvm_active(), "a late picture does not resurrect the wish");
+}
+
+#[test]
+fn an_unfocused_window_waits_and_starts_after_focus() {
+    let (mut wm, _sink) = wm_auto_control(1);
+    wm.focused = false;
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some());
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "an unfocused window waits");
+    assert!(wm.auto_wish.is_some(), "the wish survives the wait");
+    wm.focused = true;
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "coming back to focus starts control");
+}
+
+#[test]
+fn stopped_control_stays_off_until_picked_again() {
+    let (mut wm, _sink) = wm_auto_control(0); // feed 1 is marked and shown
+    let now = Instant::now();
+    wm.handle_frame(frame_of(0));
+    wm.pick_feed(1, now);
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "the pick started control");
+
+    // The user stops control (the bar's Control button): it stays off.
+    wm.set_kvm_state(KvmState::Passive);
+    assert!(!wm.kvm_active());
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "control stays off without a new pick");
+    assert!(wm.auto_wish.is_none());
+
+    // Picking the shown source again starts it once more.
+    wm.pick_feed(1, now);
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "a new pick starts control again");
+}
+
+#[test]
+fn number_keys_and_list_rows_send_a_pick_feed() {
+    use crate::feed_menu::{FeedInfo, FeedKind, ListKind};
+
+    // Number key: the digit becomes a FeedSwitch event — the event the
+    // keyboard handler sends as a PickFeed command (the same process_key
+    // seam the input-routing tests drive; the handler itself needs a winit
+    // KeyEvent, unreachable here).
+    let (mut wm, _sink) = wm_auto_control(1);
+    let mods = crate::input::ModifiersState::new(false, false, false, false);
+    assert_eq!(
+        wm.input_manager
+            .process_key(KeyCode::Digit2, mods, Some("2")),
+        Some(crate::input::InputEvent::FeedSwitch(2)),
+        "the number key must produce a feed switch"
+    );
+
+    // List row: a row of the feeds list resolves to a pick of its feed
+    // number — the number pick_list_row sends as a PickFeed command.
+    let feeds = ["A", "B"]
+        .iter()
+        .map(|n| FeedInfo {
+            name: n.to_string(),
+            kind: FeedKind::Capture,
+        })
+        .collect();
+    let (tx, rx) = crossbeam::channel::unbounded();
+    wm.set_feeds(feeds, tx, rx);
+    let sections = wm.list_sections(ListKind::Feeds);
+    assert!(
+        matches!(
+            crate::feed_menu::resolve_pick(ListKind::Feeds, &sections, 1),
+            Some(crate::feed_menu::Pick::Feed(2))
+        ),
+        "the second list row must resolve to feed 2"
+    );
+
+    // Both senders end at the same command: PickFeed switches to the feed
+    // and arms the wish (the marked source is feed 2).
+    let mut app = WindowAppHandler::new(wm);
+    app.handle_window_command(super::WindowCommand::PickFeed(2));
+    assert_eq!(app.wm.active_feed(), 1);
+    assert!(app.wm.auto_wish.is_some(), "PickFeed arms the wish");
+}

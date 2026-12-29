@@ -100,6 +100,11 @@ pub enum WindowCommand {
     /// successful own save and tell the user.
     ConfigChangedOnDisk(Box<pouncelot_config::AppConfig>, device_manager::ConfigFingerprint),
     SwitchFeed(usize),
+    /// A user PICK of a 1-based feed number: like [`WindowCommand::SwitchFeed`],
+    /// but it may also start control by itself once the source's picture is
+    /// there (task D). Sent by the number keys and the feeds list; cycling
+    /// keys and stdin keep `SwitchFeed`.
+    PickFeed(usize),
     /// The capture thread rejected a feed switch (Busy / open failure) and
     /// is still streaming `active` (device index, 0-based), pushed by the
     /// capture thread (ticket 10 review): the window restores its feed state
@@ -390,6 +395,16 @@ pub struct WindowManager {
     /// lost connection, in seconds. A value that is not finite or outside
     /// [`pouncelot_config::KVM_LOST_TIMEOUT_RANGE`] counts as 5.
     kvm_lost_timeout: f64,
+    /// A pick of a source that may take control, waiting for its picture
+    /// (task D). `None` when no wish is running.
+    auto_wish: Option<auto_control::AutoWish>,
+    /// The `switch_seq` of the newest picture stored (task C).
+    picture_seq: u64,
+    /// The `switch_seq` the newest switch to the active source carried: a
+    /// picture counts only at or above it (task D).
+    feed_seq: u64,
+    /// Whether a picture of the active source is on screen (task D).
+    picture_live: bool,
 }
 
 impl WindowManager {
@@ -517,6 +532,10 @@ impl WindowManager {
             resume_until: None,
             network_streaming: None,
             kvm_lost_timeout,
+            auto_wish: None,
+            picture_seq: 0,
+            feed_seq: 0,
+            picture_live: false,
         }
     }
 
@@ -1428,14 +1447,15 @@ impl WindowManager {
         self.close_list();
         match pick {
             Some(Pick::Feed(number)) => {
-                // Same path as the number keys.
+                // Same path as the number keys: a PICK (task D), not a plain
+                // switch.
                 match &self.event_loop_proxy {
                     Some(proxy) => {
-                        if let Err(e) = proxy.send_event(WindowCommand::SwitchFeed(number)) {
-                            warn!("Feeds list: could not send feed switch: {}", e);
+                        if let Err(e) = proxy.send_event(WindowCommand::PickFeed(number)) {
+                            warn!("Feeds list: could not send feed pick: {}", e);
                         }
                     }
-                    None => warn!("Feeds list: no event loop proxy — feed {} not selected", number),
+                    None => warn!("Feeds list: no event loop proxy — feed {} not picked", number),
                 }
             }
             Some(Pick::App(title)) => {
@@ -2262,6 +2282,8 @@ impl WindowManager {
         if let Some(ref mut overlay) = self.overlay {
             overlay.set_picture_stopped(true);
         }
+        // Task D: a dimmed picture is not a picture to start control on.
+        self.picture_live = false;
     }
 
     pub fn active_feed(&self) -> usize { self.active_feed }
@@ -2508,6 +2530,8 @@ impl WindowManager {
         self.update_kvm_connection_status();
         if new_rt.is_empty() {
             self.last_frame = None;
+            // Task D: with no source there is no picture either.
+            self.picture_live = false;
         }
         // The renderer's conversion follows the new active source.
         if let (Some(renderer), Some(matrix), Some(range)) = (
@@ -2679,6 +2703,9 @@ impl WindowManager {
                 feed: device_index,
                 seq: 0,
             });
+            // Task D: the picture of this switch is only trusted from the
+            // seq this switch carried on.
+            self.feed_seq = self.switch_seq;
         } else {
             // Re-selecting the active feed: forward it anyway. The capture
             // thread ignores it unless the feed is a GameStream feed whose
@@ -2708,6 +2735,10 @@ impl WindowManager {
         // source (task D).
         self.resume_until = None;
         self.network_streaming = None;
+        // A wish belongs to the source it picked too (task D): the new
+        // source's picture is only trusted from its own switch on.
+        self.auto_wish = None;
+        self.feed_seq = 0;
         // The hook's queued records and the forwarded Windows keys belong
         // to the OLD source (task G): forget them before anything reaches
         // the new one.
@@ -2955,6 +2986,10 @@ impl WindowManager {
         }
 
         self.last_frame = Some((frame.width, frame.height, frame.y_plane, frame.uv_plane));
+        // Task D: the picture's own switch number, and the fact that a
+        // picture is on screen at all.
+        self.picture_seq = frame.switch_seq;
+        self.picture_live = true;
     }
 
     /// Check if there is a stored frame to render.
@@ -3946,6 +3981,7 @@ impl WindowAppHandler {
                 }
             }
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
+            WindowCommand::PickFeed(feed) => { self.wm.pick_feed(feed, Instant::now()); }
             WindowCommand::SwitchRejected { active, seq, epoch } => {
                 if self.wm.on_switch_rejected(active, seq, epoch) {
                     // The feeds list and OSD state moved back: repaint.
@@ -4278,8 +4314,9 @@ impl WindowAppHandler {
                     if let Some(proxy) = &self.wm.event_loop_proxy {
                         match input_event {
                             InputEvent::FeedSwitch(index) => {
-                                // index is already a user-facing feed number (1-based)
-                                let _ = proxy.send_event(WindowCommand::SwitchFeed(index));
+                                // index is already a user-facing feed number (1-based).
+                                // A number key is a PICK (task D), not a plain switch.
+                                let _ = proxy.send_event(WindowCommand::PickFeed(index));
                             }
                             InputEvent::CycleNext => {
                                 // Cycle next device, convert to 1-based feed number.
@@ -4838,6 +4875,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // one tick, and the wait may bring it back. Checked BEFORE the hold
         // gesture, so a loss is never answered by a new control hold.
         self.wm.poll_control_connection(Instant::now());
+        // Task D: a picked source's picture, when it arrives, starts control.
+        self.wm.poll_auto_control(Instant::now());
 
         // Task G (6.2): the leading swallowed keys the hook recorded,
         // which winit never delivered, go out here.
@@ -5423,6 +5462,9 @@ fn active_edges_mask(edges: &HashSet<Edge>) -> u8 {
     }
     mask
 }
+
+#[path = "auto_control.rs"]
+mod auto_control;
 
 #[path = "forward_flow.rs"]
 mod forward_flow;
