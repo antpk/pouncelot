@@ -65,6 +65,11 @@ pub struct IncomingFrame {
     pub height: u32,
     pub y_plane: Vec<u8>,
     pub uv_plane: Vec<u8>,
+    /// The newest `CaptureCommand::Switch` number the capture thread has
+    /// carried out: the window can tell a picture of the previous source
+    /// still in the channel from one of the source just switched to
+    /// (plan T12b task C).
+    pub switch_seq: u64,
 }
 
 pub enum WindowCommand {

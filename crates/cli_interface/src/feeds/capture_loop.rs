@@ -742,6 +742,33 @@ impl Current {
     }
 }
 
+/// What a `CaptureCommand::Switch` became, for the switch number the frames
+/// carry (plan T12b task C).
+pub(crate) enum SwitchOutcome {
+    /// The switch succeeded: the source now running is the one it asked for.
+    Switched,
+    /// The switch asked for the source already running with a live session:
+    /// nothing to do, but the picture is of the source it asked for.
+    NoOp,
+    /// The switch was rejected: the old source goes on with its number.
+    Rejected,
+    /// The switch targets nothing in the current source list.
+    OutOfRange,
+}
+
+/// The switch number the frames carry after a switch with number `seq`
+/// ended with `outcome`. A carried-out switch — a success, or picking the
+/// live current source again — moves the number up to `seq`; a rejected or
+/// out-of-range switch leaves the old source running, so the number stays.
+/// The number never goes down: frames always carry the newest switch the
+/// capture thread has carried out.
+pub(crate) fn carried_switch_seq(done: u64, seq: u64, outcome: SwitchOutcome) -> u64 {
+    match outcome {
+        SwitchOutcome::Switched | SwitchOutcome::NoOp => done.max(seq),
+        SwitchOutcome::Rejected | SwitchOutcome::OutOfRange => done,
+    }
+}
+
 /// Switches to feed `idx`. When its device cannot be opened, `current` goes on
 /// as it was and the caller gets the reason.
 ///
@@ -1251,6 +1278,14 @@ pub(crate) fn spawn_capture_thread(
         // the first apply); echoed back on SwitchRejected so the window can
         // tell a rejection that predates a newer apply apart (review fix).
         let mut current_epoch: u64 = 0;
+        // The newest CaptureCommand::Switch the thread has carried out (plan
+        // T12b task C): every frame says it, so the window can tell a picture
+        // of the previous source from one of the source just switched to. It
+        // survives restarts, retries and ApplySources: never reset, not lowered.
+        let mut done_switch_seq: u64 = 0;
+        // A switch whose feed was chosen but whose source has not opened yet
+        // (the idle loop, or a Recreate): adopted when that feed opens.
+        let mut pending_switch: Option<(usize, u64)> = None;
         // True while the thread has no capture and must not try to start
         // one immediately: set when startup fails, a card is lost, or a
         // live apply goes idle; the idle loop below then waits for a
@@ -1319,11 +1354,15 @@ pub(crate) fn spawn_capture_thread(
                         // The last in-range switch wins, matching the main
                         // loop where surviving switches run in order and the
                         // final index is the last valid one.
-                        if let Some((i, _seq)) =
+                        if let Some((i, seq)) =
                             switches.into_iter().filter(|(i, _)| *i < app_config.devices.len()).last()
                         {
                             chose = true;
                             chosen = Some(i);
+                            // The source has not opened yet: remember the
+                            // switch so the number lands on the frames once the
+                            // feed it asked for opens (plan T12b task C).
+                            pending_switch = Some((i, seq));
                         }
                         if chose {
                             // The watch must never stay armed while a source
@@ -1416,6 +1455,15 @@ pub(crate) fn spawn_capture_thread(
                     }
                 },
             };
+
+            // A switch waiting for its source is carried out when the feed it
+            // asked for is the one that just opened (plan T12b task C).
+            if let Some((feed, seq)) = pending_switch {
+                if feed == next_feed {
+                    done_switch_seq = done_switch_seq.max(seq);
+                    pending_switch = None;
+                }
+            }
 
             info!("Capture thread initialized for feed {}", next_feed);
 
@@ -1520,15 +1568,19 @@ pub(crate) fn spawn_capture_thread(
                 let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
                 if !cmds.is_empty() {
                     let (mut switches, mut apply, retries) = windowing::live_apply::latest_apply(cmds);
+                    // The last in-range switch folded into the apply, if any:
+                    // it is carried when its feed ends up running (plan T12b
+                    // task C); the steps below decide how.
+                    let mut folded_switch: Option<(usize, u64)> = None;
                     if let Some((epoch, devices, _active)) = &apply {
                         // A switch sent after the apply targets the NEW list.
                         // The Recreate arm below `continue 'run`s (skipping the
                         // switch loop), so fold the last in-range switch into
                         // the apply's active feed here — otherwise a recreate
                         // drops it.
-                        if let Some((last, _seq)) =
-                            switches.iter().copied().filter(|(i, _)| *i < devices.len()).last()
-                        {
+                        folded_switch =
+                            switches.iter().copied().filter(|(i, _)| *i < devices.len()).last();
+                        if let Some((last, _seq)) = folded_switch {
                             apply = Some((*epoch, devices.clone(), Some(last)));
                         }
                         // Out-of-range switches target nothing in the new list.
@@ -1576,6 +1628,15 @@ pub(crate) fn spawn_capture_thread(
                                 if retries && !current.source.live {
                                     current.parked = use_mock_capture();
                                 }
+                                // A switch folded into the apply asked for this
+                                // feed and the running pipeline is already it:
+                                // the number lands now (plan T12b task C).
+                                if let Some((feed, seq)) = folded_switch {
+                                    if feed == i {
+                                        done_switch_seq =
+                                            carried_switch_seq(done_switch_seq, seq, SwitchOutcome::Switched);
+                                    }
+                                }
                             }
                             windowing::live_apply::CaptureApply::Recreate(i) => {
                                 // Start over from the top of 'run. The old
@@ -1588,6 +1649,13 @@ pub(crate) fn spawn_capture_thread(
                                 // under the same name.
                                 #[cfg(feature = "audio")]
                                 network_feed::sync_network_audio(None, &mut network_audio, &audio_pipeline);
+                                // A folded switch is carried when the source reopens
+                                // on the feed it asked for (plan T12b task C).
+                                if let Some((feed, seq)) = folded_switch {
+                                    if feed == i {
+                                        pending_switch = Some((feed, seq));
+                                    }
+                                }
                                 need_start = false;
                                 continue 'run;
                             }
@@ -1611,6 +1679,9 @@ pub(crate) fn spawn_capture_thread(
                     // actually attempted reports its seq on a rejection.
                     for (new_feed, seq) in switches {
                         let Some(device) = app_config.devices.get(new_feed) else {
+                            // Out of range: the switch targets nothing (T12b task C).
+                            done_switch_seq =
+                                carried_switch_seq(done_switch_seq, seq, SwitchOutcome::OutOfRange);
                             continue;
                         };
                         // Choosing the current source again does nothing, except
@@ -1618,6 +1689,10 @@ pub(crate) fn spawn_capture_thread(
                         // over, also when it was parked.
                         let restarts = !device.caps().local_device && !current.source.live;
                         if new_feed == current.feed && !restarts {
+                            // The picture is of the source the switch asked for
+                            // (plan T12b task C).
+                            done_switch_seq =
+                                carried_switch_seq(done_switch_seq, seq, SwitchOutcome::NoOp);
                             continue;
                         }
                         if let Err(rej) = switch_capture_for_feed(
@@ -1640,10 +1715,15 @@ pub(crate) fn spawn_capture_thread(
                                 new_feed, rej.reason, rej.active, rej.seq, rej.epoch
                             );
                             // The old source keeps playing, so the reason is
-                            // shown only briefly.
+                            // shown only briefly. The switch was not carried
+                            // out: its number does not land (plan T12b task C).
                             publish_capture_problem(&redraw_proxy_holder, Some(rej.reason));
                             problem_clear_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                         } else {
+                            // The source now running is the one the switch asked
+                            // for (plan T12b task C).
+                            done_switch_seq =
+                                carried_switch_seq(done_switch_seq, seq, SwitchOutcome::Switched);
                             // Another source chosen by hand starts the
                             // loose-cable counting over (plan T8c, row M).
                             return_history.clear();
@@ -1805,6 +1885,7 @@ pub(crate) fn spawn_capture_thread(
                             height,
                             y_plane,
                             uv_plane,
+                            switch_seq: done_switch_seq,
                         });
                         if dropped > 0 {
                             drop_counter.fetch_add(dropped, std::sync::atomic::Ordering::Relaxed);
@@ -2049,12 +2130,14 @@ mod tests {
             height: 2,
             y_plane: vec![1; 16],
             uv_plane: vec![],
+            switch_seq: 0,
         };
         let frame_b = windowing::IncomingFrame {
             width: 2,
             height: 2,
             y_plane: vec![2; 16],
             uv_plane: vec![],
+            switch_seq: 0,
         };
 
         // Channel empty: the first send lands, nothing dropped.
@@ -2095,6 +2178,37 @@ mod tests {
             Some(Duration::from_millis(100)),
             "a source that reports no frame immediately keeps the 100 ms sleep"
         );
+    }
+
+    // Plan T12b task C: the switch number the frames carry. A switch is
+    // carried out when the source now running (or starting) is the one it
+    // asked for; the number never goes down.
+
+    #[test]
+    fn carried_switch_seq_a_switched_switch_moves_the_number_up() {
+        assert_eq!(carried_switch_seq(0, 7, SwitchOutcome::Switched), 7);
+        assert_eq!(carried_switch_seq(7, 9, SwitchOutcome::Switched), 9);
+    }
+
+    #[test]
+    fn carried_switch_seq_picking_the_live_source_again_counts() {
+        assert_eq!(carried_switch_seq(3, 9, SwitchOutcome::NoOp), 9);
+    }
+
+    #[test]
+    fn carried_switch_seq_a_rejected_switch_keeps_the_old_number() {
+        assert_eq!(carried_switch_seq(7, 9, SwitchOutcome::Rejected), 7);
+    }
+
+    #[test]
+    fn carried_switch_seq_an_out_of_range_switch_keeps_the_old_number() {
+        assert_eq!(carried_switch_seq(7, 9, SwitchOutcome::OutOfRange), 7);
+    }
+
+    #[test]
+    fn carried_switch_seq_the_number_never_goes_down() {
+        assert_eq!(carried_switch_seq(9, 3, SwitchOutcome::Switched), 9);
+        assert_eq!(carried_switch_seq(9, 3, SwitchOutcome::NoOp), 9);
     }
 
     #[test]
@@ -2325,6 +2439,73 @@ mod tests {
             frame_rx.recv_timeout(Duration::from_secs(3)).is_ok(),
             "capture thread must produce frames after idle batch with Switch + ApplySources"
         );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let result = handle.join();
+        assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
+
+        env::remove_var("POUNCELOT_MOCK");
+    }
+
+    /// Receive frames until one carries at least `seq`, or give up after a
+    /// few seconds. The number only ever moves up, so a frame at or above
+    /// the target is the proof the switch was carried out.
+    fn recv_until_switch_seq(
+        frame_rx: &crossbeam::channel::Receiver<windowing::IncomingFrame>,
+        seq: u64,
+    ) -> windowing::IncomingFrame {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "no frame with switch_seq {seq} arrived within the deadline"
+            );
+            match frame_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(frame) if frame.switch_seq >= seq => return frame,
+                Ok(_) => {}
+                Err(crossbeam::channel::RecvTimeoutError::Disconnected) => {
+                    panic!("the capture thread disconnected before a frame with switch_seq {seq} arrived");
+                }
+                Err(crossbeam::channel::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// Plan T12b task C: frames carry the newest carried-out switch number.
+    /// A switch to another source moves it up; picking the source already
+    /// running again (the no-op) moves it up too; switching back moves it
+    /// up again.
+    #[test]
+    fn test_frames_carry_the_switch_number() {
+        env::set_var("POUNCELOT_MOCK", "1");
+
+        let devices = vec![
+            device_manager::ConfigDevice::with_defaults("Mock A", "/dev/v4l/by-id/mock-a"),
+            device_manager::ConfigDevice::with_defaults("Mock B", "/dev/v4l/by-id/mock-b"),
+        ];
+        let (handle, cmd_tx, frame_rx, shutdown) = spawn_mock_capture_thread(devices, 0);
+
+        // Drain what is in flight, then switch to feed 1: the frames from
+        // now on carry the switch's seq.
+        while frame_rx.try_recv().is_ok() {}
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::Switch { feed: 1, seq: 7 })
+            .unwrap();
+        recv_until_switch_seq(&frame_rx, 7);
+
+        // Pick the source already running again (feed 1, live mock session):
+        // a no-op, but the picture is of the source the switch asked for.
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::Switch { feed: 1, seq: 9 })
+            .unwrap();
+        recv_until_switch_seq(&frame_rx, 9);
+
+        // Switch back to feed 0: the number moves up again.
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::Switch { feed: 0, seq: 11 })
+            .unwrap();
+        recv_until_switch_seq(&frame_rx, 11);
 
         shutdown.store(true, Ordering::Relaxed);
         let result = handle.join();

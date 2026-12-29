@@ -4668,7 +4668,7 @@ fn source_notice_follows_first_picture_and_switches() {
         wm.sync_top_bar();
         wm.overlay.as_ref().is_some_and(|o| o.needs_repaint())
     };
-    let frame = || crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new() };
+    let frame = || crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new(), switch_seq: 0 };
     let mut wm = wm_with_devices(2);
     wm.overlay = Some(crate::overlay::Overlay::default());
     assert!(!repaint(&mut wm), "nothing before the first picture");
@@ -4701,7 +4701,7 @@ fn picture_stopped_is_cleared_by_the_next_picture() {
         wm.overlay.as_ref().expect("overlay").picture_is_stopped(),
         "the command marks the picture as stopped"
     );
-    let frame = crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new() };
+    let frame = crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new(), switch_seq: 0 };
     wm.handle_frame(frame);
     assert!(
         !wm.overlay.as_ref().expect("overlay").picture_is_stopped(),
