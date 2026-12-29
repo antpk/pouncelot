@@ -138,7 +138,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - `audio_enabled: false` on the source: silent, and no playback channel.
     - A VM without a sound device works as before.
     - In a native Linux build with a guest agent, check that the desktop shows no microphone in use when the VM connects.
-  - A real Windows machine over RDP (5.8, 5.9, 5.10, 5.12). Tried on 2026-12-29 with T11: the picture works, no sound. T11b announces the missing channel; not tried yet:
+  - A real Windows machine over RDP (5.8, 5.9, 5.10, 5.12). Tried on 2026-12-29 with T11: the picture works, no sound. T11b announces the missing channel. **On 2026-12-29 the owner heard sound from a real Windows 11 machine, and login works.** The checks below are still open.
     - It has sound at all. If it stays silent, start with `RUST_LOG=info` (Linux) or look in `pouncelot.log` (Windows, Mac) for the lines that begin with "RDP sound" and "RDP device channel": they say how far it got.
     - The first connection works with sound on. If the login breaks off only with sound on, switch `audio_enabled` off and report it.
     - A tone of known pitch, for example 440 Hz: right pitch, left and right the right way round, heard once.
@@ -244,14 +244,14 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 5.5 Convert mono and other rates to 48 kHz stereo; also used when a device cannot play 48 kHz. 180 lines. **Done 2026-12-29.**
 - 5.6 SPICE: collect the sound. Turn it on, keep the playback channel, connect the data signal by hand (the Rust library leaves it out). 200 lines. Check that spice-gtk does not also play it itself. **Done 2026-12-29.** spice-gtk could also open the microphone by itself (found by reading, not reproduced); that is blocked now.
 - 5.7 SPICE and Incus: connect it to the player. 80 lines. **Done 2026-12-29.** Tried on a real VM on 2026-12-29: the owner hears a Windows VM through SPICE/Incus. The detailed checks in 1.6 are still open.
-- 5.8 RDP: add `ironrdp-rdpsnd` 0.12, whose requirements match our pinned versions, uncompressed sound only. 200 lines. **Done 2026-12-29.**
-- 5.9 RDP: connect it to the player; silence on switch and reconnect. 100 lines. **Done 2026-12-29.** Not tried on a real Windows machine yet (1.6).
+- 5.8 RDP: add `ironrdp-rdpsnd` 0.12, whose requirements match our pinned versions, uncompressed sound only. 200 lines. **Done 2026-12-29.** Heard on a real Windows 11 machine on 2026-12-29 (login works too).
+- 5.9 RDP: connect it to the player; silence on switch and reconnect. 100 lines. **Done 2026-12-29.** Heard on a real Windows 11 machine on 2026-12-29; the checks in 1.6 are still open.
 - 5.10 One hour of sound from each kind: does the delay grow, does it click? Only then decide whether clock correction is needed.
   - SPICE, in made-up time (`sound_feed.rs` tests): a source whose clock is fast makes the delay grow until the ring is full (about 190 to 200 ms) and then loses the excess; a slow one keeps no delay and leaves short gaps. At 0.01 % difference that is 360 ms of drift per hour. Open until a real VM was listened to (1.6).
   - RDP: the same ring, and nothing differs. Pouncelot confirms every block at once, so Windows is never slowed down. Open until a real machine was listened to (1.6).
 - 5.11 A capture card that was missing when Pouncelot started, or whose sound was, gets its sound when it is plugged in, without a restart. Built in T9 before 5.1 (`plan-t9-sound-player.md`). **Done 2026-12-29.**
   - Decided by the owner on 2026-12-28: Pouncelot never opens the computer's default input for a card, because that can be a microphone. When a card's sound is not found, it stays silent, and one line in the log names the card and says how to set its sound by hand. Names set by hand (`audio_input_device`) that work today keep working. Someone who got a card's sound through the default input has to set the device once.
-- 5.12 RDP sound was silent on a real Windows 11 machine (owner, 2026-12-29; the picture works). Windows sends no sound unless the device redirection channel `rdpdr` is announced as well ([MS-RDPEA] Appendix A, note 1). The owner decided on 2026-12-29 to announce it with nothing shared: no drives, printers, ports, smart cards or clipboard, every device request is refused, and a test keeps it so. Only with sound on. A few log lines say how far the sound got. Built in T11b (`plan-t11b-rdp-sound-rdpdr.md`). **Done 2026-12-29**; not tried on a real Windows machine yet (1.6).
+- 5.12 RDP sound was silent on a real Windows 11 machine (owner, 2026-12-29; the picture works). Windows sends no sound unless the device redirection channel `rdpdr` is announced as well ([MS-RDPEA] Appendix A, note 1). The owner decided on 2026-12-29 to announce it with nothing shared: no drives, printers, ports, smart cards or clipboard, every device request is refused, and a test keeps it so. Only with sound on. A few log lines say how far the sound got. Built in T11b (`plan-t11b-rdp-sound-rdpdr.md`). **Done 2026-12-29**; heard on a real Windows 11 machine on 2026-12-29 (login works too).
 
 Not now: VNC sound (neither `vnc-rs` nor basic VNC carries it), microphones, surround sound.
 

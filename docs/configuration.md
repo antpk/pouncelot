@@ -53,6 +53,7 @@ Common fields:
 | `id` | string | none | Stable unique ID used as the password-store key; generated when a password is first saved |
 | `enabled` | bool | `true` | `false` hides the source from `F2`, number keys and cycling while keeping its settings |
 | `kvm` | object | none | Input forwarding settings (omitted = view-only) |
+| `auto_control` | bool | `false` | **Take control when I pick this source** in the settings; see [Taking control on a pick](#taking-control-on-a-pick). Applies without a restart |
 
 **Capture card (`by_id`, Linux only):**
 
@@ -117,7 +118,16 @@ Common fields:
 | `resolution` | object | `{ width: 1920, height: 1080 }` | Desktop size to ask for, `200`–`8192` each; the machine may choose another one |
 | `certificate` | string | none | `sha256:` and 64 hex digits. Written by **Trust this certificate** in **Settings > Sources**; without it nothing is sent to the machine |
 
-**Sound over RDP** (not tried on a real machine yet) is on unless `audio.enabled` or the source's `audio_enabled` is `false`, or `audio.per_device` turns it off. While it is on, Windows plays the machine's sound where you are watching and no longer on the machine's own speakers. With it off, nothing changes on the machine. Only sound is shared: no microphone, clipboard or drives, and it uses the same connection as the picture. Windows sends no sound unless its device redirection channel is announced too, so Pouncelot announces it with nothing shared: no drives, printers, ports or smart cards, and every request for a device is refused. A change needs a restart. If there is no sound, the log lines that begin with `RDP sound` and `RDP device channel` say how far it got (on Linux, start Pouncelot with `RUST_LOG=info`).
+**Sound over RDP** is on unless `audio.enabled` or the source's `audio_enabled` is `false`, or `audio.per_device` turns it off. While it is on, Windows plays the machine's sound where you are watching and no longer on the machine's own speakers. With it off, nothing changes on the machine. Only sound is shared: no microphone, clipboard or drives, and it uses the same connection as the picture. Windows sends no sound unless its device redirection channel is announced too, so Pouncelot announces it with nothing shared: no drives, printers, ports or smart cards, and every request for a device is refused. A change needs a restart. If there is no sound, the log lines that begin with `RDP sound` and `RDP device channel` say how far it got (on Linux, start Pouncelot with `RUST_LOG=info`).
+
+#### Taking control on a pick
+
+A source can be marked so that keyboard and mouse control starts by itself when you pick it. Switch it on with the keyboard-and-mouse button in the sources list (`F2`), with the `C` key on the selected row, or in the source's settings. Only sources that can be controlled have the button. The list changes only this one line of `config.yaml`.
+
+- A pick is a click on a row, `Enter`, the source's number key, or **open in new window**. Starting Pouncelot, `Tab` and `Shift+Tab`, and a source that comes back after a lost connection are not picks.
+- Control starts once the source's picture is there and it accepts input, within 15 seconds.
+- Any key, mouse button or wheel step before that cancels it (moving the pointer does not), and so does leaving the window, opening a list or the settings, or a question for a password.
+- When you end control, it stays off until you pick the source again.
 
 **`kvm` (per device):**
 
