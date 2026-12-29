@@ -139,3 +139,88 @@ fn dropping_the_capture_does_not_wait_for_a_silent_server() {
     drop(feed.capture);
     assert!(dropped.elapsed() < Duration::from_millis(300));
 }
+
+/// What this process has open: handles on Windows, else files; and threads.
+fn open_things() -> usize {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let mut count = 0;
+        // SAFETY: the handle of the own process is always valid, and
+        // `count` lives until the call returns. A thread is a handle too.
+        let done = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+        assert_ne!(done, 0, "the handles are counted");
+        count as usize
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let entries = |dir| std::fs::read_dir(dir).expect("a folder of /proc").count();
+        entries("/proc/self/fd") + entries("/proc/self/task")
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
+}
+
+/// Opens the VM and ends it `rounds` times after `use_it`; what is open
+/// afterwards must not have grown with the rounds.
+fn assert_nothing_stays_open(fake: &FakeIncus, rounds: usize, use_it: impl Fn(&mut TestFeed)) {
+    let round = || {
+        let mut feed = start(fake);
+        use_it(&mut feed);
+        drop(feed);
+        assert!(incus_client::bridge::wait_for_ends(DEADLINE), "the bridge ends");
+    };
+    // The first rounds also load what stays for the whole process.
+    (0..3).for_each(|_| round());
+    let before = open_things();
+    (0..rounds).for_each(|_| round());
+    // Threads and sockets end in the background, so this may need a moment.
+    let deadline = Instant::now() + DEADLINE;
+    while open_things() > before + rounds / 2 {
+        assert!(
+            Instant::now() < deadline,
+            "{before} open before {rounds} rounds, {} after",
+            open_things()
+        );
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Case C3 with a console that ends the SPICE session while it starts: the
+/// fake server sends the greeting of SPICE back, which is no answer.
+#[test]
+fn sources_that_end_early_leave_nothing_open() {
+    let fake = FakeIncus::start();
+    fake.set_vms(vec![vm("vm1", 103)]);
+    assert_nothing_stays_open(&fake, 20, |feed| {
+        wait_end_of_stream(&mut feed.capture, "the Incus source");
+        assert!(matches!(feed.end_action(), DriverFeedAction::Retry(_)));
+    });
+}
+
+/// Cases C1 and C3 against a real SPICE server on this port of the own
+/// computer: every round shows a picture, and nothing stays open.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs a SPICE server; its port goes in POUNCELOT_TEST_SPICE_PORT"]
+fn a_real_screen_over_ready_sockets() {
+    let port = std::env::var("POUNCELOT_TEST_SPICE_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .expect("POUNCELOT_TEST_SPICE_PORT is a port");
+    let fake = FakeIncus::start();
+    fake.set_vms(vec![vm("vm1", 103)]);
+    fake.set_data(fake_incus::DataMode::Tcp(port));
+    assert_nothing_stays_open(&fake, 40, |feed| {
+        let deadline = Instant::now() + 2 * DEADLINE;
+        loop {
+            match core_pipeline::capture_and_split_planes(&mut feed.capture) {
+                Ok(CaptureOutcome::Frame(..)) => break,
+                Ok(CaptureOutcome::NoFrameYet) => {}
+                Ok(CaptureOutcome::EndOfStream) => panic!("ended: {:?}", feed.end_action()),
+                Err(error) => panic!("capture failed: {error}"),
+            }
+            assert!(Instant::now() < deadline, "no picture");
+        }
+    });
+}

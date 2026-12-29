@@ -1,7 +1,7 @@
 //! SPICE as a [`SourceDriver`]: straight to a server, or to the console of
 //! an Incus VM.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -285,10 +285,10 @@ pub(crate) fn start_incus(
         let bridge = Bridge::open(&dir, found, &project, &instance)?;
         Ok(Box::new(bridge))
     };
-    let start_screen = move |socket: &Path| -> Box<dyn Screen> {
+    let start_screen = move |endpoint: Endpoint| -> Box<dyn Screen> {
         let target = SpiceTarget {
             host,
-            endpoint: Endpoint::Unix(socket.to_path_buf()),
+            endpoint,
             password: None,
             ca_file: None,
             max_fps,
