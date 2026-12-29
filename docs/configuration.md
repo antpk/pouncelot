@@ -157,6 +157,7 @@ Common fields:
 | `cursor_dot_in_kvm` | bool | `true` | Show the dot while controlling a target |
 | `kvm_gesture` | enum | `hold_right_ctrl` | `hold_right_ctrl`, `hold_mouse_buttons`, `triple_right_ctrl` |
 | `kvm_hold_seconds` | float | `1.0` | `0.3`–`5.0` seconds for hold-to-control and hold `Esc`/`Q` to quit |
+| `kvm_lost_timeout_seconds` | float | `5.0` | `0.0`–`60.0` seconds to wait for a source that went missing. Control comes back only if the source returns in this time; `0` = no waiting, control goes off at once and does not come back |
 | `numeric_keys` | object | `enabled: true` | `mapping` defaults to `"0"`→`0` .. `"9"`→`9` |
 | `cycling` | object | `enabled: true` | `next_key: "Tab"`, `prev_key: "Shift+Tab"` |
 | `edge_detection` | object | `enabled: true` | `sensitivity: 20`, `edges: [top, bottom, left, right]`, `trigger_action: "sidebar"`. Only `sensitivity` has an effect |

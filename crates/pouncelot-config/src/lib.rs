@@ -991,10 +991,24 @@ pub struct InputConfig {
         skip_serializing_if = "is_default_kvm_hold_seconds"
     )]
     pub kvm_hold_seconds: f64,
+    /// Seconds control waits for a source that went missing before it gives up
+    /// on it, within [`KVM_LOST_TIMEOUT_RANGE`]. `0` means no waiting: control
+    /// goes off at once and does not come back. Defaults to 5.0; config
+    /// changes need an app restart. Skipped while default so older versions —
+    /// which refuse unknown fields — never see it.
+    #[serde(
+        default = "default_kvm_lost_timeout_seconds",
+        skip_serializing_if = "is_default_kvm_lost_timeout_seconds"
+    )]
+    pub kvm_lost_timeout_seconds: f64,
 }
 
 /// Accepted range of [`InputConfig::kvm_hold_seconds`], in seconds.
 pub const KVM_HOLD_SECONDS_RANGE: std::ops::RangeInclusive<f64> = 0.3..=5.0;
+
+/// Accepted range of [`InputConfig::kvm_lost_timeout_seconds`], in seconds.
+/// `0` is allowed and means "do not wait".
+pub const KVM_LOST_TIMEOUT_RANGE: std::ops::RangeInclusive<f64> = 0.0..=60.0;
 
 fn default_feed_menu_key() -> String { "F2".to_string() }
 
@@ -1017,6 +1031,10 @@ fn default_kvm_hold_seconds() -> f64 { 1.0 }
 fn is_default_kvm_gesture(g: &KvmGesture) -> bool { *g == KvmGesture::default() }
 
 fn is_default_kvm_hold_seconds(v: &f64) -> bool { *v == default_kvm_hold_seconds() }
+
+fn default_kvm_lost_timeout_seconds() -> f64 { 5.0 }
+
+fn is_default_kvm_lost_timeout_seconds(v: &f64) -> bool { *v == default_kvm_lost_timeout_seconds() }
 
 impl InputConfig {
     /// The six hotkey bindings as (field path, configured string).
@@ -1098,6 +1116,7 @@ impl Default for InputConfig {
             cursor_dot_in_kvm: default_cursor_dot(),
             kvm_gesture: default_kvm_gesture(),
             kvm_hold_seconds: default_kvm_hold_seconds(),
+            kvm_lost_timeout_seconds: default_kvm_lost_timeout_seconds(),
         }
     }
 }
@@ -1742,6 +1761,13 @@ impl AppConfig {
             });
         }
 
+        if !KVM_LOST_TIMEOUT_RANGE.contains(&self.input.kvm_lost_timeout_seconds) {
+            errors.push(FieldError {
+                path: "input.kvm_lost_timeout_seconds".to_string(),
+                message: "the wait for a lost source must be between 0 and 60 seconds".to_string(),
+            });
+        }
+
         if self.window.width == 0 {
             errors.push(FieldError {
                 path: "window.width".to_string(),
@@ -2051,6 +2077,49 @@ mod tests {
         assert!(!rejected(0.3));
         assert!(!rejected(5.0));
         assert!(!rejected(1.0));
+    }
+
+    // The waiting time for a lost source defaults to 5 s. Like the other new
+    // keys it is skipped while default (older versions refuse unknown fields),
+    // an old file without it still loads, and another value round-trips.
+    #[test]
+    fn input_config_kvm_lost_timeout_skips_default_and_round_trips() {
+        assert_eq!(InputConfig::default().kvm_lost_timeout_seconds, 5.0);
+
+        // An old file that does not know the field.
+        let old: InputConfig = serde_yaml_ng::from_str("kvm_hold_seconds: 2.0\n").unwrap();
+        assert_eq!(old.kvm_lost_timeout_seconds, 5.0);
+        assert_eq!(old.kvm_hold_seconds, 2.0);
+
+        let default_yaml = serde_yaml_ng::to_string(&InputConfig::default()).unwrap();
+        assert!(!default_yaml.contains("kvm_lost_timeout_seconds"));
+
+        let mut custom = InputConfig::default();
+        custom.kvm_lost_timeout_seconds = 12.5;
+        let yaml = serde_yaml_ng::to_string(&custom).unwrap();
+        assert!(yaml.contains("kvm_lost_timeout_seconds: 12.5"));
+        let back: InputConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(back, custom);
+    }
+
+    // The waiting time is validated against KVM_LOST_TIMEOUT_RANGE; 0 (never
+    // come back) and NaN are meaningful and an error respectively.
+    #[test]
+    fn input_config_kvm_lost_timeout_validation() {
+        let rejected = |v: f64| {
+            let mut config = AppConfig::default();
+            config.input.kvm_lost_timeout_seconds = v;
+            config
+                .validate_all()
+                .iter()
+                .any(|e| e.path == "input.kvm_lost_timeout_seconds")
+        };
+        assert!(!rejected(0.0));
+        assert!(!rejected(5.0));
+        assert!(!rejected(60.0));
+        assert!(rejected(-0.5));
+        assert!(rejected(60.5));
+        assert!(rejected(f64::NAN));
     }
 
     #[test]
