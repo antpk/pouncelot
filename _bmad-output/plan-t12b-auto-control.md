@@ -49,6 +49,21 @@ context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-
 | Toggle in list | other settings, comments, another window | only that one line of `config.yaml` changes; applies without restart |
 | Toggle cannot be saved | read-only file, unusual layout | mark goes back, a notice says it was not saved |
 
+
+Added by the owner on 2026-12-29 (items 6.7 and 6.8):
+
+| Scenario | Input / State | Expected |
+|---|---|---|
+| 6.7 Countdown ends | network source or card, attempt starts | "Connecting…", never "in 1s" during the attempt |
+| 6.7 Attempt fails | retry wait follows | the countdown returns for the new wait |
+| 6.7 Clear message | wrong password and the like | stays visible, not hidden by "Connecting…" |
+| 6.7 Control after a loss | T12's 5 s rule | unchanged |
+| 6.8 Click outside an open list | left, right or middle | list closes; press and release are used up: not sent, no drag, no hold |
+| 6.8 Click on the bar | list open | its button acts at once; the opener closes the list, the other switches |
+| 6.8 Inside the panel without a row, drag out, wheel | list open | list stays |
+| 6.8 Settings and questions | click outside | unchanged |
+| 6.8 with 6.6 | list closed by a click outside | not a pick: control does not start |
+
 </frozen-after-approval>
 
 ## Code Map
@@ -77,6 +92,8 @@ Each task: failing test first, then code.
 - [ ] G. `new_window.rs`, `cli_commands.rs`/`window_start.rs`, `config_save.rs` -- `--picked`; dropped on restart.
 - [ ] H. `source_editor.rs`, snapshot tests -- switch "Take control when I pick this source".
 - [ ] I. `README.md`, `docs/configuration.md`.
+- [ ] J. `capture_loop.rs` and drivers -- item 6.7, own commit.
+- [ ] K. `feed_menu.rs`, `window.rs` -- item 6.8, own commit.
 
 **Acceptance Criteria:**
 - WHEN the user picks a marked, controllable source, the system shall turn control on only after a live picture of that source arrived and it accepts input, within 15 s.
