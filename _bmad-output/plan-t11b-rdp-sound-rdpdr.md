@@ -3,14 +3,15 @@ title: 'T11b: RDP sound needs the device channel'
 type: bugfix
 ticket: ''
 created: '2026-12-29'
-status: in-progress
+status: built
 baseline_revision: '5f3540f'
 route: full
 route_source: pinned
 risk: medium
-review: thorough
+review: none
 review_source: pinned
 lenses_ran: []
+followup_review_recommended: false
 review_loop_iteration: 0
 context:
   - '_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md'
@@ -107,6 +108,16 @@ FreeRDP at 6484471, IronRDP at a0d1161, Microsoft Open Specifications as publish
 - Investigation and plan by the thread itself; the protocol points were to be checked there anyway.
 - Plan approved by the brief from the planning thread, which carries the owner's decision; no open questions.
 - A1 (this commit): `DeviceChannel` in `crates/rdp_client/src/devices.rs` answers the start of the channel (P1 announce reply + client name, P2 general capability set only, P3 empty device list, P4 silence for everything else, P7 repeatable) with hand-written byte tests; declared in `lib.rs` behind `#[allow(dead_code)]` for task B. Minor-version clamp: the announce reply and the capability response both carry `min(13, server minor)`, defaulting to 13 before any announce, so a capability request that arrives first is answered with the version this client implements. The client id is always echoed (the plan's choice), not re-randomised for old servers. A2's refusal arms go on the same `(component, packet id)` match.
+
+## Auto Run Result
+
+Status: built
+
+- Summary: task A1 only. The static `rdpdr` channel `DeviceChannel` now answers the start of the channel byte for byte from MS-RDPEFS 2.2: the server announce is answered with the announce reply (version 1, minor clamped to 13, the server's client id echoed) and the client name; a capability request with any sets is answered with the general capability set only (44 bytes, version 2); the client ID confirm is answered with an empty device list; every other packet and component gets no reply, and short or cut messages get no reply and no panic. Task B wires the channel in; task A2 adds the device I/O refusals on the same `(component, packet id)` match.
+- Files changed: `crates/rdp_client/src/devices.rs` (new, the channel and its hand-written byte tests); `crates/rdp_client/src/lib.rs` (declare `mod devices;` behind `#[allow(dead_code)]`); this plan file (A1 ticked, notes and result).
+- Review: none, no lenses launched (route `none`).
+- Verification: `podman run ... pouncelot-build-t8 cargo test -p rdp_client -- --test-threads=1` — 36 lib tests passed, 0 failed, including the 7 new `devices::tests` (P1, P1 clamp, P2, P3, P4, P6 start, P7); tests were written first and seen red against a stub before the implementation. `cargo clippy -p rdp_client --all-targets` in the same image: no findings on the new file. `rustfmt` applied to the new file only.
+- Residual risks: tasks A2, B, C and D of this plan are not done (A2: refusals and broken input, P5 and the rest of P6; B: wiring in `driver.rs`; C: log lines; D: docs). The channel is declared but not attached to any connection yet, so nothing changes for users until task B. The capability response carries the server's minor version clamped to 13, defaulting to 13 when a capability request arrives before any announce; a server that demands a different minor would notice only in later tasks' tests.
 
 ## Plan Change Log
 
