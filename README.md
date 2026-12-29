@@ -11,7 +11,7 @@ Pouncelot — say "pounce a lot" — shows your other computers in one window an
 | VNC (also a Mac's Screen Sharing) | yes | yes | yes |
 | GameStream (streaming from a PC that runs Sunshine) | yes | yes, sound not tested | yes |
 | SPICE virtual machines | yes | not tested | yes |
-| Incus virtual machines | yes | no | yes |
+| Incus virtual machines | yes | not tested | yes |
 | Windows machines over Remote Desktop (RDP) | yes | not tested | not tested |
 | Capture cards and webcams | yes | no | no |
 
@@ -67,7 +67,7 @@ The downloads are not signed, so Windows and macOS warn the first time:
 
 SPICE and Incus virtual machines have sound too; it has been heard once, from a Windows VM. For sound over RDP, Pouncelot also announces Windows' device redirection channel, with nothing shared on it.
 
-So far, capture cards work only on Linux, Incus does not work on Windows, and SPICE is not tested there.
+So far, capture cards work only on Linux, and SPICE and Incus are not tested on a real Windows computer.
 
 If something goes wrong, `pouncelot.log` helps. Each start replaces it, so copy it before you open Pouncelot again. It is in `%LOCALAPPDATA%\Pouncelot` on Windows and in `~/Library/Application Support/pouncelot` on macOS.
 

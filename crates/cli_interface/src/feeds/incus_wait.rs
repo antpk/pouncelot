@@ -51,10 +51,16 @@ pub fn after_open_failed(error: &ApiError, ours: bool) -> Next {
         | ApiError::Refused
         | ApiError::NotFound
         | ApiError::Protocol
-        | ApiError::LocalSocket
-        | ApiError::Unsupported => Next::End(error_action(error)),
+        | ApiError::LocalSocket => Next::End(error_action(error)),
     }
 }
+
+/// No local socket, or on Windows no pair of them that is only ours.
+const REASON_LOCAL_SOCKET: &str = if cfg!(windows) {
+    "Windows gave no private connection inside this computer, trying again"
+} else {
+    "a local socket could not be made"
+};
 
 /// The park or retry for an Incus error.
 pub fn error_action(error: &ApiError) -> DriverFeedAction {
@@ -65,8 +71,7 @@ pub fn error_action(error: &ApiError) -> DriverFeedAction {
     match error {
         ApiError::Unreachable => Retry(NetworkFeedStatus::HostUnreachable),
         ApiError::Protocol => Retry(failed(REASON_PROTOCOL)),
-        ApiError::LocalSocket => Retry(failed("a local socket could not be made")),
-        ApiError::Unsupported => Park(failed("Incus VMs do not work on this system yet")),
+        ApiError::LocalSocket => Retry(failed(REASON_LOCAL_SOCKET)),
         ApiError::Certificate => Park(NetworkFeedStatus::CertificateNotTrusted),
         ApiError::Refused => Park(NetworkFeedStatus::IncusRefused),
         ApiError::NotFound => Park(NetworkFeedStatus::VmNotFound),
@@ -136,12 +141,11 @@ mod tests {
     }
 
     /// The errors that are a plain park or retry, with their action.
-    fn plain_errors() -> [(ApiError, DriverFeedAction); 8] {
+    fn plain_errors() -> [(ApiError, DriverFeedAction); 7] {
         [
             (ApiError::Unreachable, Retry(Status::HostUnreachable)),
             (ApiError::Protocol, Retry(failed(REASON_PROTOCOL))),
-            (ApiError::LocalSocket, Retry(failed("a local socket could not be made"))),
-            (ApiError::Unsupported, Park(failed("Incus VMs do not work on this system yet"))),
+            (ApiError::LocalSocket, Retry(failed(REASON_LOCAL_SOCKET))),
             (ApiError::Certificate, Park(Status::CertificateNotTrusted)),
             (ApiError::Refused, Park(Status::IncusRefused)),
             (ApiError::NotFound, Park(Status::VmNotFound)),

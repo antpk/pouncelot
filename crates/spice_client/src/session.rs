@@ -32,7 +32,7 @@ use crate::playback_signals::connect_playback;
 use crate::playback_sound::{PlaybackSound, SoundSink};
 use crate::screen::{Frame, Screen};
 use crate::surface::{set_pointer_shape, with_primary};
-use crate::target::{Endpoint, SpiceError, SpiceTarget};
+use crate::target::{Endpoint, SocketSource, SpiceError, SpiceTarget};
 
 /// The call the session ends with, once, on the `spice-glib` thread.
 type OnEnd = Box<dyn FnOnce(SpiceError) + Send>;
@@ -114,6 +114,13 @@ struct Inner {
     tls: bool,
     /// The session runs on a local Unix socket (plan task 3).
     local: bool,
+    /// The ready sockets of [`Endpoint::Sockets`] (task B4); `None`
+    /// otherwise. Each channel gets its socket through the open-fd
+    /// signal, at most one per channel.
+    sockets: Option<SocketSource>,
+    /// The channels that asked for a ready socket and got none (task B4).
+    /// Nothing runs for them, so the teardown does not wait for them.
+    refused: RefCell<Vec<Channel>>,
     limits: Limits,
     closed: Cell<bool>,
     main_open: Cell<bool>,
@@ -211,9 +218,19 @@ fn start_session(
 ) {
     let host = target.host.clone();
     let session = Session::new();
-    let local = matches!(target.endpoint, Endpoint::Unix(_));
+    let local = matches!(target.endpoint, Endpoint::Unix(_) | Endpoint::Sockets(_));
     let tls = target.tls_port().is_some();
+    let sockets = match &target.endpoint {
+        Endpoint::Sockets(source) => Some(source.clone()),
+        _ => None,
+    };
     match &target.endpoint {
+        Endpoint::Sockets(_) => {
+            // Ready sockets carry every channel; only the empty proxy
+            // is set, so the environment's SPICE_PROXY is not applied
+            // (task B4).
+            session.set_proxy(Some(""));
+        }
         Endpoint::Unix(path) => {
             // A local socket carries every channel: no host, port, TLS
             // port or secure channels, and an empty proxy so the
@@ -267,6 +284,8 @@ fn start_session(
         password_given,
         tls,
         local,
+        sockets,
+        refused: RefCell::new(Vec::new()),
         limits,
         closed: Cell::new(false),
         main_open: Cell::new(false),
@@ -303,11 +322,83 @@ fn start_session(
     });
 
     arm_timer(&inner, limits.main, "no answer from a SPICE server");
-    if !inner.session.connect() {
+    // Ready sockets: the library asks for each channel's socket through
+    // the open-fd signal, and the session starts with `-1`; everything
+    // else connects the way it did.
+    let started = if inner.sockets.is_some() {
+        inner.session.open_fd(-1)
+    } else {
+        inner.session.connect()
+    };
+    if !started {
         end(
             &inner,
             SpiceError::Protocol("the SPICE session could not start".to_string()),
         );
+    }
+}
+
+/// Answers one channel's open-fd request with a ready socket (task B4).
+///
+/// `tls` says the server asked for encryption and `used` says this
+/// channel already got its one socket. Every other answer than a socket
+/// ends the session, and the teardown then does not wait for the channel.
+fn give_socket(inner: &Rc<Inner>, channel: &Channel, tls: bool, used: &Cell<bool>) {
+    let refusal = if inner.closed.get() {
+        // The end is on its way already.
+        "the session has ended"
+    } else if tls {
+        "the server requires encryption, which this connection cannot carry"
+    } else if used.replace(true) {
+        "a channel wanted a second connection"
+    } else {
+        match inner.sockets.as_ref().and_then(SocketSource::take) {
+            None => "no local connection was ready",
+            Some(stream) => {
+                if hand_over(channel, stream) {
+                    return;
+                }
+                "the local connection was not accepted"
+            }
+        }
+    };
+    inner.refused.borrow_mut().push(channel.clone());
+    end(inner, SpiceError::Protocol(refusal.to_string()));
+}
+
+/// Hands one connected socket to the channel and answers whether the
+/// library took it. When it did, the library closes the socket, so the
+/// stream gives up its claim on it; when it did not, dropping the
+/// stream closes the socket once (task B4, case C4).
+fn hand_over(channel: &Channel, stream: std::net::TcpStream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let number = stream.as_raw_fd();
+        if ChannelExt::open_fd(channel, number) {
+            // The library owns the socket now.
+            let _ = stream.into_raw_fd();
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawSocket, IntoRawSocket};
+        let number = match i32::try_from(stream.as_raw_socket()) {
+            Ok(number) => number,
+            // The number does not fit the library's `int`: the socket
+            // is closed once, by the drop below (case C4).
+            Err(_) => return false,
+        };
+        if ChannelExt::open_fd(channel, number) {
+            // The library owns the socket now.
+            let _ = stream.into_raw_socket();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -365,6 +456,20 @@ fn new_channel(inner: &Rc<Inner>, channel: &Channel) {
             channel_event(&inner, channel, event);
         }
     });
+    if inner.sockets.is_some() {
+        // Ready sockets (task B4): the handler below answers the
+        // channel's open-fd request. It is connected before the channel
+        // connects, so it is ready when the session's start asks for
+        // the main channel's socket; `used` belongs to this channel and
+        // stops a second request from taking another socket.
+        let socket_weak = Rc::downgrade(inner);
+        let used = Cell::new(false);
+        ChannelExt::connect_open_fd(channel, move |channel, tls| {
+            if let Some(inner) = socket_weak.upgrade() {
+                give_socket(&inner, channel, tls != 0, &used);
+            }
+        });
+    }
     if !channel.is::<MainChannel>() {
         // The session connects the main channel itself.
         if channel.is::<InputsChannel>() {
@@ -1209,9 +1314,35 @@ fn close(id: u64, done: mpsc::Sender<()>) {
     glib::spawn_future_local(async move {
         let _ = glib::future_with_timeout(Duration::from_millis(200), channel.flush_future())
             .await;
+        if inner.sockets.is_some() {
+            finish_sending(channel.upcast_ref()).await;
+        }
         step(id);
         drop(done);
     });
+}
+
+/// How long the other end of a ready socket gets to read the last input. It
+/// takes a few milliseconds; if it ever takes this long, the drop of the
+/// handle returns before the end, which goes on by itself.
+const LAST_INPUT_WAIT: Duration = Duration::from_millis(300);
+
+/// Ends only the sending on the channel's ready socket and waits until the
+/// other end has read everything and closes. Windows resets a TCP connection
+/// that is closed with unread bytes, and the other end then loses what it
+/// has not read yet: the releases of the held keys.
+async fn finish_sending(channel: &Channel) {
+    let Some(socket) = ChannelExt::socket(channel) else {
+        return;
+    };
+    if socket.shutdown(false, true).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + LAST_INPUT_WAIT;
+    // The library lets go of the socket when the other end has closed.
+    while ChannelExt::socket(channel).is_some() && Instant::now() < deadline {
+        glib::timeout_future(Duration::from_millis(5)).await;
+    }
 }
 
 /// Mark the session closed and stop its timers. `false` when it was closed
@@ -1258,7 +1389,8 @@ fn step(id: u64) {
             let _ = socket.shutdown(true, true);
         }
         ChannelExt::disconnect(channel, ChannelEvent::Closed);
-        if inner.event_seen.get() {
+        // A channel without a socket answers with an event every time.
+        if inner.event_seen.get() && !inner.refused.borrow().contains(channel) {
             unfinished = true;
         }
     }
@@ -1267,6 +1399,7 @@ fn step(id: u64) {
         return;
     }
     inner.channels.borrow_mut().clear();
+    inner.refused.borrow_mut().clear();
     inner.session.disconnect();
     SESSIONS.with(|sessions| sessions.borrow_mut().remove(&id));
 }
@@ -1277,8 +1410,9 @@ mod tests {
     use crate::playback_sound::SoundEvent;
     use crate::surface::Surface;
     use spice_client_glib::RecordChannel;
-    use std::io::Read;
-    use std::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -1760,6 +1894,298 @@ mod tests {
         drop(accept);
     }
 
+    /// A target on the ready sockets of `source` (task B4).
+    fn sockets_target(source: SocketSource) -> SpiceTarget {
+        SpiceTarget {
+            host: "127.0.0.1".to_string(),
+            endpoint: Endpoint::Sockets(source),
+            password: None,
+            ca_file: None,
+            max_fps: 30,
+        }
+    }
+
+    /// A source that connects to 127.0.0.1:`port` for every socket and
+    /// counts how often it was asked (task B4).
+    fn counting_source(port: u16, count: Arc<AtomicUsize>) -> SocketSource {
+        SocketSource::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            TcpStream::connect(("127.0.0.1", port)).ok()
+        })
+    }
+
+    /// Opens a session on ready sockets; `on_end` reports the end.
+    fn open_sockets(
+        source: SocketSource,
+        on_end: impl FnOnce(SpiceError) + Send + 'static,
+    ) -> SessionHandle {
+        open(
+            sockets_target(source),
+            None,
+            Limits::default(),
+            None,
+            None,
+            |_frame| {},
+            || {},
+            on_end,
+        )
+        .expect("the session opens")
+    }
+
+    /// A ready socket whose other end closes at once (task B4): the
+    /// session ends once with a protocol error, the source was asked
+    /// once, and the entry goes.
+    #[test]
+    fn a_ready_socket_that_closes_at_once_ends_the_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+        });
+        let count = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let handle = open_sockets(
+            counting_source(port, Arc::clone(&count)),
+            move |error| {
+                let _ = tx.send(error);
+            },
+        );
+        let id = handle.id;
+        let error = rx.recv_timeout(WAIT).expect("the session ended by itself");
+        assert!(matches!(error, SpiceError::Protocol(_)), "got {error:?}");
+        // Exactly once: nothing more arrives within half a second.
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the session ended twice"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 1, "the source was asked again");
+        assert!(
+            eventually(|| entry_gone(id), WAIT),
+            "the entry stayed in the session map"
+        );
+        drop(handle);
+        drop(server);
+    }
+
+    /// A source that gives no socket ends the session with the message
+    /// (task B4); the source was asked once.
+    #[test]
+    fn a_ready_source_with_no_socket_ends_the_session() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        let source = SocketSource::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        let (tx, rx) = mpsc::channel();
+        let handle = open_sockets(source, move |error| {
+            let _ = tx.send(error);
+        });
+        let id = handle.id;
+        let error = rx.recv_timeout(WAIT).expect("the session ended by itself");
+        assert_eq!(
+            error,
+            SpiceError::Protocol("no local connection was ready".to_string()),
+            "got {error:?}"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(
+            eventually(|| entry_gone(id), WAIT),
+            "the entry stayed in the session map"
+        );
+        drop(handle);
+    }
+
+    /// A fake SPICE server that answers the link message with
+    /// NEED_SECURED (task B4): it reads the 16 bytes of the link header,
+    /// then the number of bytes its last u32 (little endian) names, then
+    /// replies `REDQ`, 2, 2, 178, 5 and 174 zero bytes. The library then
+    /// asks for a TLS socket; the session ends once with a protocol
+    /// error, the source was asked once, and the server's side reads its
+    /// end after the session has ended: the socket was closed once.
+    #[test]
+    fn a_server_that_needs_encryption_ends_the_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let (ends_tx, ends_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut header = [0u8; 16];
+            stream.read_exact(&mut header).expect("the link header");
+            let size =
+                u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize;
+            let mut message = vec![0u8; size];
+            stream.read_exact(&mut message).expect("the link message");
+            let mut reply = b"REDQ".to_vec();
+            for value in [2u32, 2, 178, 5] {
+                reply.extend_from_slice(&value.to_le_bytes());
+            }
+            reply.extend(std::iter::repeat_n(0u8, 174));
+            stream.write_all(&reply).expect("the reply");
+            // After the session ends the server's side reads its end.
+            let mut buffer = [0u8; 64];
+            while stream.read(&mut buffer).is_ok_and(|n| n > 0) {}
+            let _ = ends_tx.send(());
+        });
+        let count = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let handle = open_sockets(
+            counting_source(port, Arc::clone(&count)),
+            move |error| {
+                let _ = tx.send(error);
+            },
+        );
+        let id = handle.id;
+        let error = rx.recv_timeout(WAIT).expect("the session ended by itself");
+        assert_eq!(
+            error,
+            SpiceError::Protocol(
+                "the server requires encryption, which this connection cannot carry".to_string()
+            )
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 1, "the source was asked again");
+        ends_rx.recv_timeout(WAIT).expect("the server read its end");
+        assert!(
+            eventually(|| entry_gone(id), WAIT),
+            "the entry stayed in the session map"
+        );
+        drop(handle);
+        drop(server);
+    }
+
+    /// `finish_sending` ends only the sending: the server reads the end, can
+    /// still write, and closes; then the library has let go of the socket.
+    #[test]
+    fn the_sending_ends_before_the_ready_socket_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let (linked_tx, linked) = mpsc::channel();
+        let (open_tx, still_open) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut header = [0u8; 16];
+            stream.read_exact(&mut header).expect("the link header");
+            let _ = linked_tx.send(());
+            let mut rest = Vec::new();
+            let ended = stream.read_to_end(&mut rest).is_ok();
+            // A closed connection answers the first byte with a reset, so
+            // the second one fails.
+            let first = stream.write_all(&[0]).is_ok();
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = open_tx.send(ended && first && stream.write_all(&[0]).is_ok());
+        });
+        let source = counting_source(port, Arc::new(AtomicUsize::new(0)));
+        let handle = open_sockets(source, |_error| {});
+        let id = handle.id;
+        linked.recv_timeout(WAIT).expect("the link message");
+        let (gone_tx, gone) = mpsc::channel();
+        on_thread(move || {
+            let inner = SESSIONS.with(|sessions| sessions.borrow().get(&id).cloned());
+            let inner = inner.expect("the session runs");
+            // As in `close`: the end that follows is ours.
+            mark_closed(&inner);
+            let channel = inner.channels.borrow()[0].clone();
+            glib::spawn_future_local(async move {
+                let had_one = ChannelExt::socket(&channel).is_some();
+                finish_sending(&channel).await;
+                let _ = gone_tx.send(had_one && ChannelExt::socket(&channel).is_none());
+                step(id);
+            });
+        });
+        assert!(still_open.recv_timeout(WAIT).expect("the server reads the end"));
+        assert!(gone.recv_timeout(WAIT).expect("the wait ends"), "the socket was still there");
+        assert!(eventually(|| entry_gone(id), WAIT), "the entry stayed");
+        server.join().expect("the server");
+        drop(handle);
+    }
+
+    /// Case C5 and C8: a channel that asks for a second socket, and one that
+    /// asks after the session has ended, get none; no socket is even taken,
+    /// and the teardown does not wait for them.
+    #[test]
+    fn a_second_or_late_request_gets_no_socket() {
+        // (the channel has had its socket, the session has ended, the error)
+        let second = "a channel wanted a second connection";
+        for (used, closed, error) in [(true, false, Some(second)), (false, true, None)] {
+            let (taken, refused, ended) = on_thread(move || {
+                let (inner, _frames) = test_inner(30);
+                let mut inner = Rc::try_unwrap(inner).ok().expect("the only owner");
+                let taken = Arc::new(AtomicUsize::new(0));
+                let count = Arc::clone(&taken);
+                inner.sockets = Some(SocketSource::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    None
+                }));
+                inner.closed.set(closed);
+                let keep = Arc::new(Mutex::new(None));
+                let kept = Arc::clone(&keep);
+                *inner.on_end.borrow_mut() = Some(Box::new(move |error| {
+                    *kept.lock().expect("the error") = Some(error);
+                }));
+                let inner = Rc::new(inner);
+                let channel = Channel::new(&inner.session, 1, 0);
+                give_socket(&inner, &channel, false, &Cell::new(used));
+                let refused = inner.refused.borrow().contains(&channel);
+                let ended = keep.lock().expect("the error").take();
+                // As in the teardown: no channel outlives the session.
+                inner.refused.borrow_mut().clear();
+                drop(channel);
+                inner.session.disconnect();
+                (taken.load(Ordering::Relaxed), refused, ended)
+            });
+            assert_eq!(taken, 0, "used {used}, closed {closed}");
+            assert!(refused, "used {used}, closed {closed}");
+            assert_eq!(ended, error.map(|text| SpiceError::Protocol(text.to_string())));
+        }
+    }
+
+    /// Dropping the handle while the server is silent (task B4): the
+    /// teardown closes the socket, and the server's side reads its end
+    /// within `WAIT`.
+    #[test]
+    fn dropping_the_handle_closes_the_ready_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let (read_tx, read_rx) = mpsc::channel::<()>();
+        let (ends_tx, ends_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buffer = [0u8; 64];
+            // The first bytes are the client's link message: the
+            // library holds the socket now.
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => {
+                    let _ = ends_tx.send(());
+                    return;
+                }
+                Ok(_) => {
+                    let _ = read_tx.send(());
+                }
+            }
+            // The server stays silent; it reads until the end.
+            while stream.read(&mut buffer).is_ok_and(|n| n > 0) {}
+            let _ = ends_tx.send(());
+        });
+        let count = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let handle = open_sockets(
+            counting_source(port, Arc::clone(&count)),
+            move |error| {
+                let _ = tx.send(error);
+            },
+        );
+        // The link message went out, so the start ran and the library
+        // holds the socket; the drop ends the session without a report.
+        read_rx.recv_timeout(WAIT).expect("the link message");
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        drop(handle);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        ends_rx.recv_timeout(WAIT).expect("the server read its end");
+        drop(server);
+    }
+
     #[test]
     fn the_session_is_freed_after_a_drop_while_connecting() {
         let (notes_tx, _notes_rx) = mpsc::channel();
@@ -1805,6 +2231,8 @@ mod tests {
             password_given: false,
             tls: false,
             local: false,
+            sockets: None,
+            refused: RefCell::new(Vec::new()),
             limits: Limits::default(),
             closed: Cell::new(false),
             main_open: Cell::new(false),
@@ -1891,6 +2319,8 @@ mod tests {
             password_given: false,
             tls: false,
             local: false,
+            sockets: None,
+            refused: RefCell::new(Vec::new()),
             limits: Limits {
                 input: input_limit,
                 ..Limits::default()

@@ -31,7 +31,9 @@ Unpack the whole folder, then start pouncelot.exe.
 Windows may say "Windows protected your PC", because this program is not
 signed: choose "More info", then "Run anyway".
 
-Works: VNC and GameStream (Sunshine) sources. SPICE is not tested yet.
+Works: VNC and GameStream (Sunshine) sources. SPICE and Incus virtual
+machines are not tested on a real Windows computer yet. For Incus, set up
+the Incus client on this computer first (incus remote add).
 Capture cards do not work on Windows yet.
 
 Settings and the log (pouncelot.log) are in %LOCALAPPDATA%\Pouncelot
