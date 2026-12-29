@@ -165,6 +165,7 @@ fn run(shared: Arc<Shared>, records: Sender<Record>, window: usize, ready: Sende
     let mut hook: HHOOK = null_mut();
     let mut timer = 0usize;
     let mut drain_until = 0u64;
+    let mut warned = false;
     loop {
         // SAFETY: `msg` is ours. The hook callback runs inside this call.
         let got = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
@@ -190,7 +191,7 @@ fn run(shared: Arc<Shared>, records: Sender<Record>, window: usize, ready: Sende
                     hook = unsafe {
                         SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), GetModuleHandleW(null()), 0)
                     };
-                    if hook.is_null() {
+                    if hook.is_null() && !std::mem::replace(&mut warned, true) {
                         warn!(
                             "Cannot install the keyboard hook ({}); system keys stay with Windows",
                             std::io::Error::last_os_error()
@@ -330,6 +331,8 @@ impl InhibitBackend for WinKeyHook {
                         if !self.reported_dead {
                             self.reported_dead = true;
                             warn!("The keyboard hook is gone; system keys stay with Windows");
+                            // A key it held for the source is never released.
+                            return true;
                         }
                         break;
                     }

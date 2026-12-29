@@ -167,7 +167,7 @@ Hotkey bindings take an optional single modifier (`Shift`, `Ctrl`/`Control`, `Al
 
 While you control a source, the pointer comes back as soon as the connection to it is lost, and everything held down there is released once it is reachable again. Control goes on if the source returns within `kvm_lost_timeout_seconds` and you did nothing else meanwhile: switching the source, opening the settings or a list, leaving the window or making the control gesture ends the wait.
 
-On Windows, the Windows keys, Alt+Tab, Alt+Esc and Ctrl+Esc go to the source while you control it and the window has the focus. Ctrl+Alt+Del and Windows+L always stay with this computer, and keys sent by other programs (remote desktop tools, the on-screen keyboard) are not caught.
+On Windows, the Windows keys, Alt+Tab, Alt+Esc and Ctrl+Esc go to the source while you control it and the window has the focus. Ctrl+Alt+Del always stays with this computer, and keys sent by other programs (remote desktop tools, the on-screen keyboard) are not caught.
 
 ### `pipeline`
 

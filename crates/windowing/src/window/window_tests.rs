@@ -5489,6 +5489,49 @@ fn wait_ends_with(end_the_wait: impl FnOnce(&mut WindowManager, &RecordingSink, 
 }
 
 #[test]
+fn a_control_hold_under_way_is_not_overtaken_by_the_source_coming_back() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    press_right_ctrl(&mut wm, t0);
+    assert!(wm.hold_gesture.running().is_some(), "setup: the hold runs during the wait");
+    sink.set_connected(Some(true));
+    sink.take();
+    // Also past the deadline: the hold decides, and it means "leave control".
+    wm.poll_control_connection(t0 + Duration::from_secs(1));
+    wm.poll_control_connection(t0 + Duration::from_secs(6));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.hold_gesture.running().is_some(), "the hold is not cancelled");
+    assert!(!hold_fires(&mut wm, t0 + Duration::from_secs(6)));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.resume_until.is_none());
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn a_drag_on_the_bar_ends_the_wait() {
+    wait_ends_with(|wm, _, t0| {
+        wm.bar_press = crate::window::BarPress::Dragging;
+        wm.poll_control_connection(t0 + Duration::from_millis(100));
+    });
+}
+
+#[test]
+fn a_source_lost_while_the_window_is_away_is_not_waited_for() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    wm.set_focused(false);
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    assert!(wm.resume_until.is_none(), "the user is doing something else already");
+    wm.set_focused(true);
+    sink.set_connected(Some(true));
+    wm.poll_control_connection(t0 + Duration::from_secs(1));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+}
+
+#[test]
 fn switching_to_a_source_left_in_control_while_unfocused_does_not_capture_until_focus() {
     // Build a WindowManager with two sources, both Passive initially.
     let (sink_a, sink_b) = (RecordingSink::default(), RecordingSink::default());
@@ -5920,6 +5963,8 @@ fn collect_reporting_lost_keys_releases_everything() {
     let (mut wm, sink, hook) = wm_with_hook_backend();
     hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
     hook.0.borrow_mut().lost = true;
+    wm.kvm_mouse_buttons = 0x01;
+    wm.kvm_delivered_buttons = 0x01;
     wm.forward_hook_keys_before(0x38, true);
     let calls = sink.take();
     assert!(
@@ -5927,6 +5972,8 @@ fn collect_reporting_lost_keys_releases_everything() {
         "release-all missing: {:?}",
         calls
     );
+    assert_eq!(wm.kvm_mouse_buttons, 0, "a button still held is not pressed again");
+    assert_eq!(wm.kvm_delivered_buttons, 0);
     // The scripted record was handed over but the queue was cleared:
     // it must never be sent.
     wm.forward_hook_keys_idle(Instant::now());

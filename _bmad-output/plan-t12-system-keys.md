@@ -3,14 +3,14 @@ title: 'T12: control on a lost connection (6.5) and Windows system keys (6.2)'
 type: feature
 ticket: ''
 created: '2026-12-29'
-status: in-progress
+status: in-review
 baseline_revision: '4c451da'
 route: full
 route_source: pinned
 risk: high
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: ['adversarial', 'edge-case-hunter', 'verification-gap']
 review_loop_iteration: 0
 context:
   - _bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md
@@ -143,3 +143,32 @@ context:
 ## Plan Change Log
 
 ## Review Triage Log
+
+Lenses: adversarial and edge-case-hunter (Helium, high), verification-gap (Qwen, medium). A = adversarial, E = edge cases, V = verification gaps.
+
+| Finding | Verdict | Evidence | Route |
+|---|---|---|---|
+| E1, A3: GameStream inherits "a press replaces the state", so a later press cancels an owed release | medium | the host holds each key until its release | patch |
+| E3: a source lost while the window has no focus still gets a waiting time | medium | focus back before the next tick resumed control | patch |
+| A10: a source coming back cancels a control hold under way and takes control | medium | `poll_control_connection` cancelled the hold | patch |
+| A9: control comes back while the window is dragged by its bar | low | resume did not look at `bar_press` | patch |
+| A2: "the system took the keyboard" keeps the button mask, the next move presses again | medium | no mouse state reset after release all | patch |
+| E2: hook thread ends while a Windows key is held, the Windows bit stays on | low | disconnect did not report lost keys | patch |
+| E4 (card part), E5, A4: a late video status of another source can end control of a CH9329 card | low | CH9329 fell back to the network status | patch |
+| E8: the install warning repeats on every start of control | low | the plan says one line | patch |
+| A17: the docs promise Windows+L stays here | maybe-false | the hook keeps the Windows key from Windows; only a real computer can tell | patch (docs no longer promise it, 1.6 asks) and defer |
+| E4 (GameStream to GameStream part): a late status of the old source | low | needs a switch and control on within a moment; the outcome is control off | reject |
+| E6, A7: focus gain captures the pointer behind a list or the welcome screen | false | neither can be open while control is on (`route_toggle`, `sync_pointer_to_control`) | reject |
+| A6: hook engaged while a list is open | false | same as above | reject |
+| E7: a swallowed Tab repeating after 2 s turns into Windows' key | false | Windows does not resume the repeat of an earlier key | reject |
+| A1: a lost release leaves our entry, a press within 2 s is taken as a repeat | low | one press lost after an unlock in under 2 s; Windows cannot say whether a swallowed key is down | reject |
+| A5: NoPicture or a waiting message ends GameStream control | false | GameStream sends neither | reject |
+| A8, F4: the Windows bit stays after a failed press | low | cleared by its release or control off | reject |
+| A11: SetTimer failing just after control returned removes the hook | low | two rare things at once; only the hook is lost | reject |
+| A12: AltGr | false | the extended flag is not set on the fake Ctrl; AltGr+Tab going to the source is meant | reject |
+| A13: a full queue releases repeatedly | low | needs 128 keys in 16 ms; only releases | reject |
+| A14: a passed key winit never reports delays a swallowed one by 100 ms | low | as designed | reject |
+| A15: the thread stays if WM_QUIT cannot be posted | low | the process ends right after | reject |
+| A16: switching raw input off may be needless | low | based on an unconfirmed report; harmless here, on the real-computer list | reject |
+| V: the countdown label during the wait has no test | low | label only | reject |
+

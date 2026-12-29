@@ -172,11 +172,11 @@ pub trait InputSink: Send {
     fn queue_load(&self) -> Option<(usize, usize)>;
 
     /// Whether an accepted key press replaces the pending-release state
-    /// (the CH9329 and GameStream rule: the worker releases everything on
-    /// the next press, so a pending release is stale once a press lands).
+    /// (the CH9329 rule: a report carries the whole keyboard state, so a
+    /// pending release is stale once a press lands).
     ///
     /// `false` for sinks whose backend keeps per-key state across presses
-    /// (the VNC sink: the server holds each key down until *its* release,
+    /// (the VNC sink and GameStream: each key is held until *its* release,
     /// so an accepted press must not cancel an owed release — story 9.3,
     /// matrix row *Full channel*). The window consults this in
     /// `forward_kvm_key_press`.
@@ -232,6 +232,12 @@ impl Ch9329Sink {
 }
 
 impl InputSink for Ch9329Sink {
+    /// The serial line has its own error path; the video status of the source
+    /// says nothing about it.
+    fn connected(&self) -> Option<bool> {
+        Some(true)
+    }
+
     /// Delegates to [`forward_keyboard_input`], which owns the keycode mapping
     /// and logs refused presses. Skipped keys, Full and Disconnected are all
     /// `Ok(false)`.
@@ -704,7 +710,7 @@ mod tests {
     #[test]
     fn connected_defaults_to_unknown_and_the_fake_scripts_it() {
         let (sink, _rx) = sink();
-        assert_eq!(sink.connected(), None, "CH9329 cannot tell");
+        assert_eq!(sink.connected(), Some(true), "the video status says nothing about CH9329");
 
         let fake = RecordingSink::default();
         assert_eq!(fake.connected(), None);

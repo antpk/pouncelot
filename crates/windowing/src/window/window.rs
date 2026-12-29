@@ -1140,6 +1140,9 @@ impl WindowManager {
     fn collect_hook_keys(&mut self) {
         if self.shortcut_inhibit.collect(&mut self.key_order) {
             self.release_everything("the system took the keyboard");
+            // A button released on the source must not be pressed again by
+            // the next move.
+            self.reset_kvm_mouse_state();
             self.hook_win = 0;
             self.key_order.clear();
         }
@@ -2090,7 +2093,8 @@ impl WindowManager {
             overlay.show_control_lost(&self.device_name);
         }
         // Only a waiting time above zero sets a deadline; 0 means "stay off".
-        if self.kvm_lost_timeout > 0.0 {
+        // Without the focus the user is doing something else already.
+        if self.kvm_lost_timeout > 0.0 && self.focused {
             self.resume_until = Some(now + Duration::from_secs_f64(self.kvm_lost_timeout));
         }
     }
@@ -2110,9 +2114,15 @@ impl WindowManager {
         let Some(deadline) = self.resume_until else {
             return;
         };
-        // The wait ends when it runs out, or when the user did something
-        // else: focus left, or a list or the settings panel opened.
-        if now > deadline || !self.focused || self.list_open() || self.modal_open() {
+        // The wait ends when the user did something else: focus left, a list
+        // or the settings panel opened, or the window is being dragged.
+        let elsewhere = !self.focused || self.list_open() || self.bar_press != BarPress::None;
+        // A control hold under way decides for itself (it means "leave
+        // control"): control must not come back underneath it.
+        if !elsewhere && matches!(self.hold_gesture.running(), Some((Held::Control, _))) {
+            return;
+        }
+        if elsewhere || now > deadline {
             self.resume_until = None;
             return;
         }
@@ -2120,7 +2130,6 @@ impl WindowManager {
         // the target's stale state is cleared before any new input.
         if self.source_connected() && self.can_control() {
             self.resume_until = None;
-            self.hold_gesture.cancel();
             self.set_kvm_state(KvmState::Active);
             self.release_everything("connection back");
         }

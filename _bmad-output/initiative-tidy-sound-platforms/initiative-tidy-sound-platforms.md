@@ -153,6 +153,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - The Windows key alone opens the source's menu, never this Start menu. Windows+R, Windows+E, Windows+Tab and Windows+arrows act on the source.
     - Alt+Esc and Ctrl+Esc go to the source. AltGr typing works on a non-English layout.
     - Hold the Windows key, or Alt+Tab, while control stops (Right Ctrl, focus lost): nothing sticks here or there, and no Start menu opens.
+    - Windows+L during control: does it still lock this computer? The hook keeps the Windows key from Windows, so it may not.
     - Windows+L and a UAC prompt, also while holding keys: after coming back nothing is stuck on either side.
     - Turn the on-screen keyboard or a remote desktop tool on: its keys behave as before.
     - Kill Pouncelot (Task Manager) while control is on: this computer's keys work at once.

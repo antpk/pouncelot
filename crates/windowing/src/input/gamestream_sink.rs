@@ -164,6 +164,11 @@ impl Default for GameStreamSink {
 }
 
 impl InputSink for GameStreamSink {
+    /// `false`: the host holds each key down until its own release.
+    fn press_replaces_state(&self) -> bool {
+        false
+    }
+
     fn key_down(&mut self, key_code: KeyCode, modifiers: u8) -> Result<bool, SinkError> {
         if vk_for_key(key_code).is_none() {
             log::debug!("GameStreamSink: unmapped key {:?}, dropping", key_code);
@@ -337,6 +342,13 @@ impl InputSink for GameStreamSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Moonlight keeps each key down until its own release, so a later press
+    /// must not cancel a release that is still owed.
+    #[test]
+    fn a_press_does_not_replace_an_owed_release() {
+        assert!(!GameStreamSink::new().press_replaces_state());
+    }
 
     #[test]
     fn key_down_unmapped_key_is_dropped() {
