@@ -3,14 +3,14 @@ title: 'T11b: RDP sound needs the device channel'
 type: bugfix
 ticket: ''
 created: '2026-12-29'
-status: built
+status: in-review
 baseline_revision: '1bec069'
 route: full
 route_source: pinned
 risk: medium
 review: none
 review_source: pinned
-lenses_ran: []
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 followup_review_recommended: false
 review_loop_iteration: 0
 context:
