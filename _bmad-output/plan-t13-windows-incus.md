@@ -34,7 +34,7 @@ Part 1 (the experiment, ticket 5) is done; part 2 (the bridge, ticket 6) waits f
 1. makes two dual-stack sockets, not inheritable by child programs, sets `SO_EXCLUSIVEADDRUSE`, and binds each to a free port on all addresses. Nobody can then bind these ports, over IPv4 or IPv6;
 2. lets each call the other's port on 127.0.0.1 at the same time (TCP "simultaneous open");
 3. checks on both sockets that each is connected to the other, then sends a new random number each way and compares it. Only a pair that passes is used;
-4. when SPICE asks for a channel's socket (`open-fd` signal), hands it one ready end and carries the other over a websocket. A second request for the same channel, or one for TLS, ends the session.
+4. when SPICE asks for a channel's socket (`open-fd` signal), hands it one ready end at once; the bridge's own thread opens the websocket and carries the other end, as on Linux. A second request for the same channel, or one for TLS, ends the session.
 
 A failed pair is closed and made again, for at most 2 seconds for all five together. Then the console is closed again and the source shows a clear message, before any SPICE session exists. Nothing waits on the `spice-glib` thread. Pairs that are not needed are closed with the bridge.
 
@@ -63,7 +63,7 @@ The window needs a desktop. Over SSH Windows has none, so making the drawing sur
 | | Pair with a listening socket, checked | Same, Windows asks us about each caller first | Unix socket in a private folder | Two sockets that call each other |
 |---|---|---|---|---|
 | All 5 channels, picture, keys, pointer, sound | yes | yes | yes | yes |
-| Time for one pair (middle / slowest 1%) | 0.46 / 0.64 ms | 0.46 / 0.65 ms | 0.82 / 1.7 ms | 0.48 / 0.5 to 20 ms |
+| Time for one pair (middle / slowest 1%; runs of 2,000 or 4,000) | 0.46 / 0.64 ms | 0.46 / 0.65 ms | 0.82 / 1.7 ms | 0.48 / 0.5 to 20 ms |
 | Speed | 1.5 GB/s | same sockets | 6.7 GB/s | 1.6 GB/s |
 | Foreign programs that got a connection | about 12,500 | 0 | about 8,200 | **0** |
 | Bytes they received | 0 | 0 | 0 | 0 |
@@ -79,7 +79,7 @@ The first three were stopped after this comparison; only the last was tested fur
 3. **Same address and port is no proof.** Bound to 127.0.0.1 only, even with `SO_EXCLUSIVEADDRUSE`, another program could bind the same port on `0.0.0.0` or `[::]` and connect to our first socket *as if it were our second one*. The random number exposed it each time; the address check alone would have accepted it. This holds for a listening pair too.
 4. **Bound on all addresses, IPv4 and IPv6 together, nothing works any more.** A second program tried 38 things at each of three moments (both bound, one calling, connected): connecting to us and binding our ports over 127.0.0.1, 127.0.0.2, 0.0.0.0, `[::1]`, `[::]` and mapped addresses, plain, with `SO_REUSEADDR` and with `SO_EXCLUSIVEADDRUSE`; then listening or connecting as one of us. None worked: 30 refused, 8 connection attempts got no answer. IPv4 alone was not enough: `[::]` still got through. Microsoft documents this rule: a dual-stack socket bound to all addresses reserves the port in both, and an exclusive one refuses every later bind ([Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE](https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse)).
 5. **A program in the middle** would need a second connection with the same two addresses and ports as ours while ours is alive. Windows refused that in every try. Together with the random number this closes the case.
-6. **No leaks.** 300 quick sessions (ended at once, after some milliseconds, or after the first picture): all 75 that waited got their picture; handles 569 → 536, threads 17 → 16, no IPv4 or IPv6 socket left. In the pair test alone the handle count ends at 540 after 40 pairs and after 4,000, so it does not grow with use.
+6. **No leaks.** 300 quick sessions (ended at once, after some milliseconds, or after the first picture): all 75 that waited got their picture; handles 569 → 536, threads 17 → 16, no IPv4 or IPv6 socket of a pair left (the one that stays, before and after, is the fake server's own). In the pair test alone the handle count ends at 540 after 40 pairs and after 4,000, so it does not grow with use.
 7. **Handing a socket over later leaks.** Making the pair on another thread while SPICE waits looked good, but every session that ended in between left a thread behind (25 → 346 after 300 sessions). Hence all pairs before the start.
 8. **Windows Firewall:** it asks when a program listens. Ours does not. The number of firewall rules did not change. Whether a question appears on the desktop could not be seen over SSH.
 
@@ -109,15 +109,16 @@ The first three were stopped after this comparison; only the last was tested fur
 
 ## How big is the bridge?
 
-About 750 lines, more than half of them tests, in 6 tasks for Qwen. No new package: `socket2` and `ring` (through `rustls`) are already used.
+About 900 lines, more than half of them tests, in 7 tasks for Qwen. No package that Pouncelot does not already contain; `incus_client` itself gets `windows-sys` (Windows only) and `ring` in its `Cargo.toml`.
 
 | Task | Files | Lines |
 |---|---|---|
-| B1 The pair: make, check, make again, one time limit for all | `incus_client/src/socket_pair.rs` (new) | 200 |
+| B1 The pair: make, check, make again, one time limit for all | `incus_client/src/socket_pair.rs` (new), `Cargo.toml`; cases S1 to S6 | 200 |
 | B2 The bridge's carrying part takes any stream; no change of behaviour | `incus_client/src/bridge.rs` | 100 |
-| B3 Bridge on Windows: five ready pairs instead of a path | `bridge.rs`, `lib.rs` | 150 |
+| B3 Bridge on Windows: five ready pairs instead of a path; `wait_for_ends` too | `bridge.rs`; C2, C6 to C9 | 150 |
+| B3b The existing bridge tests run on Windows | `incus_client/tests/bridge.rs`, `fake_incus` | 150 |
 | B4 SPICE takes ready sockets, one for each channel, closes what is refused | `spice_client` `target.rs`, `session.rs` | 150 |
-| B5 The feed uses it; message when no pair can be made | `incus_feed.rs`, `incus_wait.rs` | 80 |
+| B5 The feed uses it; message when no pair can be made (`ApiError::LocalSocket`, which tries again; not `Unsupported`, which stops) | `incus_feed.rs`, `spice_feed.rs`; C1, C3 | 100 |
 | B6 Settings page, README table, `docs/configuration.md` | | 50 |
 
 The pair's code needs a few direct Windows calls (`unsafe`): one file, reviewed by the thread itself.
@@ -139,6 +140,8 @@ The pair's code needs a few direct Windows calls (`unsafe`): one file, reviewed 
 | C5 | A second `open-fd` for a channel, or one for TLS | No socket; the session ends with a message |
 | C6 | The websocket of one channel cannot be opened | Our end closes, SPICE sees the loss; `Bridge::error()` keeps the first error (O10) |
 | C7 | Sound or input not wanted | Its pair is closed with the bridge |
+| C8 | The source ends while SPICE is just asking for a channel | No socket after the end began; nothing left over |
+| C9 | SPICE asks after the server ended the console | No socket; `Bridge::error()` stays empty (O7) |
 | L1 | Linux, macOS | Same socket path, same tests, unchanged |
 
 ## Reviews of the recommendation
@@ -155,3 +158,14 @@ The pair's code needs a few direct Windows calls (`unsafe`): one file, reviewed 
 | 6 | Addresses the attacker did not try; network callers | Added 127.0.0.2, `[::1]`, mapped addresses and exclusive binds; network callers stand under "Not tested" |
 | 7 | The random number does not stop a program in the middle | Right. Said so under "What keeps others out" |
 | 8 | "Port takeovers" of the listening ways are not explained | Only the discarded ways; most likely ports we had just given back |
+
+**Qwen (medium), verification-gap and edge-case lens, 2026-12-29.** Verdict: sound.
+
+| # | Finding | Decision |
+|---|---|---|
+| 1 | One TCP row stays after 300 sessions | The fake server's own listening socket, there before and after; said so |
+| 2 | Pair times come from different runs | Header says so; the differences do not matter |
+| 3 | A request during the end, or after the server's end, is no case | Right. C8, C9 |
+| 4 | Opening the websocket when SPICE asks may block its thread | It does not: the bridge's thread opens it. Said so |
+| 5 | Which error stands behind S4; `wait_for_ends`; `spice_feed.rs`; `Cargo.toml`; no task for the existing tests | Right. Added to the tasks |
+| 6 | `sim_once` can hang, leak or return a wrong pair? | No finding |
