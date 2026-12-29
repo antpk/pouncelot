@@ -73,6 +73,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T10 | `feat/spice-sound` | 5.6, 5.7, SPICE part of 5.10 | The owner hears a VM |
 | T11 | `feat/rdp-sound` | 5.8, 5.9, RDP part of 5.10 | The owner hears a Windows machine |
 | T12 | `feat/windows-system-keys` | 6.2, 6.5 | Alt+Tab reaches the source and no key ever stays stuck; a lost connection gives the pointer back at once and ends control after the waiting time |
+| T12b | `feat/auto-control` | 6.6 | A source that is marked in the list takes control by itself when the user picks it, and never otherwise |
 | T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection |
 | T14 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
 
@@ -267,6 +268,7 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
   - Four smaller findings of T5c, each checked first and fixed only if real: control can start behind an open feeds or apps list; the settings take control again of a source whose address changed under the same name; the pointer shows over the picture at a screen edge while controlling (Linux, macOS); after losing and regaining focus the pointer may be free while control is on.
   - Two facts from the review of T5c (4.13, `review-t3-t4-t5c.md`): on macOS the pointer is hidden but never held in the window, because winit 0.30 does not support `Confined` there, only `Locked`, and `capture_pointer` ignores the error; and the pointer can be captured while the window does not have the focus (`feed N` or a changed settings file that lands on a controlled source, closing the settings).
   - **Done 2026-12-29** (`plan-t12-system-keys.md`). The default is 5 seconds, 0 means control does not come back. All findings but one are fixed; the macOS pointer stays as it is, because `Locked` stops the pointer position from changing, which our absolute positions need. Not tried on a real computer yet (1.6).
+- 6.6 Take control automatically when the user picks a source (owner, 2026-12-29: "i'd like to indicate that it should auto connect the controls"). A button per source in the sources list, next to "open in new window", with a shortcut key and the same switch in the source's settings; off by default and remembered. Control starts once the picture is there and the source accepts input. Only a choice by the user starts it: never a start of Pouncelot, never a source that comes back. Watch-only sources have no button. Plan: `plan-t12b-auto-control.md`.
 
 Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the Mac (after the friend's result), paid signing.
 
