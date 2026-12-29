@@ -130,7 +130,7 @@ The pair's code needs a few direct Windows calls (`unsafe`): one file, reviewed 
 | S1 | Pair, nobody else there | Both ends connected to each other; random numbers match |
 | S2 | A foreign program binds, listens or connects at any step | Refused by Windows; it gets no connection; our pair works |
 | S3 | The first socket is connected to somebody else | Random number check fails; both closed; made again |
-| S4 | Not all pairs within 2 s | No SPICE session; console closed; clear message; normal retry |
+| S4 | Not all pairs within 2 s | The server is not asked; no SPICE session; clear message; normal retry |
 | S5 | During everything | None of our sockets is ever in the state "listening" |
 | S6 | Child programs | Do not inherit either end |
 | C1 | All channels | Each its own pair and its own websocket; picture, pointer, keys, sound |
@@ -153,6 +153,20 @@ The pair's code needs a few direct Windows calls (`unsafe`): one file, reviewed 
 - **Tests:** the pair's tests are Windows only and run in a Windows 11 VM with `scripts/test-windows.sh`. GitHub runs the Linux tests and only builds for Windows; the final report lists which is which.
 - **The foreign-program test** has a control: the same second program against a socket bound to 127.0.0.1 only must succeed in binding the port. Otherwise the test proves nothing. It binds and connects, and never listens, so that Windows Firewall has nothing to ask.
 - **Order:** B1a pair and check (S1, S3, S4, S6), B1b foreign program (S2, S5), B2, B3, B3b, B4, B5, B6.
+
+## B3: the bridge on Windows
+
+- **Pairs first, then the console.** `open_console` makes the five pairs before it asks the server for anything. If that fails, the server has not been asked and nothing has to be closed: `ApiError::LocalSocket`.
+- **`ChannelSockets`** (Windows only, `Clone`): what the SPICE driver gets instead of a path. `take() -> Option<TcpStream>` returns one ready end and starts carrying the other with the shared `spawn_channel`. Inside: `Arc<Mutex<Option<Ready>>>`; `Ready` holds the unused pairs and what `spawn_channel` needs (runtime handle, console, error, stage, running, chan_done).
+- **`take()` gives nothing** when the pairs are used up, when `Bridge` has been dropped (`Ready` is gone), or when the stage is no longer `Run` (C8, C9). It never waits: the pairs are ready and the websocket is opened by the bridge's thread.
+- **No gap at the end:** `take()` counts the channel up (`spawn_channel` does it) while it holds the lock. `Drop` first takes `Ready` out under the same lock, then moves the stage to `Finish`. So the end thread sees every channel, and Windows needs no `accept_done` (it stays `None`).
+- **No circle:** `Ready` holds a runtime `Handle`, not the runtime; a forgotten `ChannelSockets` keeps nothing alive after the drop.
+- **Unix:** `socket_path`, the folder and the accept loop stay `#[cfg(unix)]`, unchanged. The stub for other systems goes; `Bridge` exists on unix and on Windows.
+
+## Log
+
+- **B1a** Qwen (`plan-t13-task-b1a.md`), 817fb76. The thread's own reading found two faults that the tests had missed: the 300 ms counted for each read, and the check ran on non-blocking sockets, hidden by the second try. Tests first, then fixed.
+- **B1b, B2** by the thread itself while Qwen was in use elsewhere. B1b has the control described above; it runs in a Windows 11 VM only.
 
 ## Reviews of the recommendation
 
