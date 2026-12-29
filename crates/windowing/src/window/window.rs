@@ -2974,6 +2974,12 @@ impl WindowManager {
         // Propagate rather than .expect: without a usable display, build()
         // fails and panicking here gives the user no actionable message.
         let event_loop = EventLoop::with_user_event().build()?;
+        // winit registers for Windows' raw input, for device events that
+        // Pouncelot does not use. A program that does so may not get its own
+        // low-level keyboard hook called while its window has the focus,
+        // which is when `win_key_hook` needs it.
+        #[cfg(windows)]
+        event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
         // Use WaitUntil with a ~16ms timeout (one frame interval at 60fps).
         // This ensures the event loop sleeps when idle but wakes periodically
         // to check for pending frames. Combined with request_redraw() from

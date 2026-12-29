@@ -1,5 +1,7 @@
 //! Compositor shortcut inhibition while KVM forwarding is on.
 //!
+//! On Windows the same switch installs a keyboard hook (`win_key_hook`).
+//!
 //! Holds a `zwp_keyboard_shortcuts_inhibitor_v1` on the Pouncelot surface
 //! exactly while KVM is Active AND the window is focused, so Meta, Alt+Tab
 //! and friends reach only the KVM target. Wayland only: X11 is deliberately
@@ -146,9 +148,25 @@ fn platform_backend(window: &Arc<Window>) -> Result<Box<dyn InhibitBackend>, Str
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn platform_backend(window: &Arc<Window>) -> Result<Box<dyn InhibitBackend>, String> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = window
+        .window_handle()
+        .map_err(|e| format!("no window handle: {}", e))?
+        .as_raw();
+    match handle {
+        RawWindowHandle::Win32(handle) => Ok(Box::new(crate::win_key_hook::WinKeyHook::new(
+            handle.hwnd.get() as usize,
+        ))),
+        _ => Err("unsupported windowing system".to_string()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn platform_backend(_window: &Arc<Window>) -> Result<Box<dyn InhibitBackend>, String> {
-    Err("shortcut inhibition is only supported on Linux".to_string())
+    Err("shortcut inhibition is only supported on Linux and Windows".to_string())
 }
 
 #[cfg(target_os = "linux")]
