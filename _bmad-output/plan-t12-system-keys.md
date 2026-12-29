@@ -116,15 +116,15 @@ context:
 ## Tasks & Acceptance
 
 **Execution** (tests first, seen failing; one commit each):
-- [ ] A, 6.5 setting: `pouncelot-config/src/lib.rs`, `live_apply.rs`, `docs/configuration.md`.
-- [ ] B, 6.5 settings input: `settings_sections.rs`, `settings_panel.rs`.
-- [ ] C, 6.5 sinks: `connected()` in `input_sink.rs` + `remote_sink.rs`; `gamestream_sink.rs` keeps unreleased keys.
-- [ ] D, 6.5 waiting and coming back: `window.rs`, `window_tests.rs`.
-- [ ] E, 6.5 small findings: `window.rs`, `window_tests.rs`.
-- [ ] F, 6.2 pure decision and order queue: `platform/hook_logic.rs`, `platform/hook_logic_tests.rs`.
-- [ ] G, 6.2 wiring: `shortcut_inhibit.rs` (backend hands over keys), `window.rs` (merge, forward, GUI bit, release on interruption).
-- [ ] H, 6.2 Windows shell (`unsafe`): `platform/win_key_hook.rs`, `Cargo.toml` (`windows-sys` features), raw input off.
-- [ ] I, docs: tick 6.5 and 6.2, the real-machine list in 1.6, close the T5c entries in `deferred-work.md`.
+- [x] A, 6.5 setting: `pouncelot-config/src/lib.rs`, `live_apply.rs`, `docs/configuration.md`.
+- [x] B, 6.5 settings input: `settings_sections.rs`, `settings_panel.rs`.
+- [x] C, 6.5 sinks: `connected()` in `input_sink.rs` + `remote_sink.rs`; `gamestream_sink.rs` keeps unreleased keys.
+- [x] D, 6.5 waiting and coming back: `window.rs`, `window_tests.rs`.
+- [x] E, 6.5 small findings: `window.rs`, `window_tests.rs`.
+- [x] F, 6.2 pure decision and order queue: `platform/hook_logic.rs`, `platform/hook_logic_tests.rs`.
+- [x] G, 6.2 wiring: `shortcut_inhibit.rs` (backend hands over keys), `window.rs` (merge, forward, GUI bit, release on interruption).
+- [x] H, 6.2 Windows shell (`unsafe`): `platform/win_key_hook.rs`, `Cargo.toml` (`windows-sys` features), raw input off.
+- [x] I, docs: tick 6.5 and 6.2, the real-machine list in 1.6, close the T5c entries in `deferred-work.md`.
 
 **Acceptance Criteria:**
 - WHEN the controlled source's connection is lost, the pointer shall be free and control off within one tick, with every held key and button released.
@@ -135,6 +135,10 @@ context:
 ## Implementation Notes
 
 - Planning: Qwen (medium) explored and drafted; the thread's agent checked it in the code and rewrote the design (the draft kept control on during the wait, assumed keys stay in order, missed raw input, and read the screen-edge finding as not fixable).
+
+- A to G were built by Qwen (low) one at a time; A to C left no plan file of their own. The thread's agent wrote H (the Windows shell, the only `unsafe` code) and a fix found in E: the settings must not take control again of a source that now connects somewhere else.
+- H: the hook lets go when its queue is full, when the window is not in front, or when the event loop has been silent for a second; after control ends it stays for up to 2 seconds to take the releases of keys it swallowed.
+- Linux cannot show whether Windows calls the hook as expected; only a real computer can (1.6).
 
 ## Plan Change Log
 

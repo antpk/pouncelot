@@ -165,6 +165,10 @@ Common fields:
 
 Hotkey bindings take an optional single modifier (`Shift`, `Ctrl`/`Control`, `Alt`, `Meta`/`Super`) plus one key name from: `Tab`, `Escape`, `Enter`/`Return`, `Space`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `Backspace`, `F1`–`F12`, `F`. Duplicates fail validation (except the default `fullscreen_key`, which disables itself if taken).
 
+While you control a source, the pointer comes back as soon as the connection to it is lost, and everything held down there is released once it is reachable again. Control goes on if the source returns within `kvm_lost_timeout_seconds` and you did nothing else meanwhile: switching the source, opening the settings or a list, leaving the window or making the control gesture ends the wait.
+
+On Windows, the Windows keys, Alt+Tab, Alt+Esc and Ctrl+Esc go to the source while you control it and the window has the focus. Ctrl+Alt+Del and Windows+L always stay with this computer, and keys sent by other programs (remote desktop tools, the on-screen keyboard) are not caught.
+
 ### `pipeline`
 
 | Field | Type | Default | Allowed values |
