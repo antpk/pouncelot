@@ -5798,6 +5798,21 @@ fn a_gamestream_like_sink_answers_through_the_network_status() {
 }
 
 #[test]
+fn connecting_is_treated_like_reconnecting_when_the_source_is_lost() {
+    let (mut wm, sink) = wm_controlled();
+    // GameStream cannot tell whether the source is connected itself.
+    sink.set_connected(None);
+
+    // The countdown and the attempt that follows it are the same "down" to
+    // the window: the lost-connection rule sees no difference (plan T12b 6.7).
+    wm.set_network_status(Some(NetworkFeedStatus::Reconnecting { attempt: 1, retry_in_secs: 1 }));
+    assert!(!wm.source_connected(), "a countdown means the source is down");
+    wm.set_network_status(Some(NetworkFeedStatus::Connecting));
+    assert!(!wm.source_connected(), "the attempt that follows is down too");
+    assert_eq!(wm.network_streaming, Some(false));
+}
+
+#[test]
 fn a_ch9329_like_sink_is_never_lost() {
     let t0 = Instant::now();
     let (mut wm, sink) = wm_controlled();

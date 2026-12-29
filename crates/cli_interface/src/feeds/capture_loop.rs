@@ -634,6 +634,11 @@ fn reconnect(
             remaining -= step;
         }
 
+        // The countdown is over and the attempt runs: show "Connecting…",
+        // not the stale "in Ns" (plan T12b item 6.7). The attempt's own
+        // result — a clear message or the picture — replaces it right after.
+        publish_network_status(shared.window, Some(NetworkFeedStatus::Connecting));
+
         let ctx = OpenContext {
             config: app_config,
             index: current_feed,
