@@ -8,20 +8,19 @@ use std::time::Instant;
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
 use core_pipeline::VideoCaptureProvider;
 #[cfg(feature = "audio")]
-use core_pipeline::sound_convert::{SampleKind, SoundFormat};
-#[cfg(feature = "audio")]
 use core_pipeline::sound_feed::SoundFeed;
 use incus_client::api::ApiError;
 use incus_client::bridge::Bridge;
 use log::{info, warn};
 use pouncelot_config::{SourceKind, SpiceConfig, SpiceIncusConfig, SpiceLoginKind};
 // `SoundSink` is a spice_client type that always exists; only making a
-// sink is gated behind `audio` (row C7).
+// sink is gated behind `audio` (row C7), and the sink itself is shared
+// with the RDP driver (T11 C1).
 use spice_client::{Endpoint, SoundSink, SpiceErrorHandle, SpiceProvider, SpiceTarget};
-#[cfg(feature = "audio")]
-use spice_client::SoundEvent;
 use windowing::NetworkFeedStatus;
 
+#[cfg(feature = "audio")]
+use crate::driver_feed::sound_sink;
 use crate::driver_feed::{
     after_password_saved, load_password_fallback, load_stored_password, missing_password_action,
     session_end_action, spice_login_outcome, spice_session_end_action, store_failed_action,
@@ -141,7 +140,7 @@ impl SourceDriver for SpiceDriver {
         let (sink, feed) = match ctx.config.audio_enabled_for(device) {
             true => {
                 let feed = Arc::new(SoundFeed::new());
-                (Some(sound_sink(Arc::clone(&feed))), Some(feed))
+                (Some(sound_sink("SPICE", Arc::clone(&feed))), Some(feed))
             }
             false => (None, None),
         };
@@ -255,33 +254,6 @@ impl SourceDriver for SpiceDriver {
     }
 }
 
-/// The session's sound sink (row C6): the playback channel's events move
-/// one [`SoundFeed`]. A format the player refuses — channels that do not
-/// fit a `u16`, or anything outside the format's limits — gets one log
-/// line and a stop, so the feed stays silent instead of carrying sound
-/// nobody can play.
-#[cfg(feature = "audio")]
-fn sound_sink(feed: Arc<SoundFeed>) -> SoundSink {
-    Box::new(move |event| match event {
-        SoundEvent::Start { channels, rate } => {
-            let format = u16::try_from(channels)
-                .ok()
-                .and_then(|channels| SoundFormat::new(SampleKind::I16, channels, rate).ok());
-            match format {
-                Some(format) => feed.start(format),
-                None => {
-                    warn!(
-                        "SPICE sound: {channels} channels at {rate} Hz are not accepted — staying silent"
-                    );
-                    feed.stop();
-                }
-            }
-        }
-        SoundEvent::Data(bytes) => feed.write(bytes),
-        SoundEvent::Stop => feed.stop(),
-    })
-}
-
 /// The capture source of an Incus VM. Everything that touches the config
 /// folder or the server happens in the opener, on the provider's thread.
 pub(crate) fn start_incus(
@@ -392,9 +364,10 @@ mod tests {
         use std::sync::Arc;
         use std::time::Instant;
 
+        use crate::driver_feed::sound_sink;
         use crate::network_feed::StreamSound;
         use crate::source_driver::{OpenContext, Session, SourceDriver};
-        use crate::spice_feed::{sound_sink, SpiceDriver};
+        use crate::spice_feed::SpiceDriver;
         use core_pipeline::sound_feed::SoundFeed;
         use pouncelot_config::DeviceAudioSettings;
         use remote_input::InputRegistry;
@@ -523,7 +496,7 @@ mod tests {
             // 960 samples of stereo 16-bit sound.
             let bytes = [0u8; 1920];
             let feed = Arc::new(SoundFeed::new());
-            let mut sink = sound_sink(Arc::clone(&feed));
+            let mut sink = sound_sink("SPICE", Arc::clone(&feed));
             sink(SoundEvent::Start { channels: 2, rate: 48_000 });
             sink(SoundEvent::Data(&bytes));
             assert!(feed.ring_buffer().available() > 0, "the ring holds the sound");
@@ -532,7 +505,7 @@ mod tests {
 
             // A rate of 1 Hz is refused: the feed stays silent.
             let feed = Arc::new(SoundFeed::new());
-            let mut sink = sound_sink(Arc::clone(&feed));
+            let mut sink = sound_sink("SPICE", Arc::clone(&feed));
             sink(SoundEvent::Start { channels: 2, rate: 1 });
             sink(SoundEvent::Data(&bytes));
             assert_eq!(feed.ring_buffer().available(), 0, "a refused format is silent");

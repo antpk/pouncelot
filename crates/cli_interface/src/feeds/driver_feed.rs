@@ -11,6 +11,18 @@ use pouncelot_config::{SecretStoreKind, SpiceLoginKind, VncLoginKind};
 use spice_client::SpiceError;
 use vnc_client::{VncError, VncLogin};
 use windowing::NetworkFeedStatus;
+// The sound sink the SPICE and RDP drivers share (T11 C1), gated like
+// the feeds that make one.
+#[cfg(feature = "audio")]
+use core_pipeline::sound_convert::{SampleKind, SoundFormat};
+#[cfg(feature = "audio")]
+use core_pipeline::sound_event::{SoundEvent, SoundSink};
+#[cfg(feature = "audio")]
+use core_pipeline::sound_feed::SoundFeed;
+#[cfg(feature = "audio")]
+use log::warn;
+#[cfg(feature = "audio")]
+use std::sync::Arc;
 
 /// Short overlay reasons (INV: the full text goes to the log, the pill
 /// shows one line). None of them may ever contain a password.
@@ -377,6 +389,34 @@ pub fn after_password_saved(action: DriverFeedAction) -> DriverFeedAction {
         ) => session_end_action(None),
         other => other,
     }
+}
+
+/// The session's sound sink (SPICE T10 row C6, shared with RDP T11): the
+/// playback channel's events move one [`SoundFeed`]. `kind` names the
+/// source family in the log line. A format the player refuses — channels
+/// that do not fit a `u16`, or anything outside the format's limits —
+/// gets one log line and a stop, so the feed stays silent instead of
+/// carrying sound nobody can play.
+#[cfg(feature = "audio")]
+pub(crate) fn sound_sink(kind: &'static str, feed: Arc<SoundFeed>) -> SoundSink {
+    Box::new(move |event| match event {
+        SoundEvent::Start { channels, rate } => {
+            let format = u16::try_from(channels)
+                .ok()
+                .and_then(|channels| SoundFormat::new(SampleKind::I16, channels, rate).ok());
+            match format {
+                Some(format) => feed.start(format),
+                None => {
+                    warn!(
+                        "{kind} sound: {channels} channels at {rate} Hz are not accepted — staying silent"
+                    );
+                    feed.stop();
+                }
+            }
+        }
+        SoundEvent::Data(bytes) => feed.write(bytes),
+        SoundEvent::Stop => feed.stop(),
+    })
 }
 
 #[cfg(test)]
