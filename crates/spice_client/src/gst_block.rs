@@ -139,6 +139,10 @@ mod tests {
         }
     }
 
+    // That the microphone elements go and the video decoders stay is checked
+    // in `tests/gst_elements.rs`: here another test may have removed them
+    // already, which would make the check empty.
+
     /// G1: a removed element cannot be found or made, the next one can.
     #[test]
     fn removing_an_element_leaves_the_rest_of_the_registry_alone() {
@@ -156,38 +160,6 @@ mod tests {
         );
         assert!(!makeable(c"fakesink"), "fakesink must not be makeable");
         assert!(makeable(c"queue"), "queue must survive");
-    }
-
-    /// G1: the microphone elements go; the video decoders stay where they are.
-    #[test]
-    fn the_microphone_elements_go_and_the_video_decoders_stay() {
-        assert!(remove_elements(&[]), "GStreamer starts in the test image");
-        let decoders = [c"jpegdec", c"vp8dec", c"avdec_h264", c"vp9dec"];
-        let before: Vec<bool> = decoders.iter().copied().map(findable).collect();
-        block_spice_audio();
-        assert!(
-            !findable(c"autoaudiosrc"),
-            "autoaudiosrc must be gone from the registry"
-        );
-        assert!(
-            !findable(c"autoaudiosink"),
-            "autoaudiosink must be gone from the registry"
-        );
-        let mut stayed = 0;
-        for (decoder, was) in decoders.iter().zip(before.iter()) {
-            if *was {
-                assert!(
-                    findable(decoder),
-                    "{decoder:?} was here before the call and must stay"
-                );
-                stayed += 1;
-            }
-        }
-        if stayed == 0 {
-            eprintln!(
-                "skipped: no video decoder of the four is installed, so nothing proves the call leaves decoders alone"
-            );
-        }
     }
 
     /// G2: running the block twice does not panic.

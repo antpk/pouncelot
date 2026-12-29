@@ -21,6 +21,10 @@ pub enum SoundEvent<'a> {
 /// Where [`SoundEvent`]s go. `Send` so the GLib thread can hold one.
 pub type SoundSink = Box<dyn FnMut(SoundEvent<'_>) + Send>;
 
+/// The most channels the player converts. A frame is kept until it is
+/// whole, so a number from the server must have a limit.
+const MAX_CHANNELS: i32 = 64;
+
 /// Translates one playback channel's state into [`SoundEvent`]s.
 pub(crate) struct PlaybackSound {
     sink: SoundSink,
@@ -56,14 +60,14 @@ impl PlaybackSound {
     }
 
     /// `playback-start(format, channels, rate)`. Good only when
-    /// `format == 1` (SPICE_AUDIO_FMT_S16), `channels >= 1` and
+    /// `format == 1` (SPICE_AUDIO_FMT_S16), 1 to 64 channels and
     /// `rate >= 1`; anything else logs one line, sends
     /// [`SoundEvent::Stop`] and ignores data until a good start.
     pub(crate) fn start(&mut self, format: i32, channels: i32, rate: i32) {
         if self.closed {
             return;
         }
-        if format != 1 || channels < 1 || rate < 1 {
+        if format != 1 || !(1..=MAX_CHANNELS).contains(&channels) || rate < 1 {
             log::warn!(
                 "spice playback start refused: format {format}, channels {channels}, rate {rate}"
             );
@@ -303,6 +307,24 @@ mod tests {
                 Seen::Stop,
             ]
         );
+    }
+
+    /// P2: more channels than the player takes are refused here too, so
+    /// that a server cannot make the unfinished frame grow without end.
+    #[test]
+    fn p2_too_many_channels_are_refused() {
+        let recorder = Recorder::new();
+        let mut sound = PlaybackSound::new(sink_from(&recorder));
+
+        sound.start(1, 65, 48_000);
+        sound.start(1, i32::MAX, 48_000);
+        sound.data(&[0; 1024]);
+
+        assert_eq!(recorder.events(), vec![Seen::Stop, Seen::Stop]);
+        assert!(sound.partial.is_empty(), "nothing is kept");
+
+        sound.start(1, 64, 48_000);
+        assert_eq!(recorder.events().last(), Some(&Seen::Start { channels: 64, rate: 48_000 }));
     }
 
     /// P3: format change while running — a second Start reaches the sink,

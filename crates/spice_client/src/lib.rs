@@ -33,7 +33,8 @@ pub mod pointer;
 mod provider;
 mod screen;
 mod session;
-// One of the two modules with `unsafe`; `gst_block` is the other.
+// One of the modules with `unsafe`; `gst_block` and `playback_signals` are
+// the others.
 #[allow(unsafe_code)]
 mod surface;
 pub mod target;
