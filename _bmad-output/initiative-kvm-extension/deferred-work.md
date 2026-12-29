@@ -54,18 +54,23 @@
 - source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
   summary: Closing the settings takes control again of a source that got another address under the same name.
   evidence: `apply_sources` calls a source the same when its name is the same, so `panel_resume_kvm` stays set. Was so before T5c. A fix has to compare what the source connects to; the key of a network source is its id and does not change with the address.
+  status: done 2026-12-29 — fixed in T12: `apply_sources` compares what the source connects to.
 - source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
   summary: Control can start while the feeds or apps list is open; the pointer is then hidden while the mouse still goes to the list.
   evidence: Found by reading. `handle_keyboard_input` checks `modal_open()` but not `list_open()` before triple Right Ctrl; `feed N` to a source left controlled does the same.
+  status: done 2026-12-29 — fixed in T12.
 - source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
   summary: On Linux and macOS the pointer appears over the picture while controlling when it touches a screen edge.
   evidence: Found by reading. `apply_cursor_visibility` returns early while controlling only on Windows.
+  status: done 2026-12-29 — fixed in T12.
 - source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
   summary: When the connection of a controlled source is lost, control stays on and the pointer stays hidden.
   evidence: `mark_target_unavailable` shows "Control lost" but does not switch control off. Perhaps wanted, because control goes on after a reconnect: decide first.
+  status: done 2026-12-29 — done in T12 (item 6.5): control goes off and comes back only within the waiting time.
 - source_plan: `_bmad-output/plan-t5c-control-and-fps.md`
   summary: After losing and getting back the focus the pointer may be free while control is on.
   evidence: Not verified. `Focused(false)` releases the keys but `Focused(true)` does not confine the pointer again. To settle: try it on X11, Wayland, Windows and macOS.
+  status: done 2026-12-29 — fixed in T12: the pointer is grabbed again on focus. Not tried on a real desktop.
 - source_plan: `_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md` (item 4.6)
   summary: Unconfirmed: one slow frame may switch frame-rate limiting off until the feed changes.
   evidence: Found by reading, not seen happening. In the throttling at the end of the capture loop (`cli_interface/src/capture_loop.rs`, `frame_accumulator`), the total is only reset after a sleep of more than 1 ms. Once it reaches the frame interval no sleep happens, so it is never reset; the cap at twice the interval does not help. Only a feed switch or a read error resets it. No test runs this code; the `test_adaptive_pacing_*` tests in `main.rs` test a copy of the calculation.
@@ -189,3 +194,6 @@
 - source_plan: `_bmad-output/plan-t11-rdp-sound.md`
   summary: While the next source opens, a sound that newly begins on the old RDP or SPICE connection can be heard for a moment.
   evidence: Found by the T11 fix review. `SoundFeed::stop` does not prevent a later `start`, and the old connection runs until the new source is in place.
+- source_plan: `_bmad-output/plan-t12-system-keys.md`
+  summary: Unverified: Windows+L during control may not lock this computer, because the hook keeps the Windows key from Windows (medium).
+  evidence: Press Windows+L on a real Windows computer while control is on.

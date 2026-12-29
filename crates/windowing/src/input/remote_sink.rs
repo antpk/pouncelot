@@ -584,6 +584,13 @@ impl InputSink for RemoteSink {
         self.slot.queue_load(self.slot.current_gen())
     }
 
+    /// Whether the source can take input right now: the slot has a live
+    /// sender for its current generation. A connection that is down, or a
+    /// newer one that has not gone online yet, answers `Some(false)`.
+    fn connected(&self) -> Option<bool> {
+        Some(self.queue_load().is_some())
+    }
+
     /// `false`: the server holds each key down until its release, so an
     /// accepted press must not cancel an owed release (matrix row *Full
     /// channel*; the window honours this in `forward_kvm_key_press`).
@@ -631,6 +638,30 @@ mod tests {
         let slot = Arc::new(InputSlot::new());
         slot.begin_connection();
         RemoteSink::new(slot, InputDialect::Keysyms)
+    }
+
+    /// The window gates control on this: `Some(true)` only while the slot has
+    /// a live sender, `Some(false)` once the connection is down — including
+    /// after a newer connection began and has not gone online yet.
+    #[test]
+    fn connected_follows_the_slot() {
+        let (sink, _rx) = live_sink();
+        assert_eq!(sink.connected(), Some(true), "an online slot takes input");
+
+        let sink = offline_sink();
+        assert_eq!(sink.connected(), Some(false), "a slot that never went online does not");
+
+        let slot = Arc::new(InputSlot::new());
+        let gen = slot.begin_connection();
+        let rx = slot.go_online(gen).expect("slot online");
+        let sink = RemoteSink::new(slot.clone(), InputDialect::Keysyms);
+        assert_eq!(sink.connected(), Some(true));
+
+        // A new connection resets the slot: the sink follows the current
+        // generation, so control is off until that driver goes online.
+        let _new_gen = slot.begin_connection();
+        assert_eq!(sink.connected(), Some(false), "a newer connection is not online yet");
+        drop(rx);
     }
 
     #[test]

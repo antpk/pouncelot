@@ -46,6 +46,17 @@ wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
+# win_key_hook: the low-level keyboard hook for Alt+Tab and the Windows key.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 # mac_gl: Macs without Metal draw through the system's OpenGL. "angle" is what
 # builds wgpu's OpenGL part on a Mac; nothing of ANGLE itself is used.
 [target.'cfg(target_os = "macos")'.dependencies]

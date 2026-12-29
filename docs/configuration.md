@@ -157,12 +157,17 @@ Common fields:
 | `cursor_dot_in_kvm` | bool | `true` | Show the dot while controlling a target |
 | `kvm_gesture` | enum | `hold_right_ctrl` | `hold_right_ctrl`, `hold_mouse_buttons`, `triple_right_ctrl` |
 | `kvm_hold_seconds` | float | `1.0` | `0.3`–`5.0` seconds for hold-to-control and hold `Esc`/`Q` to quit |
+| `kvm_lost_timeout_seconds` | float | `5.0` | `0.0`–`60.0` seconds to wait for a source that went missing. Control comes back only if the source returns in this time; `0` = no waiting, control goes off at once and does not come back |
 | `numeric_keys` | object | `enabled: true` | `mapping` defaults to `"0"`→`0` .. `"9"`→`9` |
 | `cycling` | object | `enabled: true` | `next_key: "Tab"`, `prev_key: "Shift+Tab"` |
 | `edge_detection` | object | `enabled: true` | `sensitivity: 20`, `edges: [top, bottom, left, right]`, `trigger_action: "sidebar"`. Only `sensitivity` has an effect |
 | `pulse_confirmation` | object | `enabled: true` | `duration_ms: 300`, `color: "cyan"`. No effect yet |
 
 Hotkey bindings take an optional single modifier (`Shift`, `Ctrl`/`Control`, `Alt`, `Meta`/`Super`) plus one key name from: `Tab`, `Escape`, `Enter`/`Return`, `Space`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `Backspace`, `F1`–`F12`, `F`. Duplicates fail validation (except the default `fullscreen_key`, which disables itself if taken).
+
+While you control a source, the pointer comes back as soon as the connection to it is lost, and everything held down there is released once it is reachable again. Control goes on if the source returns within `kvm_lost_timeout_seconds` and you did nothing else meanwhile: switching the source, opening the settings or a list, leaving the window or making the control gesture ends the wait.
+
+On Windows, the Windows keys, Alt+Tab, Alt+Esc and Ctrl+Esc go to the source while you control it and the window has the focus. Ctrl+Alt+Del always stays with this computer, and keys sent by other programs (remote desktop tools, the on-screen keyboard) are not caught.
 
 ### `pipeline`
 

@@ -121,7 +121,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
   - Start Pouncelot with the card unplugged, then plug it in: the picture and its own sound come back (5.11), never a microphone.
   - Choose it again while it is still away: the message comes again, and it still comes back once plugged in.
   - Pull only the card's HDMI cable: that is not a lost card.
-- 1.6 Listen to the new player (T9 tested it only with plain data, never with a sound device):
+- 1.6 Listen to the new player (T9 tested it only with plain data, never with a sound device). T12 added system keys and a lost connection at the end:
   - A sound device that does not offer 16-bit 48 kHz stereo (another format, rate or number of channels) plays, at the right pitch and with left and right the right way round.
   - A capture card with mono or 44.1 kHz sound plays at the right pitch and speed, on both sides.
   - Switching sources is silent at once, and no old sound comes back later.
@@ -148,6 +148,22 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - Change the screen resolution on the machine while sound plays: the session stays and the sound goes on.
     - Stop the sound and start it again after a minute; change the machine's default sound format while it plays.
   - A card whose sound appears later than its picture gets its sound within a few seconds. A card whose sound is never found stays silent, and the log says so once.
+  - System keys on a real Windows computer (6.2, T12 tested it only as plain code on Linux). During control:
+    - Alt+Tab, held and tapped several times, switches windows on the source and never here; Alt is not left down on either side.
+    - The Windows key alone opens the source's menu, never this Start menu. Windows+R, Windows+E, Windows+Tab and Windows+arrows act on the source.
+    - Alt+Esc and Ctrl+Esc go to the source. AltGr typing works on a non-English layout.
+    - Hold the Windows key, or Alt+Tab, while control stops (Right Ctrl, focus lost): nothing sticks here or there, and no Start menu opens.
+    - Windows+L during control: does it still lock this computer? The hook keeps the Windows key from Windows, so it may not.
+    - Windows+L and a UAC prompt, also while holding keys: after coming back nothing is stuck on either side.
+    - Turn the on-screen keyboard or a remote desktop tool on: its keys behave as before.
+    - Kill Pouncelot (Task Manager) while control is on: this computer's keys work at once.
+    - Leave control on for an hour, then try Alt+Tab again: the hook is still there.
+    - If a system key still acts here while the window has the focus, look for the hook warning in the log.
+  - A lost connection (6.5), on Windows and on a Mac, with each kind of source at hand:
+    - Cut the connection while keys and a mouse button are held: the pointer is free at once; on the source nothing is held after the connection is back.
+    - Back within 5 seconds: control goes on. Later: control stays off.
+    - Switch source, open the settings or a list, or click another window during the wait: control does not come back.
+    - On a Mac: check where the pointer goes during control (it is hidden but not held in the window).
 
 ## Step 2: Tidy the repository
 
@@ -241,7 +257,7 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
 ## Step 6: Windows and macOS gaps
 
 - 6.1 Whatever step 1 finds.
-- 6.2 Windows: Alt+Tab and the Windows key go to the source, only while control is on and the window has focus. A keyboard hook on its own thread behind `InhibitBackend`. 200 lines, **high risk: stuck keys**. Existing ticket 2.7.
+- 6.2 Windows: Alt+Tab and the Windows key go to the source, only while control is on and the window has focus. A keyboard hook on its own thread behind `InhibitBackend`. 200 lines, **high risk: stuck keys**. Existing ticket 2.7. **Done 2026-12-29** (`plan-t12-system-keys.md`); not tried on a real Windows computer yet (1.6).
 - 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE to work on Windows, checked in a VM first because step 1 comes later.
 - 6.4 Capture cards on Windows and macOS: last. Without the CH9329 there, such a computer can be watched but not controlled. Existing ticket 4.1.
 - 6.5 Control when the connection is lost (owner, 2026-12-27; found by T5c). Done with T12 because it is the same code, but in its own commits and on all three systems.
@@ -250,6 +266,7 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
   - Nothing stays held down: every key and button pressed before the loss is released, on the source too once it is reachable again.
   - Four smaller findings of T5c, each checked first and fixed only if real: control can start behind an open feeds or apps list; the settings take control again of a source whose address changed under the same name; the pointer shows over the picture at a screen edge while controlling (Linux, macOS); after losing and regaining focus the pointer may be free while control is on.
   - Two facts from the review of T5c (4.13, `review-t3-t4-t5c.md`): on macOS the pointer is hidden but never held in the window, because winit 0.30 does not support `Confined` there, only `Locked`, and `capture_pointer` ignores the error; and the pointer can be captured while the window does not have the focus (`feed N` or a changed settings file that lands on a controlled source, closing the settings).
+  - **Done 2026-12-29** (`plan-t12-system-keys.md`). The default is 5 seconds, 0 means control does not come back. All findings but one are fixed; the macOS pointer stays as it is, because `Locked` stops the pointer position from changing, which our absolute positions need. Not tried on a real computer yet (1.6).
 
 Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the Mac (after the friend's result), paid signing.
 

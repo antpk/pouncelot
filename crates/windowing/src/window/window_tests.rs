@@ -3656,6 +3656,36 @@ fn dot_is_shown_follows_the_switches_and_the_control_state() {
     }
 }
 
+/// The cursor visibility decision: `None` while controlling (the pointer
+/// belongs to the target), else the current visibility state.
+#[test]
+fn cursor_visibility_decision_is_none_while_controling_and_some_otherwise() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    // wm_with_fake_sink turns control on; turn it off for the first part.
+    set_kvm(&mut wm, false);
+
+    // Control off: the decision is the current visibility state.
+    wm.cursor_visible = false;
+    assert_eq!(wm.cursor_visibility_decision(), Some(false));
+    wm.cursor_visible = true;
+    assert_eq!(wm.cursor_visibility_decision(), Some(true));
+
+    // Control on: no visibility change is applied (None).
+    set_kvm(&mut wm, true);
+    wm.cursor_visible = false;
+    assert_eq!(
+        wm.cursor_visibility_decision(),
+        None,
+        "controlling: the decision is None regardless of cursor_visible"
+    );
+    wm.cursor_visible = true;
+    assert_eq!(
+        wm.cursor_visibility_decision(),
+        None,
+        "controlling: the decision is None regardless of cursor_visible"
+    );
+}
+
 #[test]
 fn live_apply_screenshot_directory() {
     let mut wm = wm_running(two_source_config());
@@ -3834,6 +3864,27 @@ fn live_source_removal_of_the_active_source_disarms_panel_resume() {
         }
         other => panic!("expected ApplySources, got {other:?}"),
     }
+}
+
+#[test]
+fn live_source_with_a_new_address_under_the_same_name_disarms_panel_resume() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    let at = |host: &str| {
+        let mut config = two_source_config();
+        config.devices[1].by_id = String::new();
+        config.devices[1].vnc = Some(pouncelot_config::VncConfig { host: host.into(), ..Default::default() });
+        config
+    };
+    wm.set_app_config(at("first"));
+    wm.set_device_names(vec!["A".into(), "B".into()]);
+    wm.active_feed = 1;
+    wm.panel_resume_kvm = true;
+
+    wm.apply_sources(&at("first").devices, &at("second").devices);
+
+    assert_eq!(wm.active_feed(), 1, "still the source called B");
+    assert!(!wm.panel_resume_kvm, "B is another computer now");
 }
 
 #[test]
@@ -4940,6 +4991,43 @@ fn triple_right_ctrl_still_switches_off_after_the_source_stops_taking_input() {
     assert_eq!(fake.take(), vec![]);
 }
 
+#[test]
+fn triple_right_ctrl_does_not_start_control_when_a_list_is_open() {
+    let (mut wm, _fake) = wm_with_fake_sink();
+    // Start Passive so the gesture would reach Active if allowed.
+    set_kvm(&mut wm, false);
+
+    // Open a list (feeds or apps) — control must not start behind it.
+    use crate::feed_menu::{ListAction, ListKind};
+    wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+
+    // The triple-Ctrl gesture completes but must not start control.
+    assert!(!wm.triple_ctrl_press());
+    assert!(!wm.triple_ctrl_press());
+    assert!(wm.triple_ctrl_press());
+
+    // Control stays Passive because the list is open.
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+}
+
+#[test]
+fn sync_pointer_to_control_turns_control_off_when_a_list_is_open() {
+    let (mut wm, _sink_a, _sink_b) = wm_two_targets_control_on_first();
+    // Control is Active from the helper.
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+
+    // Open a list — sync_pointer_to_control should turn control off.
+    use crate::feed_menu::{ListAction, ListKind};
+    wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+
+    // Force a sync (as happens after a source switch or list change).
+    wm.sync_pointer_to_control();
+
+    // Control is now Passive because a list is open.
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(!wm.pointer_captured);
+}
+
 // --- Control ("KVM Active") is per source: the pointer must follow it ---
 //
 // The pointer (confined + hidden) used to stay captured when a source change
@@ -4968,7 +5056,9 @@ fn wm_two_targets_control_on_first() -> (WindowManager, RecordingSink, Recording
     wm.set_app_config(two_source_config());
     wm.set_device_names(vec!["A".into(), "B".into()]);
     // Both targets are Passive (with_sinks starts Passive); taking control on
-    // the active one must capture the pointer for real.
+    // the active one must capture the pointer for real. Focus first so the
+    // capture succeeds (capture_pointer is gated on focus).
+    wm.set_focused(true);
     wm.set_kvm_state(KvmState::Active);
     assert!(wm.pointer_captured, "control is on: the pointer must be captured");
     // Empty both sinks: the helper's own SetForwarding(true) is not the test's.
@@ -5295,6 +5385,8 @@ fn wm_two_targets_kvm_named() -> (WindowManager, RecordingSink, RecordingSink) {
     cfg.devices[1].kvm = Some(b_kvm());
     wm.set_app_config(cfg);
     wm.set_device_names(vec!["A".into(), "B".into()]);
+    // Focus first so the capture succeeds (capture_pointer is gated on focus).
+    wm.set_focused(true);
     wm.set_kvm_state(KvmState::Active);
     assert!(wm.pointer_captured, "control is on: the pointer must be captured");
     sink_a.take();
@@ -5353,4 +5445,571 @@ fn a_changed_list_lands_the_pointer_on_the_new_sources_control() {
         !wm.pointer_captured,
         "the pointer does not outlive the controlled source it was captured for"
     );
+}
+
+// ---- Task D: losing control when the controlled source goes away ----
+//
+// There is no third control state: on a loss control goes off at once and
+// the window only remembers until when it may turn it on again. The tests
+// drive `poll_control_connection` with made-up `Instant`s — never sleep.
+
+/// Control on through the real transitions: pointer captured, forwarding
+/// on, and the sink log cleared. `wm_with_fake_sink` only sets the manager
+/// state, so the transitions have to run here.
+fn wm_controlled() -> (WindowManager, RecordingSink) {
+    let (mut wm, sink) = wm_with_fake_sink();
+    // Focus first so the capture succeeds (capture_pointer is gated on focus).
+    wm.set_focused(true);
+    wm.set_kvm_state(KvmState::Passive);
+    wm.set_kvm_state(KvmState::Active);
+    sink.take();
+    (wm, sink)
+}
+
+/// The shared shape of "the wait ends" tests: control on, the source goes
+/// away and the wait is running — then `end_the_wait` runs, and the source
+/// comes back. Control must stay off and the sink must see nothing.
+fn wait_ends_with(end_the_wait: impl FnOnce(&mut WindowManager, &RecordingSink, Instant)) {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    assert!(wm.resume_until.is_some(), "the wait is running before the action");
+    sink.take();
+
+    end_the_wait(&mut wm, &sink, t0);
+
+    assert!(wm.resume_until.is_none(), "the action ended the wait");
+    sink.set_connected(Some(true));
+    sink.take();
+    wm.poll_control_connection(t0 + Duration::from_secs(1));
+    wm.poll_control_connection(t0 + Duration::from_secs(6));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive, "control stays off after the source returns");
+    assert_eq!(sink.take(), vec![], "and the sink sees nothing");
+}
+
+#[test]
+fn a_control_hold_under_way_is_not_overtaken_by_the_source_coming_back() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    press_right_ctrl(&mut wm, t0);
+    assert!(wm.hold_gesture.running().is_some(), "setup: the hold runs during the wait");
+    sink.set_connected(Some(true));
+    sink.take();
+    // Also past the deadline: the hold decides, and it means "leave control".
+    wm.poll_control_connection(t0 + Duration::from_secs(1));
+    wm.poll_control_connection(t0 + Duration::from_secs(6));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.hold_gesture.running().is_some(), "the hold is not cancelled");
+    assert!(!hold_fires(&mut wm, t0 + Duration::from_secs(6)));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.resume_until.is_none());
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn a_drag_on_the_bar_ends_the_wait() {
+    wait_ends_with(|wm, _, t0| {
+        wm.bar_press = crate::window::BarPress::Dragging;
+        wm.poll_control_connection(t0 + Duration::from_millis(100));
+    });
+}
+
+#[test]
+fn a_button_pressed_on_the_bar_does_not_end_the_wait() {
+    // The first of the two buttons of the "hold both" gesture may land on
+    // the bar; the wait has to live for the gesture to mean "leave control".
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    wm.bar_press = crate::window::BarPress::Down(egui::pos2(1.0, 1.0));
+    wm.poll_control_connection(t0 + Duration::from_millis(16));
+    assert!(wm.resume_until.is_some());
+}
+
+#[test]
+fn a_source_lost_while_the_window_is_away_is_not_waited_for() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    wm.set_focused(false);
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    assert!(wm.resume_until.is_none(), "the user is doing something else already");
+    wm.set_focused(true);
+    sink.set_connected(Some(true));
+    wm.poll_control_connection(t0 + Duration::from_secs(1));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+}
+
+#[test]
+fn switching_to_a_source_left_in_control_while_unfocused_does_not_capture_until_focus() {
+    // Build a WindowManager with two sources, both Passive initially.
+    let (sink_a, sink_b) = (RecordingSink::default(), RecordingSink::default());
+    let mut wm = WindowManager::new(
+        WindowConfig::default(),
+        AppConfig::default(),
+        device_manager::YuvColorRange::default(),
+        0.0,
+        1.0,
+        2,
+    );
+    wm.set_kvm_manager(KvmManager::with_sinks(vec![
+        Box::new(sink_a.clone()),
+        Box::new(sink_b.clone()),
+    ]));
+    wm.set_app_config(two_source_config());
+    wm.set_device_names(vec!["A".into(), "B".into()]);
+
+    // The window starts unfocused (WindowManager::new sets focused=false).
+    assert!(!wm.is_focused());
+
+    // Leave B in control: switch to B, then set its manager state to Active.
+    wm.switch_feed(2); // Now B is the active feed.
+    set_kvm(&mut wm, true); // B's manager state is now Active.
+
+    // The pointer is NOT captured because the window is unfocused.
+    assert!(
+        !wm.pointer_captured,
+        "unfocused: no capture even if a source is in control"
+    );
+
+    // Now switch away and back to B to trigger sync_pointer_to_control.
+    wm.switch_feed(1); // Switch to A (Passive).
+    wm.switch_feed(2); // Switch back to B (Active).
+
+    // Still not captured because unfocused.
+    assert!(
+        !wm.pointer_captured,
+        "switching to a controlled source while unfocused does not capture"
+    );
+
+    // Focus returns: the pointer is captured.
+    wm.set_focused(true);
+    assert!(
+        wm.pointer_captured,
+        "focus returns: the pointer is captured again"
+    );
+}
+
+#[test]
+fn losing_the_source_takes_control_off_and_releases() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    assert!(wm.pointer_captured);
+
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(!wm.pointer_captured, "the pointer is free with control off");
+    assert_eq!(
+        sink.take(),
+        vec![Call::SetForwarding(false), Call::ReleaseAll],
+        "the sink got the releases"
+    );
+    // The wait: five seconds from the loss poll (the default timeout).
+    assert_eq!(wm.resume_until, Some(t0 + Duration::from_secs(5)));
+
+    // The forward path is gated on `kvm_active && focused`
+    // (handle_keyboard_input): during the wait control is off even though
+    // the window is focused, so a key press stays local — the sink saw
+    // nothing but the loss releases.
+    assert!(wm.is_focused());
+    assert!(!wm.kvm_active_state());
+}
+
+#[test]
+fn source_back_within_the_wait_takes_control_on_again() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    sink.take();
+
+    sink.set_connected(Some(true));
+    wm.poll_control_connection(t0 + Duration::from_secs(3));
+
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+    assert!(wm.resume_until.is_none(), "the wait ends with the return");
+    // Coming back re-enables forwarding, then releases so the target's
+    // stale state is cleared before any new input: ReleaseAll is the first
+    // release/press call the sink sees after the return.
+    assert_eq!(sink.take(), vec![Call::SetForwarding(true), Call::ReleaseAll]);
+}
+
+#[test]
+fn source_back_after_the_wait_stays_off() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    sink.take();
+
+    sink.set_connected(Some(true));
+    // Past the five-second wait.
+    wm.poll_control_connection(t0 + Duration::from_secs(6));
+
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.resume_until.is_none(), "the wait ran out");
+    assert_eq!(sink.take(), vec![], "nothing reaches the sink once the wait ran out");
+
+    // Later polls with the source there change nothing either.
+    wm.poll_control_connection(t0 + Duration::from_secs(30));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn a_zero_wait_never_brings_control_back() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    // The live-apply path, the way the setting reaches the window.
+    let input = pouncelot_config::InputConfig {
+        kvm_lost_timeout_seconds: 0.0,
+        ..Default::default()
+    };
+    wm.apply_input_config(&input);
+
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.resume_until.is_none(), "a zero waiting time sets no deadline");
+    sink.take();
+
+    sink.set_connected(Some(true));
+    wm.poll_control_connection(t0 + Duration::from_secs(1));
+    wm.poll_control_connection(t0 + Duration::from_secs(60));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn a_lost_timeout_outside_the_range_counts_as_five() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    for (secs, expected) in [
+        (f64::NAN, 5.0),
+        (f64::INFINITY, 5.0),
+        (-1.0, 5.0),
+        (60.1, 5.0),
+        (12.0, 12.0),
+        (0.0, 0.0),
+        (60.0, 60.0),
+    ] {
+        let input = pouncelot_config::InputConfig {
+            kvm_lost_timeout_seconds: secs,
+            ..Default::default()
+        };
+        wm.apply_input_config(&input);
+        assert_eq!(wm.kvm_lost_timeout, expected, "kvm_lost_timeout_seconds = {secs}");
+    }
+}
+
+#[test]
+fn switching_feed_ends_the_wait() {
+    wait_ends_with(|wm, _sink, _t0| {
+        wm.change_feed_state(1);
+    });
+}
+
+#[test]
+fn opening_settings_ends_the_wait() {
+    wait_ends_with(|wm, _sink, _t0| {
+        wm.open_settings_panel(Section::Sources);
+    });
+}
+
+#[test]
+fn opening_a_list_ends_the_wait() {
+    use crate::feed_menu::{FeedInfo, FeedKind, ListAction, ListKind};
+
+    wait_ends_with(|wm, _sink, _t0| {
+        let feeds = ["A", "B"]
+            .iter()
+            .map(|n| FeedInfo { name: n.to_string(), kind: FeedKind::Capture })
+            .collect();
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feeds(feeds, tx, _rx);
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        assert!(wm.list_open());
+    });
+}
+
+#[test]
+fn focus_lost_and_regained_ends_the_wait() {
+    wait_ends_with(|wm, _sink, _t0| {
+        wm.set_focused(false);
+        wm.set_focused(true);
+    });
+}
+
+#[test]
+fn a_control_gesture_while_waiting_leaves_control_off() {
+    wait_ends_with(|wm, _sink, _t0| {
+        // Triple Right Ctrl: the wait ends and control stays off.
+        assert!(!wm.triple_ctrl_press());
+        assert!(!wm.triple_ctrl_press());
+        assert!(wm.triple_ctrl_press());
+        assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    });
+}
+
+#[test]
+fn a_changed_source_list_ends_the_wait() {
+    wait_ends_with(|wm, _sink, _t0| {
+        // Capture-only devices (no KVM config): reconcile rebuilds them as
+        // see-only targets without spawning workers.
+        let old_cfg = two_source_config();
+        let mut new_cfg = two_source_config();
+        new_cfg.devices.pop();
+        wm.apply_sources(&old_cfg.devices, &new_cfg.devices);
+    });
+}
+
+#[test]
+fn a_gamestream_like_sink_answers_through_the_network_status() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    // GameStream cannot tell whether the source is connected itself.
+    sink.set_connected(None);
+    assert!(wm.source_connected(), "nothing heard yet counts as connected");
+
+    // Unreachable: control goes off and the wait starts.
+    wm.set_network_status(Some(NetworkFeedStatus::HostUnreachable));
+    assert!(!wm.source_connected());
+    wm.poll_control_connection(t0);
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.resume_until.is_some());
+    sink.take();
+
+    // Streaming again within the wait: control comes back.
+    wm.set_network_status(Some(NetworkFeedStatus::Streaming));
+    assert!(wm.source_connected());
+    wm.poll_control_connection(t0 + Duration::from_secs(2));
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+    assert_eq!(sink.take(), vec![Call::SetForwarding(true), Call::ReleaseAll]);
+}
+
+#[test]
+fn a_ch9329_like_sink_is_never_lost() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    // CH9329 reports no connection state and there is no network status:
+    // a loss must never be invented.
+    sink.set_connected(None);
+    assert!(wm.network_streaming.is_none());
+
+    for i in 0..5 {
+        wm.poll_control_connection(t0 + Duration::from_secs(i));
+    }
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+    assert!(wm.resume_until.is_none());
+    assert_eq!(sink.take(), vec![]);
+}
+
+// ============================================================
+// T12 task G: keys the Windows hook swallowed (6.2 wiring)
+// ============================================================
+
+use crate::hook_logic::{KeyOrder, Record};
+use crate::shortcut_inhibit::InhibitBackend;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// What a fake hook backend was asked to do.
+#[derive(Default)]
+struct HookShared {
+    /// Records the next `collect` hands over (drained on each call).
+    scripted: Vec<Record>,
+    /// When set, the next `collect` also reports keys lost.
+    lost: bool,
+    /// How many times `collect` was called.
+    collect_calls: usize,
+}
+
+#[derive(Clone, Default)]
+struct HookBackend(Rc<RefCell<HookShared>>);
+
+struct BoxedHook(HookBackend);
+
+impl HookBackend {
+    fn boxed(&self) -> Box<dyn InhibitBackend> {
+        Box::new(BoxedHook(self.clone()))
+    }
+}
+
+impl InhibitBackend for BoxedHook {
+    fn acquire(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn release(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn collect(&mut self, order: &mut KeyOrder) -> bool {
+        let mut s = self.0 .0.borrow_mut();
+        s.collect_calls += 1;
+        for rec in s.scripted.drain(..) {
+            order.push(rec);
+        }
+        std::mem::take(&mut s.lost)
+    }
+}
+
+/// A window with control on through the real transitions, focused, and a
+/// fake hook backend attached — the inhibitor ends up engaged.
+fn wm_with_hook_backend() -> (WindowManager, RecordingSink, HookBackend) {
+    let (mut wm, sink) = wm_with_fake_sink();
+    let hook = HookBackend::default();
+    wm.shortcut_inhibit.attach_backend(hook.boxed());
+    wm.set_kvm_state(KvmState::Passive);
+    wm.set_kvm_state(KvmState::Active);
+    wm.set_focused(true);
+    let _ = sink.take();
+    (wm, sink, hook)
+}
+
+fn hook_rec(scan: u16, down: bool, swallowed: bool) -> Record {
+    Record {
+        scan,
+        down,
+        swallowed,
+    }
+}
+
+#[test]
+fn hook_keys_go_out_in_order_around_passed_ones() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    // Alt (passed) then Tab (swallowed by the hook).
+    hook.0.borrow_mut().scripted =
+        vec![hook_rec(0x38, true, false), hook_rec(0x0F, true, true)];
+    // winit delivers Alt: the Tab was recorded AFTER it, so nothing goes out yet.
+    wm.forward_hook_keys_before(0x38, true);
+    assert_eq!(sink.take(), vec![]);
+    // Idle: the leading swallowed Tab goes out now.
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![Call::KeyDown(KeyCode::Tab, 0)]);
+}
+
+#[test]
+fn swallowed_windows_key_precedes_passed_key_and_sets_the_gui_bit() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    hook.0.borrow_mut().scripted =
+        vec![hook_rec(0xE05B, true, true), hook_rec(0x13, true, false)];
+    // winit delivers R: the swallowed SuperLeft goes out BEFORE the call returns.
+    wm.forward_hook_keys_before(0x13, true);
+    assert_eq!(sink.take(), vec![Call::KeyDown(KeyCode::SuperLeft, 0x08)]);
+    assert_eq!(wm.hook_win, 1);
+    // winit does not see the swallowed Windows key: the GUI bit rides
+    // along on the next forwarded press.
+    wm.forward_kvm_key_press(KeyCode::KeyR, KeyText::NoCharacter);
+    assert_eq!(sink.take(), vec![Call::KeyDown(KeyCode::KeyR, 0x08)]);
+    // The release clears the bit BEFORE it goes out, so its own modifier
+    // byte is clean and later presses carry no GUI bit.
+    hook.0.borrow_mut().scripted = vec![hook_rec(0xE05B, false, true)];
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![Call::KeyUp(KeyCode::SuperLeft, 0)]);
+    assert_eq!(wm.hook_win, 0);
+    wm.forward_kvm_key_press(KeyCode::KeyR, KeyText::NoCharacter);
+    assert_eq!(sink.take(), vec![Call::KeyDown(KeyCode::KeyR, 0)]);
+}
+
+#[test]
+fn control_off_releases_a_forwarded_windows_key_and_drops_queued_records() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    hook.0.borrow_mut().scripted =
+        vec![hook_rec(0xE05B, true, true), hook_rec(0x13, true, false)];
+    wm.forward_hook_keys_before(0x13, true);
+    assert_eq!(sink.take(), vec![Call::KeyDown(KeyCode::SuperLeft, 0x08)]);
+    // A record that stays queued: nothing in it winit can match yet.
+    hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
+    wm.forward_hook_keys_before(0x99, true);
+    // Control off: the forwarded Windows key is released by the usual
+    // release-all, and the queued record is forgotten.
+    wm.set_kvm_state(KvmState::Passive);
+    let calls = sink.take();
+    assert!(
+        calls.contains(&Call::ReleaseAll),
+        "release-all missing: {:?}",
+        calls
+    );
+    assert_eq!(wm.hook_win, 0);
+    // Control on again: the queued record must not be sent.
+    wm.set_kvm_state(KvmState::Active);
+    wm.set_focused(true);
+    let _ = sink.take(); // the re-engagement's own SetForwarding(true)
+    wm.forward_hook_keys_before(0x38, true);
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn focus_lost_and_source_switch_drop_queued_hook_records() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
+    wm.forward_hook_keys_before(0x99, true); // queued, nothing matched
+    // Focus lost and regained: the record is dropped.
+    wm.set_focused(false);
+    wm.set_focused(true);
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![]);
+    // Source switch to a target that stays ACTIVE: the inhibitor does not
+    // let go, so only the explicit forget in `change_feed_state` can drop
+    // the queued record — and nothing stale may reach the new source.
+    wm.switch_feed(2);
+    let _ = sink.take(); // the switch's own ReleaseAll to the old target
+    set_kvm(&mut wm, true);
+    wm.set_focused(true);
+    hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
+    wm.forward_hook_keys_before(0x99, true); // queued, nothing matched
+    wm.change_feed_state(0);
+    let _ = sink.take(); // the switch's own ReleaseAll to the old target
+    wm.forward_hook_keys_before(0x38, true);
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn collect_reporting_lost_keys_releases_everything() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
+    hook.0.borrow_mut().lost = true;
+    wm.kvm_mouse_buttons = 0x01;
+    wm.kvm_delivered_buttons = 0x01;
+    wm.forward_hook_keys_before(0x38, true);
+    let calls = sink.take();
+    assert!(
+        calls.contains(&Call::ReleaseAll),
+        "release-all missing: {:?}",
+        calls
+    );
+    assert_eq!(wm.kvm_mouse_buttons, 0, "a button still held is not pressed again");
+    assert_eq!(wm.kvm_delivered_buttons, 0);
+    // The scripted record was handed over but the queue was cleared:
+    // it must never be sent.
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn an_open_list_does_not_forward_hook_records() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    wm.list_menu.open(crate::feed_menu::ListKind::Feeds, &[]);
+    hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
+    wm.forward_hook_keys_before(0x38, true);
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn a_disengaged_inhibitor_is_never_asked_to_collect() {
+    let (mut wm, _sink, hook) = wm_with_hook_backend();
+    // Control off: the inhibitor is out, so the backend is not asked.
+    wm.set_kvm_state(KvmState::Passive);
+    assert_eq!(hook.0.borrow().collect_calls, 0);
+    wm.forward_hook_keys_before(0x38, true);
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(hook.0.borrow().collect_calls, 0);
 }

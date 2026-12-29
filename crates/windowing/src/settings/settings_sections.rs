@@ -14,7 +14,7 @@
 use egui::{Color32, FontId, RichText, Vec2};
 use pouncelot_config::{
     normalize_key_binding, AppConfig, Edge, FieldError, InputConfig, KVM_HOLD_SECONDS_RANGE,
-    KvmGesture,
+    KVM_LOST_TIMEOUT_RANGE, KvmGesture,
 };
 use winit::keyboard::KeyCode;
 
@@ -732,6 +732,24 @@ pub fn render_input(
                         .suffix(" s"),
                 )
                 .changed();
+            ui.end_row();
+            ui.label(text(s, "Wait for a lost source"));
+            c |= ui
+                .add(
+                    egui::DragValue::new(&mut config.input.kvm_lost_timeout_seconds)
+                        .range(KVM_LOST_TIMEOUT_RANGE)
+                        .speed(0.1)
+                        .fixed_decimals(1)
+                        .suffix(" s"),
+                )
+                .changed();
+            ui.end_row();
+            ui.label("");
+            ui.label(
+                RichText::new("Control comes back if the source returns in this time; 0 = never")
+                    .size(21.0 * s)
+                    .color(OVERLAY_TEXT_DIM),
+            );
             ui.end_row();
 
             let e = &mut config.input.edge_detection;

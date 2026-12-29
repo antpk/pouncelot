@@ -164,6 +164,11 @@ impl Default for GameStreamSink {
 }
 
 impl InputSink for GameStreamSink {
+    /// `false`: the host holds each key down until its own release.
+    fn press_replaces_state(&self) -> bool {
+        false
+    }
+
     fn key_down(&mut self, key_code: KeyCode, modifiers: u8) -> Result<bool, SinkError> {
         if vk_for_key(key_code).is_none() {
             log::debug!("GameStreamSink: unmapped key {:?}, dropping", key_code);
@@ -286,10 +291,12 @@ impl InputSink for GameStreamSink {
         if !enabled {
             // Best-effort release so the host is not left with stuck keys or
             // buttons; always report success — a failed disable must not make
-            // callers retry forever.
+            // callers retry forever. A release that was *not* accepted stays
+            // tracked, so a later release re-emits it: clearing the state here
+            // would strand those keys on the host for good.
             let _ = self.release_tracked();
-            self.held_keys.clear();
-            self.last_mask = 0;
+            // Absolute mode is reset either way — it is local state about how
+            // the pointer was last sent, not something the host holds down.
             self.absolute_active = false;
         }
         Ok(true)
@@ -336,6 +343,13 @@ impl InputSink for GameStreamSink {
 mod tests {
     use super::*;
 
+    /// Moonlight keeps each key down until its own release, so a later press
+    /// must not cancel a release that is still owed.
+    #[test]
+    fn a_press_does_not_replace_an_owed_release() {
+        assert!(!GameStreamSink::new().press_replaces_state());
+    }
+
     #[test]
     fn key_down_unmapped_key_is_dropped() {
         let mut sink = GameStreamSink::new();
@@ -365,11 +379,27 @@ mod tests {
         let mut sink = GameStreamSink::new();
         assert_eq!(sink.set_forwarding(false), Ok(true));
         assert_eq!(sink.set_forwarding(true), Ok(true));
-        // Disabling resets tracked state even when releases fail.
-        sink.last_mask = 0x01;
-        assert_eq!(sink.set_forwarding(false), Ok(true));
-        assert_eq!(sink.last_mask, 0);
-        assert!(sink.held_keys.is_empty());
+    }
+
+    /// Disabling must never fail the caller, but a release the host did not
+    /// accept has to stay tracked: clearing it here would strand those keys
+    /// on the host for good, because nothing would ever send their release.
+    #[test]
+    fn set_forwarding_keeps_a_refused_release_tracked() {
+        let mut sink = GameStreamSink::new();
+        // No session is running in tests, so every release is refused.
+        sink.held_keys.push(KeyCode::KeyA);
+        sink.last_mask = MASK_BIT_LEFT;
+        sink.absolute_active = true;
+
+        assert_eq!(sink.set_forwarding(false), Ok(true), "a failed disable still reports success");
+        assert_eq!(sink.held_keys, vec![KeyCode::KeyA], "the refused release stays tracked");
+        assert_eq!(sink.last_mask, MASK_BIT_LEFT);
+        assert!(!sink.absolute_active, "absolute mode is reset either way");
+
+        // A later release re-emits them once the host is reachable again.
+        assert_eq!(sink.release_all(), Err(SinkError::Full));
+        assert_eq!(sink.held_keys, vec![KeyCode::KeyA]);
     }
 
     #[test]

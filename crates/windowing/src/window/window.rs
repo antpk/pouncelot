@@ -11,11 +11,12 @@ use winit::{
     application::ApplicationHandler,
     event::{StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::{Key, PhysicalKey},
+    keyboard::{Key, NamedKey, PhysicalKey},
     window::{CursorGrabMode, WindowId},
 };
 
 use crate::app_menu::{AppMenuItem, AppMenuState};
+use crate::hook_logic::{KeyOrder, Record, EXTENDED};
 use crate::feed_menu::{
     self, Availability, FeedInfo, FeedKind, FeedStatusEvent, FeedTable, ListAction, ListClick,
     ListKind, ListMenu, ListSection, MenuKeys, Pick,
@@ -259,6 +260,18 @@ pub struct WindowManager {
     /// Compositor shortcut inhibitor, held while KVM is Active and the window
     /// is focused. Synced on state changes only, never per tick.
     shortcut_inhibit: ShortcutInhibit,
+    /// The keys the Windows keyboard hook recorded, in order (task G,
+    /// 6.2): swallowed and passed keys travel two paths and this puts
+    /// them back together. Forgets nothing by itself — `sync_shortcut_inhibit`,
+    /// `change_feed_state` and `apply_sources` clear it.
+    key_order: KeyOrder,
+    /// Reused scratch for the records one collect or flush hands over, so
+    /// the event loop's hot path allocates nothing.
+    hook_records: Vec<Record>,
+    /// Windows keys forwarded as held: bit 0 left, bit 1 right. winit does
+    /// not see a swallowed Windows key, so the forwarded reports add the
+    /// GUI bit to the modifier byte while one of these is held.
+    hook_win: u8,
     /// App list of the active GameStream feed (story 5.2), updated by
     /// SetAppList commands from the capture thread.
     app_menu: AppMenuState,
@@ -360,6 +373,18 @@ pub struct WindowManager {
     pointer_captured: bool,
     /// Ticket 11: replaces actually spawning a new window when set (tests).
     new_window_spawner: Option<Box<dyn Fn(&str)>>,
+    /// Until when control may come back after a loss (task D): a deadline
+    /// only — control never leaves Passive/Active, there is no third state.
+    /// `None` means no wait is running.
+    resume_until: Option<Instant>,
+    /// The last network feed status's Streaming flag, for sinks that cannot
+    /// tell whether the source is connected themselves (GameStream).
+    /// `None`: nothing heard yet.
+    network_streaming: Option<bool>,
+    /// Sanitized `input.kvm_lost_timeout_seconds`: the waiting time after a
+    /// lost connection, in seconds. A value that is not finite or outside
+    /// [`pouncelot_config::KVM_LOST_TIMEOUT_RANGE`] counts as 5.
+    kvm_lost_timeout: f64,
 }
 
 impl WindowManager {
@@ -384,6 +409,7 @@ impl WindowManager {
         let cursor_dot_in_kvm = input_config.cursor_dot_in_kvm;
         let kvm_gesture = input_config.kvm_gesture;
         let kvm_hold_seconds = input_config.kvm_hold_seconds;
+        let kvm_lost_timeout = sanitize_lost_timeout_seconds(input_config.kvm_lost_timeout_seconds);
         Self {
             config,
             window: None,
@@ -441,6 +467,9 @@ impl WindowManager {
             hold_gesture: HoldGesture::new(kvm_gesture, kvm_hold_seconds),
             focused: false,
             shortcut_inhibit: ShortcutInhibit::default(),
+            key_order: KeyOrder::default(),
+            hook_records: Vec::new(),
+            hook_win: 0,
             app_menu: AppMenuState::default(),
             app_switch_tx: None,
             new_window_spawner: None,
@@ -480,6 +509,9 @@ impl WindowManager {
             swallow_release: false,
             panel_resume_kvm: false,
             pointer_captured: false,
+            resume_until: None,
+            network_streaming: None,
+            kvm_lost_timeout,
         }
     }
 
@@ -512,6 +544,7 @@ impl WindowManager {
         self.app_menu_key_hint = input.app_menu_key.clone();
         self.settings_key_hint = input.settings_key.clone();
         self.control_gesture = (input.kvm_gesture, sanitize_hold_seconds(input.kvm_hold_seconds));
+        self.kvm_lost_timeout = sanitize_lost_timeout_seconds(input.kvm_lost_timeout_seconds);
         (self.fullscreen_key, self.fullscreen_key_hint) = fullscreen_key_and_hint(input);
         self.input_manager.set_config(crate::input::InputConfig::from_app(input.clone()));
         self.cursor_dot.enabled = input.cursor_dot;
@@ -720,6 +753,8 @@ impl WindowManager {
         if self.list_menu.is_open() {
             self.close_list();
         }
+        // Opening the panel ends any wait to come back (task D).
+        self.resume_until = None;
         self.panel_resume_kvm = self.kvm_active_state();
         if self.panel_resume_kvm {
             // Passive transition: ToggleForward(false) + ReleaseAll to the
@@ -1087,12 +1122,110 @@ impl WindowManager {
     /// window is focused. Call after anything that changes either input.
     fn sync_shortcut_inhibit(&mut self) {
         let kvm_active = self.kvm_active_state();
+        if !(kvm_active && self.focused) {
+            // Control ended or the window lost focus: the queued hook
+            // records and the forwarded Windows-key state belong to the
+            // session that ended (task G).
+            self.key_order.clear();
+            self.hook_win = 0;
+        }
         self.shortcut_inhibit.sync(kvm_active, self.focused);
+    }
+
+    /// Hand the keys the hook recorded since the last call to
+    /// [`Self::key_order`]. When the backend reports keys may have been
+    /// lost or the system took the keyboard, release everything on the
+    /// source and forget the queued records and the forwarded Windows
+    /// keys: the source's modifier state is then unknown.
+    fn collect_hook_keys(&mut self) {
+        if self.shortcut_inhibit.collect(&mut self.key_order) {
+            self.release_everything("the system took the keyboard");
+            // A button released on the source must not be pressed again by
+            // the next move.
+            self.reset_kvm_mouse_state();
+            self.hook_win = 0;
+            self.key_order.clear();
+        }
+    }
+
+    /// Forward one record the hook recorded: a key the window must send
+    /// itself. Only while control is on and the window owns it — no list
+    /// and no modal open; other scans are ignored.
+    fn forward_hook_record(&mut self, record: Record) {
+        let (code, named) = match record.scan {
+            SCAN_SUPER_LEFT => (winit::keyboard::KeyCode::SuperLeft, NamedKey::Super),
+            SCAN_SUPER_RIGHT => (winit::keyboard::KeyCode::SuperRight, NamedKey::Super),
+            SCAN_TAB => (winit::keyboard::KeyCode::Tab, NamedKey::Tab),
+            SCAN_ESCAPE => (winit::keyboard::KeyCode::Escape, NamedKey::Escape),
+            _ => return,
+        };
+        if !(self.kvm_active_state() && self.focused) || self.list_open() || self.modal_open() {
+            return;
+        }
+        // The Windows keys are forwarded as held: winit never sees a
+        // swallowed Windows key, so the GUI bit rides along on the
+        // forwarded reports. The bit is set on press and cleared on
+        // release BEFORE the key goes out, so the release itself carries
+        // a clean modifier byte.
+        match record.scan {
+            SCAN_SUPER_LEFT => {
+                self.hook_win =
+                    if record.down { self.hook_win | 1 } else { self.hook_win & !1 };
+            }
+            SCAN_SUPER_RIGHT => {
+                self.hook_win =
+                    if record.down { self.hook_win | 2 } else { self.hook_win & !2 };
+            }
+            _ => {}
+        }
+        // A system key ends any hold, as `handle_keyboard_input` does: a
+        // Right Ctrl hold must not survive a key the system swallowed.
+        // The result is the hold's own decision; the gesture owns it.
+        let _ = self.hold_gesture.on_key(
+            Some(code),
+            record.down,
+            self.hold_may_start(),
+            Instant::now(),
+        );
+        if record.down {
+            self.forward_kvm_key_press(code, KeyText::Named(named));
+        } else {
+            self.forward_kvm_key_release(code);
+        }
+    }
+
+    /// winit delivered a key: send the swallowed keys the hook recorded
+    /// before it, in order. Call for EVERY keyboard event, repeats too,
+    /// before the event is handled any other way.
+    fn forward_hook_keys_before(&mut self, scan: u16, down: bool) {
+        self.collect_hook_keys();
+        self.key_order.before(scan, down, &mut self.hook_records);
+        // The scratch goes back to the field afterwards: nothing is
+        // allocated per tick.
+        let mut records = std::mem::take(&mut self.hook_records);
+        for record in records.drain(..) {
+            self.forward_hook_record(record);
+        }
+        self.hook_records = records;
+    }
+
+    /// The event loop has handled all waiting events: send the leading
+    /// swallowed keys the hook recorded. Called from `about_to_wait`.
+    fn forward_hook_keys_idle(&mut self, now: Instant) {
+        self.collect_hook_keys();
+        self.key_order.idle(now, &mut self.hook_records);
+        let mut records = std::mem::take(&mut self.hook_records);
+        for record in records.drain(..) {
+            self.forward_hook_record(record);
+        }
+        self.hook_records = records;
     }
 
     fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
         if !focused {
+            // Focus loss ends any wait to come back (task D).
+            self.resume_until = None;
             // Focus loss ends any hold gesture entirely, button flags too.
             self.hold_gesture.reset();
             // The release of a pressed button may go elsewhere: a later move
@@ -1101,6 +1234,12 @@ impl WindowManager {
                 self.bar_press = BarPress::None;
             }
             self.release_egui_buttons();
+        }
+        // Focus gained: if control is on and the settings are closed, grab
+        // the pointer again (the system may have dropped the grab while the
+        // window was unfocused).
+        if focused && self.kvm_active_state() && !self.settings_panel.is_open() {
+            self.capture_pointer();
         }
         self.sync_shortcut_inhibit();
     }
@@ -1245,6 +1384,8 @@ impl WindowManager {
                 }
                 self.list_sections_cache = self.list_sections(kind);
                 self.list_sections_dirty = false;
+                // Opening a list ends any wait to come back (task D).
+                self.resume_until = None;
                 self.list_menu.open(kind, &self.list_sections_cache);
                 self.cursor_visible = true;
                 self.apply_cursor_visibility();
@@ -1450,6 +1591,11 @@ impl WindowManager {
         if old_state == new_state {
             return;
         }
+
+        // Any wait to come back ends with the state changing under it (task
+        // D). lose_control sets `resume_until` after this call, so its
+        // deadline survives the transition it caused.
+        self.resume_until = None;
 
         // A leftover wheel fraction belongs to the previous session: it
         // must never bleed into the new one.
@@ -1682,6 +1828,11 @@ impl WindowManager {
 
     /// Capture cursor to window during KVM Active so mouse input reaches target.
     fn capture_pointer(&mut self) {
+        // Only capture when the window has focus: an unfocused window cannot
+        // receive mouse input, so capturing would just confuse the state.
+        if !self.focused {
+            return;
+        }
         self.pointer_captured = true;
         if let Some(ref window) = self.window {
             // winit pins a hidden confined pointer to the middle of the window
@@ -1711,9 +1862,10 @@ impl WindowManager {
     }
 
     /// Control is kept per source: after a change of source the pointer follows
-    /// the new one's state. While the settings are open nothing is controlled.
+    /// the new one's state. While the settings are open or a list is open,
+    /// nothing is controlled.
     fn sync_pointer_to_control(&mut self) {
-        if self.settings_panel.is_open() {
+        if self.settings_panel.is_open() || self.list_open() {
             self.set_kvm_state(KvmState::Passive);
         }
         let active = self.kvm_active_state();
@@ -1799,9 +1951,19 @@ impl WindowManager {
         let Some(new_state) = self.gesture_detector.on_ctrl_press(self.get_kvm_state()) else {
             return false;
         };
+        // A control gesture while waiting means "leave control" (task D):
+        // the wait ends and control stays off.
+        if new_state == KvmState::Active && self.resume_until.is_some() {
+            self.resume_until = None;
+            return true;
+        }
         if new_state == KvmState::Active && !self.can_control() {
             // Nothing to take control of; make sure the pointer is free.
             self.release_pointer();
+            return true;
+        }
+        if new_state == KvmState::Active && self.list_open() {
+            // Don't start control behind an open list; stopping stays allowed.
             return true;
         }
         self.set_kvm_state(new_state);
@@ -1850,7 +2012,9 @@ impl WindowManager {
         let (held, started) = self.hold_gesture.running()?;
         let action = match held {
             Held::Quit(_) => HoldAction::Quit,
-            Held::Control if self.kvm_active_state() => HoldAction::StopControl,
+            // While waiting after a loss, a hold means "leave control"
+            // too (task D): the label must not promise to start control.
+            Held::Control if self.kvm_active_state() || self.resume_until.is_some() => HoldAction::StopControl,
             Held::Control => HoldAction::StartControl,
         };
         Some(HoldProgress { action, started, hold: self.hold_gesture.hold_time() })
@@ -1886,6 +2050,12 @@ impl WindowManager {
         if !self.hold_gesture.poll(now) {
             return false;
         }
+        // A control gesture while waiting means "leave control" (task D):
+        // the wait ends and control stays off.
+        if self.get_kvm_state() == KvmState::Passive && self.resume_until.is_some() {
+            self.resume_until = None;
+            return false;
+        }
         let new_state = match self.get_kvm_state() {
             KvmState::Passive => KvmState::Active,
             KvmState::Active => KvmState::Passive,
@@ -1896,6 +2066,73 @@ impl WindowManager {
         }
         self.set_kvm_state(new_state);
         true
+    }
+
+    /// Whether the active source can take input (task D). The sink answers
+    /// when it can (`connected()`); a sink that cannot tell (GameStream)
+    /// falls back to the last network status — anything but a known-down
+    /// state counts as connected.
+    fn source_connected(&self) -> bool {
+        match self.get_kvm_sink().and_then(|s| s.connected()) {
+            Some(c) => c,
+            None => self.network_streaming != Some(false),
+        }
+    }
+
+    /// The source went missing while controlled (task D): control goes off
+    /// at once (releases, pointer free, gates closed) and the window
+    /// remembers until when it may turn control back on.
+    fn lose_control(&mut self, now: Instant) {
+        // Passive transition: releases, pointer free, forwarding off. This
+        // also clears `resume_until` (set_kvm_state); the deadline is set
+        // after, so the wait survives the transition it belongs to.
+        self.set_kvm_state(KvmState::Passive);
+        // After the transition, so the "control lost" notice replaces the
+        // amber "control off" pulse from toggle_to_passive.
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.show_control_lost(&self.device_name);
+        }
+        // Only a waiting time above zero sets a deadline; 0 means "stay off".
+        // Without the focus the user is doing something else already.
+        if self.kvm_lost_timeout > 0.0 && self.focused {
+            self.resume_until = Some(now + Duration::from_secs_f64(self.kvm_lost_timeout));
+        }
+    }
+
+    /// Watch the connection while controlled, and watch the wait after a
+    /// loss (task D). Called from `about_to_wait` on every wake-up, BEFORE
+    /// the hold gesture: a loss turns control off within one tick, and the
+    /// wait brings control back only while the source is there and the
+    /// user did nothing else.
+    fn poll_control_connection(&mut self, now: Instant) {
+        if self.kvm_active_state() {
+            if !self.source_connected() {
+                self.lose_control(now);
+            }
+            return;
+        }
+        let Some(deadline) = self.resume_until else {
+            return;
+        };
+        // The wait ends when the user did something else: focus left, a list
+        // or the settings panel opened, or the window is being dragged.
+        let elsewhere = !self.focused || self.list_open() || self.bar_press == BarPress::Dragging;
+        // A control hold under way decides for itself (it means "leave
+        // control"): control must not come back underneath it.
+        if !elsewhere && matches!(self.hold_gesture.running(), Some((Held::Control, _))) {
+            return;
+        }
+        if elsewhere || now > deadline {
+            self.resume_until = None;
+            return;
+        }
+        // Back and nothing in the way: control returns, releases first so
+        // the target's stale state is cleared before any new input.
+        if self.source_connected() && self.can_control() {
+            self.resume_until = None;
+            self.set_kvm_state(KvmState::Active);
+            self.release_everything("connection back");
+        }
     }
 
     /// Set all configured device names (indexed by feed number).
@@ -1959,6 +2196,10 @@ impl WindowManager {
     /// `WindowCommand::SetNetworkStatus`; the overlay stores the latest
     /// value only — no I/O on the render path.
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
+        // Task D: the Streaming flag is how a GameStream-like sink (which
+        // cannot tell whether the source is connected itself) answers
+        // `source_connected`. The existing code below is kept as it is.
+        self.network_streaming = status.as_ref().map(|s| *s == NetworkFeedStatus::Streaming);
         // E09-REQ-13 (story 9.3): a VNC or SPICE feed reporting Streaming
         // means its driver is live again — clear the input latch and the
         // per-connection mouse state so input flows on the new connection.
@@ -2135,6 +2376,15 @@ impl WindowManager {
         // ReleaseAll while the sink still points at it, exactly as a feed
         // switch does before it changes the target.
         self.flush_release_before_target_change();
+        // A source-list change ends any wait to come back, and the network
+        // status it watched belonged to the old list (task D).
+        self.resume_until = None;
+        self.network_streaming = None;
+        // The hook's queued records and the forwarded Windows keys belong
+        // to the old list (task G): forget them before anything reaches
+        // the new sources.
+        self.key_order.clear();
+        self.hook_win = 0;
 
         let old_names: Vec<String> = old_rt.iter().map(|d| d.name.clone()).collect();
         let new_names: Vec<String> = new_rt.iter().map(|d| d.name.clone()).collect();
@@ -2169,6 +2419,12 @@ impl WindowManager {
             self.panel_resume_kvm = false;
             self.hold_gesture.cancel();
             self.restart_frame_rate(Instant::now());
+        }
+        // The same name may now reach another computer: closing the settings
+        // must not take control of that one.
+        let endpoint = |list: &[pouncelot_config::ConfigDevice], index: usize| list.get(index).and_then(|d| d.endpoint_key());
+        if endpoint(old_rt, old_index) != endpoint(new_rt, new_active) {
+            self.panel_resume_kvm = false;
         }
 
         // KVM: rebuild the target list around the new sources. A removed
@@ -2443,6 +2699,15 @@ impl WindowManager {
         self.hold_gesture.cancel();
         // Closing the settings must not take control of a different computer.
         self.panel_resume_kvm = false;
+        // The wait (and the network status it watched) belongs to the old
+        // source (task D).
+        self.resume_until = None;
+        self.network_streaming = None;
+        // The hook's queued records and the forwarded Windows keys belong
+        // to the OLD source (task G): forget them before anything reaches
+        // the new one.
+        self.key_order.clear();
+        self.hook_win = 0;
 
         // The pending must-deliver flags (ReleaseAll / ReleaseKeys /
         // mouse-button resend) belong to the OLD target: flush them to
@@ -2718,6 +2983,12 @@ impl WindowManager {
         // Propagate rather than .expect: without a usable display, build()
         // fails and panicking here gives the user no actionable message.
         let event_loop = EventLoop::with_user_event().build()?;
+        // winit registers for Windows' raw input, for device events that
+        // Pouncelot does not use. A program that does so may not get its own
+        // low-level keyboard hook called while its window has the focus,
+        // which is when `win_key_hook` needs it.
+        #[cfg(windows)]
+        event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
         // Use WaitUntil with a ~16ms timeout (one frame interval at 60fps).
         // This ensures the event loop sleeps when idle but wakes periodically
         // to check for pending frames. Combined with request_redraw() from
@@ -4062,6 +4333,28 @@ impl WindowAppHandler {
     }
 }
 
+/// The set-1 scan code of a physical key, as the Windows hook records it
+/// (extended keys as 0xE0xx, `EXTENDED` added). Only Windows has the hook:
+/// other systems answer `None` and nothing is ever merged.
+#[cfg(windows)]
+fn winit_scan(key: PhysicalKey) -> Option<u16> {
+    use winit::platform::scancode::PhysicalKeyExtScancode;
+    key.to_scancode().and_then(|scan| u16::try_from(scan).ok())
+}
+
+#[cfg(not(windows))]
+fn winit_scan(_key: PhysicalKey) -> Option<u16> {
+    None
+}
+
+/// The set-1 scan codes the hook records for the keys the window must
+/// forward itself (task G, 6.2). The Windows keys are extended keys
+/// (`EXTENDED` added); Tab and Esc are plain. Other scans are ignored.
+const SCAN_SUPER_LEFT: u16 = EXTENDED | 0x5B;
+const SCAN_SUPER_RIGHT: u16 = EXTENDED | 0x5C;
+const SCAN_TAB: u16 = 0x0F;
+const SCAN_ESCAPE: u16 = 0x01;
+
 /// Decide how a freshly ACCEPTED key press supersedes pending must-deliver
 /// releases (pure — no side effects, unit-tested).
 ///
@@ -4174,6 +4467,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                // Task G (6.2): the hook recorded every key; the swallowed
+                // ones recorded before this winit delivery go out first.
+                // Every event, repeats too, before anything else handles it.
+                if let Some(scan) = winit_scan(event.physical_key) {
+                    let pressed = event.state == winit::event::ElementState::Pressed;
+                    self.wm.forward_hook_keys_before(scan, pressed);
+                }
                 self.handle_keyboard_input(&event);
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -4529,6 +4829,15 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             self.frame_dirty = true;
         }
 
+        // Connection watch (task D): a lost source turns control off within
+        // one tick, and the wait may bring it back. Checked BEFORE the hold
+        // gesture, so a loss is never answered by a new control hold.
+        self.wm.poll_control_connection(Instant::now());
+
+        // Task G (6.2): the leading swallowed keys the hook recorded,
+        // which winit never delivered, go out here.
+        self.wm.forward_hook_keys_idle(Instant::now());
+
         // Hold timer: the loop wakes every ~16 ms, so the hold time is
         // checked here. A completed control hold toggles KVM and repaints
         // (the toggle pulse overlay).
@@ -4686,16 +4995,26 @@ impl WindowManager {
         bar.contains(egui::pos2(x / scale, y / scale))
     }
 
+    /// What cursor visibility to apply: `None` while controlling (the pointer
+    /// belongs to the target and `toggle_to_active` manages its look), else
+    /// the current visibility state.
+    fn cursor_visibility_decision(&self) -> Option<bool> {
+        if self.kvm_active_state() {
+            None
+        } else {
+            Some(self.cursor_visible)
+        }
+    }
+
     /// Apply cursor visibility to the winit window.
     fn apply_cursor_visibility(&mut self) {
         // While controlling, `toggle_to_active` has already made the pointer
         // see-through; hiding it as well would pin it (see there).
-        #[cfg(windows)]
-        if self.kvm_active_state() {
+        let Some(visible) = self.cursor_visibility_decision() else {
             return;
-        }
+        };
         if let Some(ref window) = self.window {
-            window.set_cursor_visible(self.cursor_visible);
+            window.set_cursor_visible(visible);
         }
     }
 
@@ -4856,6 +5175,17 @@ fn fullscreen_key_and_hint(input: &AppConfig) -> (Option<ParsedKey>, String) {
 /// to quit.
 fn tap_leaves_fullscreen(key: QuitKey, fullscreen: bool) -> bool {
     key == QuitKey::Esc && fullscreen
+}
+
+/// The waiting time after a lost connection, clamped (task D): seconds
+/// outside [`pouncelot_config::KVM_LOST_TIMEOUT_RANGE`] (or NaN) become
+/// 5.0.
+fn sanitize_lost_timeout_seconds(secs: f64) -> f64 {
+    if pouncelot_config::KVM_LOST_TIMEOUT_RANGE.contains(&secs) {
+        secs
+    } else {
+        5.0
+    }
 }
 
 /// Whether `code` is `key` with exactly the modifier the binding names held,

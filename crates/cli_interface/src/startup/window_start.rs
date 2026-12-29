@@ -90,6 +90,7 @@ pub(crate) fn create(config: &AppConfig, seed: SettingsSeed, choice: &FeedChoice
         cursor_dot_in_kvm: config.input.cursor_dot_in_kvm,
         kvm_gesture: config.input.kvm_gesture,
         kvm_hold_seconds: config.input.kvm_hold_seconds,
+        kvm_lost_timeout_seconds: config.input.kvm_lost_timeout_seconds,
     };
     let device_count = config.devices.len();
 

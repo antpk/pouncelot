@@ -25,7 +25,8 @@
 //! live source changes; nothing calls them outside tests yet.
 
 use pouncelot_config::{
-    AppConfig, ConfigDevice, KVM_HOLD_SECONDS_RANGE, YuvColorMatrix, YuvColorRange,
+    AppConfig, ConfigDevice, KVM_HOLD_SECONDS_RANGE, KVM_LOST_TIMEOUT_RANGE, YuvColorMatrix,
+    YuvColorRange,
 };
 
 use crate::feed_menu::{FeedInfo, FeedKind};
@@ -36,7 +37,8 @@ pub enum LiveChange {
     /// `input.feed_menu_key`, `app_menu_key`, `settings_key` or `fullscreen_key`.
     Hotkeys,
     /// Numeric keys, cycling keys, edge detection, pulse confirmation, and
-    /// the control gesture (`input.kvm_gesture`, `input.kvm_hold_seconds`).
+    /// the control gesture (`input.kvm_gesture`, `input.kvm_hold_seconds`,
+    /// `input.kvm_lost_timeout_seconds`).
     InputRouting,
     /// `input.cursor_dot`, `input.cursor_dot_in_kvm`.
     CursorDot,
@@ -248,6 +250,10 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
     if KVM_HOLD_SECONDS_RANGE.contains(&ni.kvm_hold_seconds) {
         ri.kvm_hold_seconds = ni.kvm_hold_seconds;
     }
+    // The same for the waiting time of a lost source.
+    if KVM_LOST_TIMEOUT_RANGE.contains(&ni.kvm_lost_timeout_seconds) {
+        ri.kvm_lost_timeout_seconds = ni.kvm_lost_timeout_seconds;
+    }
 
     // ---- window: the screenshot folder and the frame-rate display are
     // read at use ----
@@ -349,8 +355,8 @@ fn live_changes(running: &AppConfig, merged: &AppConfig, sources_live: bool) -> 
     {
         live.push(LiveChange::Hotkeys);
     }
-    if (&r.numeric_keys, &r.cycling, &r.edge_detection, &r.pulse_confirmation, r.kvm_gesture, r.kvm_hold_seconds)
-        != (&m.numeric_keys, &m.cycling, &m.edge_detection, &m.pulse_confirmation, m.kvm_gesture, m.kvm_hold_seconds)
+    if (&r.numeric_keys, &r.cycling, &r.edge_detection, &r.pulse_confirmation, r.kvm_gesture, r.kvm_hold_seconds, r.kvm_lost_timeout_seconds)
+        != (&m.numeric_keys, &m.cycling, &m.edge_detection, &m.pulse_confirmation, m.kvm_gesture, m.kvm_hold_seconds, m.kvm_lost_timeout_seconds)
     {
         live.push(LiveChange::InputRouting);
     }
@@ -1001,6 +1007,21 @@ mod tests {
         let merged = merge_live_with(&base(), &new, false);
         assert_eq!(merged.input.kvm_hold_seconds, 1.0);
         assert!(!plan(&base(), &new).restart_reasons.is_empty());
+
+        // The waiting time for a lost source behaves the same way: a value
+        // inside the range is live, one outside is not taken over.
+        let mut new = base();
+        new.input.kvm_lost_timeout_seconds = 12.5;
+        let p = plan(&base(), &new);
+        assert_eq!(p.live, vec![LiveChange::InputRouting]);
+        assert!(p.restart_reasons.is_empty());
+        assert_eq!(merge_live_with(&base(), &new, false).input.kvm_lost_timeout_seconds, 12.5);
+
+        let mut new = base();
+        new.input.kvm_lost_timeout_seconds = 61.0;
+        let merged = merge_live_with(&base(), &new, false);
+        assert_eq!(merged.input.kvm_lost_timeout_seconds, 5.0);
+        assert!(!plan(&base(), &new).restart_reasons.is_empty());
     }
 
     #[test]
@@ -1438,7 +1459,7 @@ mod tests {
         let pouncelot_config::InputConfig {
             numeric_keys: _, cycling: _, edge_detection: _, pulse_confirmation: _,
             feed_menu_key: _, app_menu_key: _, settings_key: _, cursor_dot: _, cursor_dot_in_kvm: _,
-            kvm_gesture: _, kvm_hold_seconds: _, fullscreen_key: _,
+            kvm_gesture: _, kvm_hold_seconds: _, kvm_lost_timeout_seconds: _, fullscreen_key: _,
         } = pouncelot_config::InputConfig::default();
     }
 

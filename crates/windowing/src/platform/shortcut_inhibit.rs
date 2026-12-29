@@ -1,5 +1,7 @@
 //! Compositor shortcut inhibition while KVM forwarding is on.
 //!
+//! On Windows the same switch installs a keyboard hook (`win_key_hook`).
+//!
 //! Holds a `zwp_keyboard_shortcuts_inhibitor_v1` on the Pouncelot surface
 //! exactly while KVM is Active AND the window is focused, so Meta, Alt+Tab
 //! and friends reach only the KVM target. Wayland only: X11 is deliberately
@@ -12,12 +14,21 @@ use std::sync::Arc;
 use log::{debug, warn};
 use winit::window::Window;
 
+use crate::hook_logic::KeyOrder;
+
 /// The compositor-facing half. Calls are made only on state changes.
 pub(crate) trait InhibitBackend {
     /// Start inhibiting compositor shortcuts. On `Err` nothing is held.
     fn acquire(&mut self) -> Result<(), String>;
     /// Stop inhibiting. Nothing is held afterwards, even on `Err`.
     fn release(&mut self) -> Result<(), String>;
+    /// Hand over the keys recorded since the last call, in order, into
+    /// `order`. Returns true when keys may have been lost or the system
+    /// took the keyboard: the caller must then release everything on the
+    /// source. The default backend records nothing.
+    fn collect(&mut self, _order: &mut KeyOrder) -> bool {
+        false
+    }
 }
 
 /// Edge-triggered owner of the inhibitor.
@@ -84,6 +95,17 @@ impl ShortcutInhibit {
         }
     }
 
+    /// Hand over the keys the hook recorded since the last call. Only
+    /// while the inhibitor is engaged — otherwise nothing is recorded
+    /// and the answer is false. True means keys may have been lost or
+    /// the system took the keyboard: the caller must release everything.
+    pub(crate) fn collect(&mut self, order: &mut KeyOrder) -> bool {
+        match self.backend.as_mut() {
+            Some(backend) if self.engaged => backend.collect(order),
+            _ => false,
+        }
+    }
+
     /// Release anything held and drop the backend, permanently.
     pub(crate) fn shutdown(&mut self) {
         self.sync(false, false);
@@ -126,9 +148,25 @@ fn platform_backend(window: &Arc<Window>) -> Result<Box<dyn InhibitBackend>, Str
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn platform_backend(window: &Arc<Window>) -> Result<Box<dyn InhibitBackend>, String> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = window
+        .window_handle()
+        .map_err(|e| format!("no window handle: {}", e))?
+        .as_raw();
+    match handle {
+        RawWindowHandle::Win32(handle) => Ok(Box::new(crate::win_key_hook::WinKeyHook::new(
+            handle.hwnd.get() as usize,
+        ))),
+        _ => Err("unsupported windowing system".to_string()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn platform_backend(_window: &Arc<Window>) -> Result<Box<dyn InhibitBackend>, String> {
-    Err("shortcut inhibition is only supported on Linux".to_string())
+    Err("shortcut inhibition is only supported on Linux and Windows".to_string())
 }
 
 #[cfg(target_os = "linux")]

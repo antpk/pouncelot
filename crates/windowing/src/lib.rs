@@ -50,6 +50,11 @@ pub mod egui_look;
 pub mod cursor_dot;
 #[path = "platform/shortcut_inhibit.rs"]
 mod shortcut_inhibit;
+#[path = "platform/hook_logic.rs"]
+mod hook_logic;
+#[cfg(windows)]
+#[path = "platform/win_key_hook.rs"]
+mod win_key_hook;
 #[path = "render/frame_rate.rs"]
 mod frame_rate;
 #[path = "render/video_rect.rs"]
