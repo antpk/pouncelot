@@ -90,7 +90,7 @@ Each task: failing test first, then code.
 - [x] E. `feed_menu.rs`, `window.rs` -- row button, key C on the selected row, pinned hint.
 - [x] F. `window.rs`, `window/auto_control_save.rs` (new) -- the toggle applies in memory at once and is saved by one writer thread.
 - [x] G. `new_window.rs`, `cli_commands.rs`/`window_start.rs`, `config_save.rs` -- `--picked`; dropped on restart.
-- [ ] H. `source_editor.rs`, snapshot tests -- switch "Take control when I pick this source".
+- [x] H. `source_editor.rs`, snapshot tests -- switch "Take control when I pick this source".
 - [x] I. `README.md`, `docs/configuration.md`.
 - [ ] J. `capture_loop.rs` and drivers -- item 6.7, own commit.
 - [ ] K. `feed_menu.rs`, `window.rs` -- item 6.8, own commit.
