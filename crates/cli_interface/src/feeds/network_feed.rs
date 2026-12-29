@@ -295,6 +295,12 @@ pub fn sync_network_audio(
     };
     if stale {
         if let Some(st) = state.take() {
+            if let StreamSound::Ready(feed) = &st.sound {
+                // A source thread that is still running writes nothing more.
+                // Before the ring is unregistered: a source the pipeline no
+                // longer knows has always been stopped.
+                feed.stop();
+            }
             // Registered: an Opus session with a started worker, or a ready
             // feed. An Opus session without one registered nothing.
             let registered = st.worker.is_some() || matches!(st.sound, StreamSound::Ready(_));
@@ -303,10 +309,6 @@ pub fn sync_network_audio(
                     p.remove_external_source(&st.name);
                 }
                 info!("Feed '{}': stream audio stopped", st.name);
-            }
-            if let StreamSound::Ready(feed) = &st.sound {
-                // A source thread that is still running writes nothing more.
-                feed.stop();
             }
             // Dropping the worker stops its thread.
         }
