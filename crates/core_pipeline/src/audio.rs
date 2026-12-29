@@ -2303,6 +2303,32 @@ impl AudioPipeline {
         self.captures.insert(name.to_string(), capture);
     }
 
+    /// Installs a player that never starts. For tests of other crates only
+    /// (feature `test-support`): the capture loop's tests need a player to
+    /// read what a network source's sound would be played as, without
+    /// opening a sound device. [`Self::read_test_playback`] reads from the
+    /// ring the player has now. Neither function touches a sound device.
+    #[cfg(feature = "test-support")]
+    pub fn add_test_playback(&mut self) {
+        self.playback = Some(AudioPlaybackStream::new(None));
+    }
+
+    /// Reads what the player would play now into `output`: the ring the
+    /// player has now, as the real callback does — silence beyond what the
+    /// ring holds. For tests of other crates only (feature `test-support`).
+    /// Touches no sound device.
+    #[cfg(feature = "test-support")]
+    pub fn read_test_playback(&self, output: &mut [i16]) {
+        let Some(playback) = &self.playback else {
+            return;
+        };
+        let ring = playback
+            .ring_buffer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ring.read(output);
+    }
+
     /// Whether the capture `name` holds a stream. For tests of other crates
     /// only (feature `test-support`): false once [`Self::stop_capture`] or a
     /// [`Self::restart_capture`] has closed it. Touches no sound device.

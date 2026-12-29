@@ -8,6 +8,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
+#[cfg(feature = "audio")]
+use core_pipeline::sound_convert::{PLAYER_RATE, SampleKind, SoundFormat};
+#[cfg(feature = "audio")]
+use core_pipeline::sound_feed::SoundFeed;
 use core_pipeline::{CaptureError, RgbaOutcome, VideoCaptureProvider};
 use pouncelot_types::PoolBuffer;
 use device_manager::{AppConfig, ConfigDevice};
@@ -70,6 +74,11 @@ struct Script {
     card_replugs_on_last_fail: Option<String>,
     /// What the card gives on its next reads; looked at before `video`.
     reads: VecDeque<Read>,
+    /// Ready sound per source name, which `Fake::audio` hands out (feature
+    /// `audio`; rows W4 and W7 of plan T9). A Vec, because `new` is a
+    /// const fn and a HashMap cannot be built in a const fn.
+    #[cfg(feature = "audio")]
+    sounds: Vec<(String, Arc<core_pipeline::sound_feed::SoundFeed>)>,
 }
 
 impl Script {
@@ -88,7 +97,20 @@ impl Script {
             card_unplugs_on_fail: None,
             card_replugs_on_last_fail: None,
             reads: VecDeque::new(),
+            #[cfg(feature = "audio")]
+            sounds: Vec::new(),
         }
+    }
+}
+
+/// Gives `name` the ready sound `feed`, replacing what it had (feature
+/// `audio`); `Fake::audio` hands it out from the turn on.
+#[cfg(feature = "audio")]
+fn give_sound(name: &str, feed: Arc<SoundFeed>) {
+    let mut script = script();
+    match script.sounds.iter_mut().find(|(n, _)| n == name) {
+        Some(slot) => slot.1 = feed,
+        None => script.sounds.push((name.to_string(), feed)),
     }
 }
 
@@ -204,6 +226,22 @@ impl SourceDriver for Fake {
 
     fn retries_after_settings_change(&self) -> bool {
         self.name == GAME
+    }
+
+    /// Hands out the scripted ready sound for this source (rows W4, W7):
+    /// the loop sees the same feed every turn, as a source that converted
+    /// its sound already would. The hand-out doubles as the loop-turn
+    /// counter the sound tests wait on — the loop is one thread, so the
+    /// second hand-out after a change proves the turn that ran the change
+    /// is over.
+    #[cfg(feature = "audio")]
+    fn audio(&self) -> Option<crate::network_feed::StreamAudio<'_>> {
+        let feed = script().sounds.iter().find(|(n, _)| n == &self.name).map(|(_, f)| Arc::clone(f))?;
+        self.call("audio");
+        Some(crate::network_feed::StreamAudio {
+            name: &self.name,
+            sound: crate::network_feed::StreamSound::Ready(feed),
+        })
     }
 }
 
@@ -869,6 +907,260 @@ fn pace_step(due: &mut Option<Instant>, start: Instant, now: f64) -> f64 {
     let (wait, next) = crate::capture_loop::pace(*due, now, crate::capture_loop::pacing_interval(LIMIT_60));
     *due = Some(next);
     wait.as_secs_f64() * 1000.0
+}
+
+// ---------------------------------------------------------------------
+// Plan T9 (rows W4, W7): ready sound through the loop
+// ---------------------------------------------------------------------
+//
+// The player is the pipeline's test playback (feature `test-support` of
+// core_pipeline), which is never started, so no sound device is touched.
+// The test is the source: it starts a `SoundFeed` and writes into it, and
+// reads back what the player would play. Registration is watched through
+// the "audio" hand-outs `Fake::audio` records — the loop is one thread,
+// so the second hand-out after a change proves the turn that ran the
+// change is over; never a sleep.
+
+/// The loop's audio pipeline (feature `audio`).
+#[cfg(feature = "audio")]
+fn pipeline(running: &TestLoop) -> std::sync::MutexGuard<'_, core_pipeline::audio::AudioPipeline> {
+    running.audio.lock().expect("the audio pipeline is not poisoned")
+}
+
+/// 16-bit 48 kHz stereo, the format the tests write into their feeds.
+#[cfg(feature = "audio")]
+fn feed_format() -> SoundFormat {
+    SoundFormat::new(SampleKind::I16, 2, PLAYER_RATE).expect("a valid format")
+}
+
+/// Little-endian bytes of `samples`, as a source writes them into a feed.
+#[cfg(feature = "audio")]
+fn le_bytes(samples: &[i16]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+/// Distinct samples for one feed; the seed keeps two feeds' sound apart.
+#[cfg(feature = "audio")]
+fn samples(seed: i16) -> Vec<i16> {
+    (0..480).map(|i| (i as i32 * 37 + i32::from(seed)) as i16).collect()
+}
+
+/// What the player would play now; silence when it has none.
+#[cfg(feature = "audio")]
+fn heard(running: &TestLoop, len: usize) -> Vec<i16> {
+    let mut out = vec![0i16; len];
+    pipeline(running).read_test_playback(&mut out);
+    out
+}
+
+/// Waits until the feed handed out now is registered: the hand-out that
+/// follows the change proves the registering turn is over (feature
+/// `audio`; the loop is one thread).
+#[cfg(feature = "audio")]
+fn wait_registered(running: &TestLoop) {
+    let handouts = calls("game audio");
+    wait("the feed to be registered", running, || calls("game audio") >= handouts + 2);
+}
+
+/// Rows W4, W7: a source hands a ready feed through the loop; the player
+/// reads exactly the samples the test (the source) wrote, bit for bit.
+#[cfg(feature = "audio")]
+#[test]
+fn a_ready_feed_is_played_by_the_player() {
+    let feed = Arc::new(SoundFeed::new());
+    let running = start(vec![game()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    // The player before any sound exists: registering the feed puts its
+    // ring into the player, and a real switch empties the ring (row W6),
+    // so the test writes only once the registration ran.
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&feed));
+    wait_registered(&running);
+
+    // The test is the source: start the feed and write 16-bit 48 kHz
+    // stereo; the player must give exactly these samples back.
+    let want = samples(11);
+    feed.start(feed_format());
+    feed.write(&le_bytes(&want));
+    wait("the player to read the feed's sound", &running, || heard(&running, want.len()) == want);
+    running.stop();
+}
+
+/// Rows W4, W7: switching to another source gives silence, what is
+/// written into the old feed afterwards is not heard (it was stopped),
+/// and switching back with a NEW feed plays only the new one's sound.
+#[cfg(feature = "audio")]
+#[test]
+fn switching_away_gives_silence_and_a_new_feed_plays_only_itself() {
+    let first = Arc::new(SoundFeed::new());
+    let running = start(vec![game(), desk()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&first));
+    wait_registered(&running);
+
+    let want = samples(11);
+    first.start(feed_format());
+    first.write(&le_bytes(&want));
+    wait("the player to read the game's sound", &running, || heard(&running, want.len()) == want);
+
+    // Switch to the desk source: the player goes silent, and the old feed
+    // is stopped — a write into it is ignored, so nothing is heard.
+    switch(&running, 1);
+    wait_calls(&running, "desk open -", 1);
+    // Enough turns for the game session's cleanup, which runs within the
+    // switch or the turn right after it.
+    let before = script().pictures;
+    wait("the switch to settle", &running, || script().pictures >= before + 3);
+    assert!(heard(&running, want.len()).iter().all(|&s| s == 0), "the player gives silence");
+    first.write(&le_bytes(&want));
+    assert_eq!(first.ring_buffer().available(), 0, "the old feed must be stopped");
+    assert!(heard(&running, want.len()).iter().all(|&s| s == 0), "the old feed's sound is not heard");
+
+    // Switch back with a NEW feed: only the new one's sound plays.
+    let second = Arc::new(SoundFeed::new());
+    give_sound(GAME, Arc::clone(&second));
+    switch(&running, 0);
+    wait_calls(&running, "game open -", 2);
+    wait_registered(&running);
+    let want2 = samples(29);
+    second.start(feed_format());
+    second.write(&le_bytes(&want2));
+    wait("the player to read the new feed's sound", &running, || heard(&running, want2.len()) == want2);
+    first.write(&le_bytes(&want));
+    assert!(heard(&running, want2.len()).iter().all(|&s| s == 0), "only the new feed plays");
+    running.stop();
+}
+
+/// Rows W4, W7: the same source gets a new feed while it runs (a
+/// reconnect): the player follows the new feed, and the old one is
+/// silent — a write into it is ignored.
+#[cfg(feature = "audio")]
+#[test]
+fn a_reconnect_with_a_new_feed_is_followed_by_the_player() {
+    let first = Arc::new(SoundFeed::new());
+    let running = start(vec![game()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&first));
+    wait_registered(&running);
+
+    let want = samples(11);
+    first.start(feed_format());
+    first.write(&le_bytes(&want));
+    wait("the player to read the first feed's sound", &running, || heard(&running, want.len()) == want);
+
+    // The source reconnects: a new feed for the same name.
+    let second = Arc::new(SoundFeed::new());
+    give_sound(GAME, Arc::clone(&second));
+    wait_registered(&running);
+
+    // The old feed is stopped: a write into it is ignored.
+    first.write(&le_bytes(&want));
+    assert_eq!(first.ring_buffer().available(), 0, "the old feed must be stopped");
+
+    let want2 = samples(29);
+    second.start(feed_format());
+    second.write(&le_bytes(&want2));
+    wait("the player to read the new feed's sound", &running, || heard(&running, want2.len()) == want2);
+    running.stop();
+}
+
+/// Row W4: an unchanged feed is not registered again — its unread sound
+/// survives many turns of the loop (the player never started, so nothing
+/// reads it); registering it again would empty the ring (row W6) and lose
+/// the sound.
+#[cfg(feature = "audio")]
+#[test]
+fn an_unchanged_feed_is_not_registered_again() {
+    let feed = Arc::new(SoundFeed::new());
+    let running = start(vec![game()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&feed));
+    wait_registered(&running);
+
+    // Unread sound: the test is the only writer, the player never runs.
+    let want = samples(11);
+    feed.start(feed_format());
+    feed.write(&le_bytes(&want));
+
+    // Many turns of the loop with the same feed handed out every time.
+    let before = script().pictures;
+    wait("many turns to pass", &running, || script().pictures >= before + 50);
+
+    assert_eq!(heard(&running, want.len()), want, "the unread sound must survive the turns");
+    running.stop();
+}
+
+/// Rows W4, W7: the source ends — its sound goes with the session, as a
+/// real session's channel would — and the player is silent; the feed was
+/// stopped, so a write into it is ignored.
+#[cfg(feature = "audio")]
+#[test]
+fn ending_the_source_gives_silence() {
+    let feed = Arc::new(SoundFeed::new());
+    let running = start(vec![game()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&feed));
+    wait_registered(&running);
+
+    let want = samples(11);
+    feed.start(feed_format());
+    feed.write(&le_bytes(&want));
+    wait("the player to read the feed's sound", &running, || heard(&running, want.len()) == want);
+
+    // The session ends and the sound goes with it.
+    {
+        let mut script = script();
+        script.video = Video::Ended;
+        script.end = (true, Some(VmStopped));
+        script.sounds.clear();
+    }
+    wait_calls(&running, "game ended", 1);
+    // The cleanup runs on a turn after the end — the driver still runs,
+    // but has no sound any more — and the loop keeps turning while parked.
+    wait(
+        "the session to be cleaned up",
+        &running,
+        || pipeline(&running).active_device_name().map(str::to_string) != Some(GAME.to_string()),
+    );
+    assert!(heard(&running, want.len()).iter().all(|&s| s == 0), "the player gives silence");
+    feed.write(&le_bytes(&want));
+    assert_eq!(feed.ring_buffer().available(), 0, "the feed must be stopped");
+    assert!(heard(&running, want.len()).iter().all(|&s| s == 0), "a write into the stopped feed is not heard");
+    running.stop();
+}
+
+/// Rows W4, W7: the last source is removed — the loop goes idle, the
+/// sound is unregistered and stopped, and the player is silent.
+#[cfg(feature = "audio")]
+#[test]
+fn removing_the_last_source_gives_silence() {
+    let feed = Arc::new(SoundFeed::new());
+    let running = start(vec![game()], |script| script.video = Video::Pictures);
+    wait_calls(&running, "game open -", 1);
+    pipeline(&running).add_test_playback();
+    give_sound(GAME, Arc::clone(&feed));
+    wait_registered(&running);
+
+    let want = samples(11);
+    feed.start(feed_format());
+    feed.write(&le_bytes(&want));
+    wait("the player to read the feed's sound", &running, || heard(&running, want.len()) == want);
+
+    // The window removes the last source: the loop goes idle.
+    apply(&running, vec![]);
+    wait(
+        "the idle state",
+        &running,
+        || pipeline(&running).active_device_name().map(str::to_string) != Some(GAME.to_string()),
+    );
+    assert!(heard(&running, want.len()).iter().all(|&s| s == 0), "the player gives silence");
+    feed.write(&le_bytes(&want));
+    assert_eq!(feed.ring_buffer().available(), 0, "the feed must be stopped");
+    running.stop();
 }
 
 // ---------------------------------------------------------------------

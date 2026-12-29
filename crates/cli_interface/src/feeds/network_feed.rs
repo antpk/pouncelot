@@ -173,10 +173,12 @@ fn video_formats_for(codec: GameStreamCodec) -> i32 {
 pub struct NetworkAudio {
     /// Feed (device) name the ring is registered under in the AudioPipeline.
     name: String,
-    /// The session's audio channel; identifies which session this belongs to.
-    rx: crossbeam::channel::Receiver<Vec<u8>>,
+    /// Which session this belongs to: the Opus channel, or the ready feed
+    /// (plan T9 row W4). A session that changes is noticed through it.
+    sound: StreamSound,
     /// `None` when the worker failed to start for this session (logged once;
-    /// not retried until the session changes).
+    /// not retried until the session changes), when the session has no
+    /// config yet, or for a ready feed, which needs no worker.
     worker: Option<gamestream_client::audio::OpusDecoderWorker>,
 }
 
@@ -185,10 +187,66 @@ pub struct NetworkAudio {
 pub struct StreamAudio<'a> {
     /// The source's name, under which the pipeline knows the sound.
     pub name: &'a str,
-    /// Opus packets; the channel also tells one session from the next.
-    pub packets: crossbeam::channel::Receiver<Vec<u8>>,
-    /// `None` until the connection is made.
-    pub opus_config: Option<moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION>,
+    /// The sound itself: Opus packets from the session, or a feed the
+    /// source converted already.
+    pub sound: StreamSound,
+}
+
+/// One kind of sound a session can bring (plan T9 row W4). A source that
+/// reconnects makes a new one, so the kind, the channel or the feed tells
+/// the sessions apart.
+#[cfg(feature = "audio")]
+pub enum StreamSound {
+    /// Opus packets from the session (story 4.1); the channel also tells
+    /// one session from the next. `config` is `None` until the connection
+    /// is made — moonlight reports the Opus config only once it is
+    /// established — and nothing is registered until then.
+    Opus {
+        packets: crossbeam::channel::Receiver<Vec<u8>>,
+        config: Option<moonlight_sys::OPUS_MULTISTREAM_CONFIGURATION>,
+    },
+    /// Sound a source converted already: one [`SoundFeed`] per session,
+    /// written by the source's own thread (plan T9 row W7). A source that
+    /// reconnects makes a new feed, so the feed's identity tells the
+    /// sessions apart. Before the source calls `start` the feed is simply
+    /// silent.
+    ///
+    /// Built only by the test driver's feed for now; the SPICE, VNC, Incus
+    /// and RDP drivers use it in T10 and T11.
+    #[allow(dead_code)]
+    Ready(std::sync::Arc<core_pipeline::sound_feed::SoundFeed>),
+}
+
+/// Tells two sessions' sound apart (plan T9 row W4): the same Opus
+/// channel, or the same ready feed. A kind change or another session is
+/// not the same sound.
+#[cfg(feature = "audio")]
+fn same_sound(a: &StreamSound, b: &StreamSound) -> bool {
+    match (a, b) {
+        (StreamSound::Opus { packets: a, .. }, StreamSound::Opus { packets: b, .. }) => {
+            a.same_channel(b)
+        }
+        (StreamSound::Ready(a), StreamSound::Ready(b)) => std::sync::Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// Replace what is registered under `name` with `ring` and make it the
+/// active audio source (plan T9 row W7). Remove first: `set_active_device`
+/// is a no-op when the name is already active, and a real switch empties
+/// the ring, so the player never plays the previous source's sound. Used
+/// for both kinds of sound.
+#[cfg(feature = "audio")]
+fn activate_stream_source(
+    pipeline: &mut core_pipeline::audio::AudioPipeline,
+    name: &str,
+    ring: std::sync::Arc<core_pipeline::audio::RingBuffer>,
+) {
+    pipeline.remove_external_source(name);
+    pipeline.add_external_source(name, ring);
+    if let Err(e) = pipeline.set_active_device(name) {
+        warn!("Feed '{}': could not switch audio to the stream: {}", name, e);
+    }
 }
 
 /// Switch the pipeline's audio for a network feed that is not streaming
@@ -210,11 +268,20 @@ pub fn activate_network_audio_placeholder(
 
 /// Keep stream audio in step with the live session. Called every capture
 /// loop iteration (capture thread, never the winit loop):
-/// - session gone or replaced -> unregister the ring and stop the worker;
-/// - session up and moonlight has reported its Opus config (known only once
-///   the connection is established) -> start the decoder worker, register
-///   its ring as an external AudioPipeline source under the feed name, and
-///   make it the active audio source.
+/// - session gone, replaced, or of another kind -> stop it: unregister the
+///   ring, so the player is silent at once; a ready feed is also told
+///   `stop()`, so a source thread that is still running writes nothing
+///   more; the Opus worker, if there is one, is dropped, which stops its
+///   thread;
+/// - unchanged session -> nothing: no lock taken, no log line written;
+/// - Opus session up and moonlight has reported its Opus config (known
+///   only once the connection is established) -> start the decoder worker,
+///   register its ring as an external AudioPipeline source under the feed
+///   name, and make it the active audio source. An Opus session without a
+///   config registers nothing, as before;
+/// - ready feed -> registered at once and made active, through the same
+///   steps as the Opus worker. Before the source calls `start` the feed is
+///   simply silent.
 #[cfg(feature = "audio")]
 pub fn sync_network_audio(
     feed: Option<StreamAudio<'_>>,
@@ -222,17 +289,24 @@ pub fn sync_network_audio(
     pipeline: &std::sync::Mutex<core_pipeline::audio::AudioPipeline>,
 ) {
     let stale = match (state.as_ref(), feed.as_ref()) {
-        (Some(st), Some(feed)) => !feed.packets.same_channel(&st.rx),
+        (Some(st), Some(feed)) => !same_sound(&st.sound, &feed.sound),
         (Some(_), None) => true,
         (None, _) => false,
     };
     if stale {
         if let Some(st) = state.take() {
-            if st.worker.is_some() {
+            // Registered: an Opus session with a started worker, or a ready
+            // feed. An Opus session without one registered nothing.
+            let registered = st.worker.is_some() || matches!(st.sound, StreamSound::Ready(_));
+            if registered {
                 if let Ok(mut p) = pipeline.lock() {
                     p.remove_external_source(&st.name);
                 }
                 info!("Feed '{}': stream audio stopped", st.name);
+            }
+            if let StreamSound::Ready(feed) = &st.sound {
+                // A source thread that is still running writes nothing more.
+                feed.stop();
             }
             // Dropping the worker stops its thread.
         }
@@ -241,27 +315,51 @@ pub fn sync_network_audio(
     if state.is_some() {
         return;
     }
-    let Some(StreamAudio { name, packets: rx, opus_config: Some(opus_config) }) = feed else {
-        return; // no sound, or not connected yet
+    let Some(StreamAudio { name, sound }) = feed else {
+        return; // no sound any more
     };
-    match gamestream_client::audio::OpusDecoderWorker::start(rx.clone(), opus_config) {
-        Ok(worker) => {
+    match sound {
+        // Ready: registered at once and made active. Before the source
+        // calls `start` the feed is simply silent.
+        StreamSound::Ready(feed) => {
             if let Ok(mut p) = pipeline.lock() {
-                // Replace the silent placeholder (remove first: set_active_device
-                // is a no-op when the name is already active).
-                p.remove_external_source(name);
-                p.add_external_source(name, worker.ring_buffer());
-                if let Err(e) = p.set_active_device(name) {
-                    warn!("Feed '{}': could not switch audio to the stream: {}", name, e);
-                }
+                activate_stream_source(&mut p, name, feed.ring_buffer());
             }
             info!("Feed '{}': stream audio started", name);
-            *state = Some(NetworkAudio { name: name.to_string(), rx, worker: Some(worker) });
+            *state = Some(NetworkAudio {
+                name: name.to_string(),
+                sound: StreamSound::Ready(feed),
+                worker: None,
+            });
         }
-        Err(e) => {
-            warn!("Feed '{}': stream audio unavailable: {}", name, e);
-            *state = Some(NetworkAudio { name: name.to_string(), rx, worker: None });
+        // Opus: exactly as before — wait for the config, then start the
+        // worker and register its ring.
+        StreamSound::Opus { packets: rx, config: Some(opus_config) } => {
+            match gamestream_client::audio::OpusDecoderWorker::start(rx.clone(), opus_config) {
+                Ok(worker) => {
+                    if let Ok(mut p) = pipeline.lock() {
+                        activate_stream_source(&mut p, name, worker.ring_buffer());
+                    }
+                    info!("Feed '{}': stream audio started", name);
+                    *state = Some(NetworkAudio {
+                        name: name.to_string(),
+                        sound: StreamSound::Opus { packets: rx, config: Some(opus_config) },
+                        worker: Some(worker),
+                    });
+                }
+                Err(e) => {
+                    warn!("Feed '{}': stream audio unavailable: {}", name, e);
+                    *state = Some(NetworkAudio {
+                        name: name.to_string(),
+                        sound: StreamSound::Opus { packets: rx, config: Some(opus_config) },
+                        worker: None,
+                    });
+                }
+            }
         }
+        // Not connected yet: registers nothing, as before; the same session
+        // keeps being handed out until the config arrives.
+        StreamSound::Opus { packets: _, config: None } => {}
     }
 }
 
@@ -571,6 +669,8 @@ impl ReconnectBackoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "audio")]
+    use std::sync::Arc;
     use pouncelot_config::TargetResolution;
 
     fn app(id: u32, title: &str) -> App {
@@ -706,5 +806,153 @@ mod tests {
         backoff.reset();
         assert_eq!(backoff.attempt(), 0);
         assert_eq!(backoff.next_delay(), Duration::from_secs(1)); // fresh series
+    }
+
+    // ---- Plan T9 (rows W4, W7): the sound a session brings ----
+
+    /// The pipeline with the test playback (feature `test-support`): a
+    /// player that is never started, so the tests read what it would play
+    /// without a sound device.
+    #[cfg(feature = "audio")]
+    fn test_pipeline() -> std::sync::Mutex<core_pipeline::audio::AudioPipeline> {
+        let mut pipeline =
+            core_pipeline::audio::AudioPipeline::new(core_pipeline::audio::AudioConfig::default());
+        pipeline.add_test_playback();
+        std::sync::Mutex::new(pipeline)
+    }
+
+    /// What the player would play now; silence when it has none.
+    #[cfg(feature = "audio")]
+    fn heard(pipeline: &std::sync::Mutex<core_pipeline::audio::AudioPipeline>, len: usize) -> Vec<i16> {
+        let mut out = vec![0i16; len];
+        pipeline
+            .lock()
+            .expect("the pipeline is not poisoned")
+            .read_test_playback(&mut out);
+        out
+    }
+
+    /// Rows W4, W7: a session that changes kind — an Opus session without
+    /// a config (registers nothing), then a ready feed, then Opus again —
+    /// is followed: the ready feed is registered at once, and the Opus
+    /// session takes its place when it comes back.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_session_that_changes_kind_is_followed() {
+        use core_pipeline::sound_convert::{PLAYER_RATE, SampleKind, SoundFormat};
+        use core_pipeline::sound_feed::SoundFeed;
+
+        let pipeline = test_pipeline();
+        let mut state = None;
+        let (_tx, rx) = crossbeam::channel::unbounded::<Vec<u8>>();
+
+        // An Opus session without a config registers nothing, as today:
+        // the player stays silent and no session is remembered.
+        sync_network_audio(
+            Some(StreamAudio {
+                name: "game",
+                sound: StreamSound::Opus {
+                    packets: rx,
+                    config: None,
+                },
+            }),
+            &mut state,
+            &pipeline,
+        );
+        assert!(state.is_none());
+        assert_eq!(
+            pipeline.lock().expect("the pipeline is not poisoned").active_device_name(),
+            None
+        );
+
+        // The kind changes to a ready feed: registered at once, and the
+        // player reads exactly what the test (the source) writes.
+        let feed = Arc::new(SoundFeed::new());
+        let format = SoundFormat::new(SampleKind::I16, 2, PLAYER_RATE).expect("a valid format");
+        sync_network_audio(
+            Some(StreamAudio {
+                name: "game",
+                sound: StreamSound::Ready(Arc::clone(&feed)),
+            }),
+            &mut state,
+            &pipeline,
+        );
+        assert_eq!(
+            pipeline.lock().expect("the pipeline is not poisoned").active_device_name(),
+            Some("game")
+        );
+        let want: Vec<i16> = (0..480).map(|i| i as i16 * 37).collect();
+        let want_bytes: Vec<u8> = want.iter().flat_map(|s| s.to_le_bytes()).collect();
+        feed.start(format);
+        feed.write(&want_bytes);
+        assert_eq!(heard(&pipeline, want.len()), want);
+
+        // The kind changes back to Opus (without a config): the ready feed
+        // is stopped — a write into it is ignored — and the player gives
+        // silence.
+        let (_tx, rx) = crossbeam::channel::unbounded::<Vec<u8>>();
+        sync_network_audio(
+            Some(StreamAudio {
+                name: "game",
+                sound: StreamSound::Opus {
+                    packets: rx,
+                    config: None,
+                },
+            }),
+            &mut state,
+            &pipeline,
+        );
+        assert!(state.is_none());
+        feed.write(&want_bytes);
+        assert_eq!(feed.ring_buffer().available(), 0, "the feed must be stopped");
+        assert!(heard(&pipeline, want.len()).iter().all(|&s| s == 0));
+    }
+
+    /// Rows W4, W7: an unchanged ready session does nothing — no lock
+    /// taken on the pipeline and no re-registration: the feed's unread
+    /// sound survives many turns.
+    #[cfg(feature = "audio")]
+    #[test]
+    fn an_unchanged_ready_session_does_nothing() {
+        use core_pipeline::sound_convert::{PLAYER_RATE, SampleKind, SoundFormat};
+        use core_pipeline::sound_feed::SoundFeed;
+
+        let pipeline = test_pipeline();
+        let mut state = None;
+        let feed = Arc::new(SoundFeed::new());
+        let format = SoundFormat::new(SampleKind::I16, 2, PLAYER_RATE).expect("a valid format");
+        sync_network_audio(
+            Some(StreamAudio {
+                name: "game",
+                sound: StreamSound::Ready(Arc::clone(&feed)),
+            }),
+            &mut state,
+            &pipeline,
+        );
+
+        // Unread sound: the test is the only writer, the player never runs.
+        let want: Vec<i16> = (0..480).map(|i| i as i16 * 37).collect();
+        let want_bytes: Vec<u8> = want.iter().flat_map(|s| s.to_le_bytes()).collect();
+        feed.start(format);
+        feed.write(&want_bytes);
+
+        // Many turns with the same feed handed out: nothing is done with
+        // it, and the unread sound survives.
+        for _ in 0..50 {
+            sync_network_audio(
+                Some(StreamAudio {
+                    name: "game",
+                    sound: StreamSound::Ready(Arc::clone(&feed)),
+                }),
+                &mut state,
+                &pipeline,
+            );
+        }
+        let mut out = vec![0i16; want.len()];
+        pipeline
+            .lock()
+            .expect("the pipeline is not poisoned")
+            .read_test_playback(&mut out);
+        assert_eq!(out, want, "the unread sound must survive the turns");
     }
 }
