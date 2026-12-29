@@ -12,12 +12,21 @@ use std::sync::Arc;
 use log::{debug, warn};
 use winit::window::Window;
 
+use crate::hook_logic::KeyOrder;
+
 /// The compositor-facing half. Calls are made only on state changes.
 pub(crate) trait InhibitBackend {
     /// Start inhibiting compositor shortcuts. On `Err` nothing is held.
     fn acquire(&mut self) -> Result<(), String>;
     /// Stop inhibiting. Nothing is held afterwards, even on `Err`.
     fn release(&mut self) -> Result<(), String>;
+    /// Hand over the keys recorded since the last call, in order, into
+    /// `order`. Returns true when keys may have been lost or the system
+    /// took the keyboard: the caller must then release everything on the
+    /// source. The default backend records nothing.
+    fn collect(&mut self, _order: &mut KeyOrder) -> bool {
+        false
+    }
 }
 
 /// Edge-triggered owner of the inhibitor.
@@ -81,6 +90,17 @@ impl ShortcutInhibit {
                 Ok(()) => debug!("Compositor shortcut inhibitor released"),
                 Err(e) => warn!("Failed to release compositor shortcut inhibitor: {}", e),
             }
+        }
+    }
+
+    /// Hand over the keys the hook recorded since the last call. Only
+    /// while the inhibitor is engaged — otherwise nothing is recorded
+    /// and the answer is false. True means keys may have been lost or
+    /// the system took the keyboard: the caller must release everything.
+    pub(crate) fn collect(&mut self, order: &mut KeyOrder) -> bool {
+        match self.backend.as_mut() {
+            Some(backend) if self.engaged => backend.collect(order),
+            _ => false,
         }
     }
 

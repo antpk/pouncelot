@@ -760,7 +760,12 @@ impl WindowManager {
         // release-then-press and a late retry in about_to_wait
         // can never release the key the user is now holding.
         self.flush_pending_key_releases();
-        let mod_byte = self.input_manager.modifiers().to_mod_byte();
+        let mut mod_byte = self.input_manager.modifiers().to_mod_byte();
+        // winit does not see a swallowed Windows key (task G, 6.2): the
+        // GUI bit rides along while the hook forwards one as held.
+        if self.hook_win != 0 {
+            mod_byte |= 0x08;
+        }
         // A refused press is never retried, so only acceptance matters
         // here — but E09-REQ-13 (story 9.3) makes `Disconnected` latch
         // the target unavailable: the sink contract says that error means
@@ -803,7 +808,12 @@ impl WindowManager {
     /// Forward a key release to the target, clearing its latched key state.
     /// This is a must-deliver command: if Full, set pending flag for retry.
     pub(super) fn forward_kvm_key_release(&mut self, code: winit::keyboard::KeyCode) {
-        let mod_byte = self.input_manager.modifiers().to_mod_byte();
+        let mut mod_byte = self.input_manager.modifiers().to_mod_byte();
+        // As in `forward_kvm_key_press`: the GUI bit while a swallowed
+        // Windows key is forwarded as held (task G, 6.2).
+        if self.hook_win != 0 {
+            mod_byte |= 0x08;
+        }
         if let Some(result) = self.get_kvm_sink_mut().map(|sink| sink.key_up(code, mod_byte)) {
             match result {
                 Ok(_) => {

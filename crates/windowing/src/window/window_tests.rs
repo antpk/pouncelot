@@ -5753,3 +5753,203 @@ fn a_ch9329_like_sink_is_never_lost() {
     assert!(wm.resume_until.is_none());
     assert_eq!(sink.take(), vec![]);
 }
+
+// ============================================================
+// T12 task G: keys the Windows hook swallowed (6.2 wiring)
+// ============================================================
+
+use crate::hook_logic::{KeyOrder, Record};
+use crate::shortcut_inhibit::InhibitBackend;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// What a fake hook backend was asked to do.
+#[derive(Default)]
+struct HookShared {
+    /// Records the next `collect` hands over (drained on each call).
+    scripted: Vec<Record>,
+    /// When set, the next `collect` also reports keys lost.
+    lost: bool,
+    /// How many times `collect` was called.
+    collect_calls: usize,
+}
+
+#[derive(Clone, Default)]
+struct HookBackend(Rc<RefCell<HookShared>>);
+
+struct BoxedHook(HookBackend);
+
+impl HookBackend {
+    fn boxed(&self) -> Box<dyn InhibitBackend> {
+        Box::new(BoxedHook(self.clone()))
+    }
+}
+
+impl InhibitBackend for BoxedHook {
+    fn acquire(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn release(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn collect(&mut self, order: &mut KeyOrder) -> bool {
+        let mut s = self.0 .0.borrow_mut();
+        s.collect_calls += 1;
+        for rec in s.scripted.drain(..) {
+            order.push(rec);
+        }
+        std::mem::take(&mut s.lost)
+    }
+}
+
+/// A window with control on through the real transitions, focused, and a
+/// fake hook backend attached — the inhibitor ends up engaged.
+fn wm_with_hook_backend() -> (WindowManager, RecordingSink, HookBackend) {
+    let (mut wm, sink) = wm_with_fake_sink();
+    let hook = HookBackend::default();
+    wm.shortcut_inhibit.attach_backend(hook.boxed());
+    wm.set_kvm_state(KvmState::Passive);
+    wm.set_kvm_state(KvmState::Active);
+    wm.set_focused(true);
+    let _ = sink.take();
+    (wm, sink, hook)
+}
+
+fn hook_rec(scan: u16, down: bool, swallowed: bool) -> Record {
+    Record {
+        scan,
+        down,
+        swallowed,
+    }
+}
+
+#[test]
+fn hook_keys_go_out_in_order_around_passed_ones() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    // Alt (passed) then Tab (swallowed by the hook).
+    hook.0.borrow_mut().scripted =
+        vec![hook_rec(0x38, true, false), hook_rec(0x0F, true, true)];
+    // winit delivers Alt: the Tab was recorded AFTER it, so nothing goes out yet.
+    wm.forward_hook_keys_before(0x38, true);
+    assert_eq!(sink.take(), vec![]);
+    // Idle: the leading swallowed Tab goes out now.
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![Call::KeyDown(KeyCode::Tab, 0)]);
+}
+
+#[test]
+fn swallowed_windows_key_precedes_passed_key_and_sets_the_gui_bit() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    hook.0.borrow_mut().scripted =
+        vec![hook_rec(0xE05B, true, true), hook_rec(0x13, true, false)];
+    // winit delivers R: the swallowed SuperLeft goes out BEFORE the call returns.
+    wm.forward_hook_keys_before(0x13, true);
+    assert_eq!(sink.take(), vec![Call::KeyDown(KeyCode::SuperLeft, 0x08)]);
+    assert_eq!(wm.hook_win, 1);
+    // winit does not see the swallowed Windows key: the GUI bit rides
+    // along on the next forwarded press.
+    wm.forward_kvm_key_press(KeyCode::KeyR, KeyText::NoCharacter);
+    assert_eq!(sink.take(), vec![Call::KeyDown(KeyCode::KeyR, 0x08)]);
+    // The release clears the bit BEFORE it goes out, so its own modifier
+    // byte is clean and later presses carry no GUI bit.
+    hook.0.borrow_mut().scripted = vec![hook_rec(0xE05B, false, true)];
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![Call::KeyUp(KeyCode::SuperLeft, 0)]);
+    assert_eq!(wm.hook_win, 0);
+    wm.forward_kvm_key_press(KeyCode::KeyR, KeyText::NoCharacter);
+    assert_eq!(sink.take(), vec![Call::KeyDown(KeyCode::KeyR, 0)]);
+}
+
+#[test]
+fn control_off_releases_a_forwarded_windows_key_and_drops_queued_records() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    hook.0.borrow_mut().scripted =
+        vec![hook_rec(0xE05B, true, true), hook_rec(0x13, true, false)];
+    wm.forward_hook_keys_before(0x13, true);
+    assert_eq!(sink.take(), vec![Call::KeyDown(KeyCode::SuperLeft, 0x08)]);
+    // A record that stays queued: nothing in it winit can match yet.
+    hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
+    wm.forward_hook_keys_before(0x99, true);
+    // Control off: the forwarded Windows key is released by the usual
+    // release-all, and the queued record is forgotten.
+    wm.set_kvm_state(KvmState::Passive);
+    let calls = sink.take();
+    assert!(
+        calls.contains(&Call::ReleaseAll),
+        "release-all missing: {:?}",
+        calls
+    );
+    assert_eq!(wm.hook_win, 0);
+    // Control on again: the queued record must not be sent.
+    wm.set_kvm_state(KvmState::Active);
+    wm.set_focused(true);
+    let _ = sink.take(); // the re-engagement's own SetForwarding(true)
+    wm.forward_hook_keys_before(0x38, true);
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn focus_lost_and_source_switch_drop_queued_hook_records() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
+    wm.forward_hook_keys_before(0x99, true); // queued, nothing matched
+    // Focus lost and regained: the record is dropped.
+    wm.set_focused(false);
+    wm.set_focused(true);
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![]);
+    // Source switch to a target that stays ACTIVE: the inhibitor does not
+    // let go, so only the explicit forget in `change_feed_state` can drop
+    // the queued record — and nothing stale may reach the new source.
+    wm.switch_feed(2);
+    let _ = sink.take(); // the switch's own ReleaseAll to the old target
+    set_kvm(&mut wm, true);
+    wm.set_focused(true);
+    hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
+    wm.forward_hook_keys_before(0x99, true); // queued, nothing matched
+    wm.change_feed_state(0);
+    let _ = sink.take(); // the switch's own ReleaseAll to the old target
+    wm.forward_hook_keys_before(0x38, true);
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn collect_reporting_lost_keys_releases_everything() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
+    hook.0.borrow_mut().lost = true;
+    wm.forward_hook_keys_before(0x38, true);
+    let calls = sink.take();
+    assert!(
+        calls.contains(&Call::ReleaseAll),
+        "release-all missing: {:?}",
+        calls
+    );
+    // The scripted record was handed over but the queue was cleared:
+    // it must never be sent.
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn an_open_list_does_not_forward_hook_records() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    wm.list_menu.open(crate::feed_menu::ListKind::Feeds, &[]);
+    hook.0.borrow_mut().scripted = vec![hook_rec(0x0F, true, true)];
+    wm.forward_hook_keys_before(0x38, true);
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn a_disengaged_inhibitor_is_never_asked_to_collect() {
+    let (mut wm, _sink, hook) = wm_with_hook_backend();
+    // Control off: the inhibitor is out, so the backend is not asked.
+    wm.set_kvm_state(KvmState::Passive);
+    assert_eq!(hook.0.borrow().collect_calls, 0);
+    wm.forward_hook_keys_before(0x38, true);
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(hook.0.borrow().collect_calls, 0);
+}

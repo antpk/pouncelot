@@ -11,11 +11,12 @@ use winit::{
     application::ApplicationHandler,
     event::{StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::{Key, PhysicalKey},
+    keyboard::{Key, NamedKey, PhysicalKey},
     window::{CursorGrabMode, WindowId},
 };
 
 use crate::app_menu::{AppMenuItem, AppMenuState};
+use crate::hook_logic::{KeyOrder, Record, EXTENDED};
 use crate::feed_menu::{
     self, Availability, FeedInfo, FeedKind, FeedStatusEvent, FeedTable, ListAction, ListClick,
     ListKind, ListMenu, ListSection, MenuKeys, Pick,
@@ -259,6 +260,18 @@ pub struct WindowManager {
     /// Compositor shortcut inhibitor, held while KVM is Active and the window
     /// is focused. Synced on state changes only, never per tick.
     shortcut_inhibit: ShortcutInhibit,
+    /// The keys the Windows keyboard hook recorded, in order (task G,
+    /// 6.2): swallowed and passed keys travel two paths and this puts
+    /// them back together. Forgets nothing by itself — `sync_shortcut_inhibit`,
+    /// `change_feed_state` and `apply_sources` clear it.
+    key_order: KeyOrder,
+    /// Reused scratch for the records one collect or flush hands over, so
+    /// the event loop's hot path allocates nothing.
+    hook_records: Vec<Record>,
+    /// Windows keys forwarded as held: bit 0 left, bit 1 right. winit does
+    /// not see a swallowed Windows key, so the forwarded reports add the
+    /// GUI bit to the modifier byte while one of these is held.
+    hook_win: u8,
     /// App list of the active GameStream feed (story 5.2), updated by
     /// SetAppList commands from the capture thread.
     app_menu: AppMenuState,
@@ -454,6 +467,9 @@ impl WindowManager {
             hold_gesture: HoldGesture::new(kvm_gesture, kvm_hold_seconds),
             focused: false,
             shortcut_inhibit: ShortcutInhibit::default(),
+            key_order: KeyOrder::default(),
+            hook_records: Vec::new(),
+            hook_win: 0,
             app_menu: AppMenuState::default(),
             app_switch_tx: None,
             new_window_spawner: None,
@@ -1106,7 +1122,100 @@ impl WindowManager {
     /// window is focused. Call after anything that changes either input.
     fn sync_shortcut_inhibit(&mut self) {
         let kvm_active = self.kvm_active_state();
+        if !(kvm_active && self.focused) {
+            // Control ended or the window lost focus: the queued hook
+            // records and the forwarded Windows-key state belong to the
+            // session that ended (task G).
+            self.key_order.clear();
+            self.hook_win = 0;
+        }
         self.shortcut_inhibit.sync(kvm_active, self.focused);
+    }
+
+    /// Hand the keys the hook recorded since the last call to
+    /// [`Self::key_order`]. When the backend reports keys may have been
+    /// lost or the system took the keyboard, release everything on the
+    /// source and forget the queued records and the forwarded Windows
+    /// keys: the source's modifier state is then unknown.
+    fn collect_hook_keys(&mut self) {
+        if self.shortcut_inhibit.collect(&mut self.key_order) {
+            self.release_everything("the system took the keyboard");
+            self.hook_win = 0;
+            self.key_order.clear();
+        }
+    }
+
+    /// Forward one record the hook recorded: a key the window must send
+    /// itself. Only while control is on and the window owns it — no list
+    /// and no modal open; other scans are ignored.
+    fn forward_hook_record(&mut self, record: Record) {
+        let (code, named) = match record.scan {
+            SCAN_SUPER_LEFT => (winit::keyboard::KeyCode::SuperLeft, NamedKey::Super),
+            SCAN_SUPER_RIGHT => (winit::keyboard::KeyCode::SuperRight, NamedKey::Super),
+            SCAN_TAB => (winit::keyboard::KeyCode::Tab, NamedKey::Tab),
+            SCAN_ESCAPE => (winit::keyboard::KeyCode::Escape, NamedKey::Escape),
+            _ => return,
+        };
+        if !(self.kvm_active_state() && self.focused) || self.list_open() || self.modal_open() {
+            return;
+        }
+        // The Windows keys are forwarded as held: winit never sees a
+        // swallowed Windows key, so the GUI bit rides along on the
+        // forwarded reports. The bit is set on press and cleared on
+        // release BEFORE the key goes out, so the release itself carries
+        // a clean modifier byte.
+        match record.scan {
+            SCAN_SUPER_LEFT => {
+                self.hook_win =
+                    if record.down { self.hook_win | 1 } else { self.hook_win & !1 };
+            }
+            SCAN_SUPER_RIGHT => {
+                self.hook_win =
+                    if record.down { self.hook_win | 2 } else { self.hook_win & !2 };
+            }
+            _ => {}
+        }
+        // A system key ends any hold, as `handle_keyboard_input` does: a
+        // Right Ctrl hold must not survive a key the system swallowed.
+        // The result is the hold's own decision; the gesture owns it.
+        let _ = self.hold_gesture.on_key(
+            Some(code),
+            record.down,
+            self.hold_may_start(),
+            Instant::now(),
+        );
+        if record.down {
+            self.forward_kvm_key_press(code, KeyText::Named(named));
+        } else {
+            self.forward_kvm_key_release(code);
+        }
+    }
+
+    /// winit delivered a key: send the swallowed keys the hook recorded
+    /// before it, in order. Call for EVERY keyboard event, repeats too,
+    /// before the event is handled any other way.
+    fn forward_hook_keys_before(&mut self, scan: u16, down: bool) {
+        self.collect_hook_keys();
+        self.key_order.before(scan, down, &mut self.hook_records);
+        // The scratch goes back to the field afterwards: nothing is
+        // allocated per tick.
+        let mut records = std::mem::take(&mut self.hook_records);
+        for record in records.drain(..) {
+            self.forward_hook_record(record);
+        }
+        self.hook_records = records;
+    }
+
+    /// The event loop has handled all waiting events: send the leading
+    /// swallowed keys the hook recorded. Called from `about_to_wait`.
+    fn forward_hook_keys_idle(&mut self, now: Instant) {
+        self.collect_hook_keys();
+        self.key_order.idle(now, &mut self.hook_records);
+        let mut records = std::mem::take(&mut self.hook_records);
+        for record in records.drain(..) {
+            self.forward_hook_record(record);
+        }
+        self.hook_records = records;
     }
 
     fn set_focused(&mut self, focused: bool) {
@@ -2262,6 +2371,11 @@ impl WindowManager {
         // status it watched belonged to the old list (task D).
         self.resume_until = None;
         self.network_streaming = None;
+        // The hook's queued records and the forwarded Windows keys belong
+        // to the old list (task G): forget them before anything reaches
+        // the new sources.
+        self.key_order.clear();
+        self.hook_win = 0;
 
         let old_names: Vec<String> = old_rt.iter().map(|d| d.name.clone()).collect();
         let new_names: Vec<String> = new_rt.iter().map(|d| d.name.clone()).collect();
@@ -2580,6 +2694,11 @@ impl WindowManager {
         // source (task D).
         self.resume_until = None;
         self.network_streaming = None;
+        // The hook's queued records and the forwarded Windows keys belong
+        // to the OLD source (task G): forget them before anything reaches
+        // the new one.
+        self.key_order.clear();
+        self.hook_win = 0;
 
         // The pending must-deliver flags (ReleaseAll / ReleaseKeys /
         // mouse-button resend) belong to the OLD target: flush them to
@@ -4199,6 +4318,28 @@ impl WindowAppHandler {
     }
 }
 
+/// The set-1 scan code of a physical key, as the Windows hook records it
+/// (extended keys as 0xE0xx, `EXTENDED` added). Only Windows has the hook:
+/// other systems answer `None` and nothing is ever merged.
+#[cfg(windows)]
+fn winit_scan(key: PhysicalKey) -> Option<u16> {
+    use winit::platform::scancode::PhysicalKeyExtScancode;
+    key.to_scancode().and_then(|scan| u16::try_from(scan).ok())
+}
+
+#[cfg(not(windows))]
+fn winit_scan(_key: PhysicalKey) -> Option<u16> {
+    None
+}
+
+/// The set-1 scan codes the hook records for the keys the window must
+/// forward itself (task G, 6.2). The Windows keys are extended keys
+/// (`EXTENDED` added); Tab and Esc are plain. Other scans are ignored.
+const SCAN_SUPER_LEFT: u16 = EXTENDED | 0x5B;
+const SCAN_SUPER_RIGHT: u16 = EXTENDED | 0x5C;
+const SCAN_TAB: u16 = 0x0F;
+const SCAN_ESCAPE: u16 = 0x01;
+
 /// Decide how a freshly ACCEPTED key press supersedes pending must-deliver
 /// releases (pure — no side effects, unit-tested).
 ///
@@ -4311,6 +4452,13 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
+                // Task G (6.2): the hook recorded every key; the swallowed
+                // ones recorded before this winit delivery go out first.
+                // Every event, repeats too, before anything else handles it.
+                if let Some(scan) = winit_scan(event.physical_key) {
+                    let pressed = event.state == winit::event::ElementState::Pressed;
+                    self.wm.forward_hook_keys_before(scan, pressed);
+                }
                 self.handle_keyboard_input(&event);
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -4670,6 +4818,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // one tick, and the wait may bring it back. Checked BEFORE the hold
         // gesture, so a loss is never answered by a new control hold.
         self.wm.poll_control_connection(Instant::now());
+
+        // Task G (6.2): the leading swallowed keys the hook recorded,
+        // which winit never delivered, go out here.
+        self.wm.forward_hook_keys_idle(Instant::now());
 
         // Hold timer: the loop wakes every ~16 ms, so the hold time is
         // checked here. A completed control hold toggles KVM and repaints
