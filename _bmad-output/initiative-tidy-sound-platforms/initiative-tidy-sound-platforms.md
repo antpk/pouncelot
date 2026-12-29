@@ -75,7 +75,8 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T11b | `fix/rdp-sound-rdpdr` | 5.12 | The owner hears a Windows machine |
 | T12 | `feat/windows-system-keys` | 6.2, 6.5 | Alt+Tab reaches the source and no key ever stays stuck; a lost connection gives the pointer back at once and ends control after the waiting time |
 | T12c | `fix/sound-output-reopen` | 5.13 | The sound comes back by itself when the sound output was gone, for example after connecting over RDP |
-| T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection |
+| T12d | `feat/right-ctrl-alone` | 6.9 | Holding Right Ctrl takes or leaves control only if no other key was already down. Starts after T12b is merged |
+| T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection. **Done; tried by the owner on 2026-12-29** (6.3) |
 | T14 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
 
 No thread yet: 6.4 (last, needs a card on a real PC); 3.9.
@@ -166,7 +167,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - Back within 5 seconds: control goes on. Later: control stays off.
     - Switch source, open the settings or a list, or click another window during the wait: control does not come back.
     - On a Mac: check where the pointer goes during control (it is hidden but not held in the window).
-- 1.7 Incus on Windows (6.3). T13 tried it only in a Windows 11 VM:
+- 1.7 Incus on Windows (6.3). T13 and the owner (2026-12-29) tried it only in a Windows 11 VM:
   - A real Windows computer, and Windows 10: picture, pointer, keys, sound, ending the source, closing Pouncelot. Windows Firewall asks nothing.
   - A program of another Windows user cannot get into the connection. T13 tried it only with a program of the same user, which can do more.
   - A computer with a security program that looks into connections: the VM opens, or the message "Windows gave no private connection inside this computer" comes, and nothing hangs.
@@ -266,7 +267,7 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
 
 - 6.1 Whatever step 1 finds.
 - 6.2 Windows: Alt+Tab and the Windows key go to the source, only while control is on and the window has focus. A keyboard hook on its own thread behind `InhibitBackend`. 200 lines, **high risk: stuck keys**. Existing ticket 2.7. **Done 2026-12-29** (`plan-t12-system-keys.md`); not tried on a real Windows computer yet (1.6).
-- 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE to work on Windows, checked in a VM first because step 1 comes later. **Built 2026-12-29** (`plan-t13-windows-incus.md`); tried in a Windows 11 VM over SSH, so without a window. The rest is in 1.7.
+- 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE to work on Windows, checked in a VM first because step 1 comes later. **Built 2026-12-29** (`plan-t13-windows-incus.md`); tried in a Windows 11 VM over SSH, so without a window. **Tried by the owner on 2026-12-29** in a Windows 11 VM with a real Incus server: picture, control, Shift and Ctrl, sound, coming back after a restart of the watched VM, closing, no firewall question. A key held while the source ends was not tried by hand; automated tests cover it. The rest is in 1.7.
 - 6.4 Capture cards on Windows and macOS: last. Without the CH9329 there, such a computer can be watched but not controlled. Existing ticket 4.1.
 - 6.5 Control when the connection is lost (owner, 2026-12-27; found by T5c). Done with T12 because it is the same code, but in its own commits and on all three systems.
   - The pointer comes back as soon as the connection to the controlled source is lost. If the source is back within 5 seconds, control goes on. If not, control switches off completely and does not come back by itself.
@@ -275,6 +276,11 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
   - Four smaller findings of T5c, each checked first and fixed only if real: control can start behind an open feeds or apps list; the settings take control again of a source whose address changed under the same name; the pointer shows over the picture at a screen edge while controlling (Linux, macOS); after losing and regaining focus the pointer may be free while control is on.
   - Two facts from the review of T5c (4.13, `review-t3-t4-t5c.md`): on macOS the pointer is hidden but never held in the window, because winit 0.30 does not support `Confined` there, only `Locked`, and `capture_pointer` ignores the error; and the pointer can be captured while the window does not have the focus (`feed N` or a changed settings file that lands on a controlled source, closing the settings).
   - **Done 2026-12-29** (`plan-t12-system-keys.md`). The default is 5 seconds, 0 means control does not come back. All findings but one are fixed; the macOS pointer stays as it is, because `Locked` stops the pointer position from changing, which our absolute positions need. Not tried on a real computer yet (1.6).
+- 6.9 Holding Right Ctrl alone (owner, 2026-12-29). Only after T12b is merged.
+  - Holding Right Ctrl takes or leaves control only if no other key was already down.
+  - If a full hold was blocked for that reason, Pouncelot forgets the other keys when Right Ctrl is let go. So the second try works, and a missed key release cannot lock anyone in.
+  - Losing the window's focus forgets them too.
+  - The mouse gesture and "3 times Right Ctrl" stay as they are.
 
 Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the Mac (after the friend's result), paid signing.
 
