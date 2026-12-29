@@ -6825,6 +6825,39 @@ fn a_failed_save_is_reported_and_puts_the_flag_back() {
     assert!(!app.wm.running_config.devices[1].auto_control);
 }
 
+/// Task H: a flag flipped in the list is what the settings show when they
+/// open afterwards, and saving the settings keeps it instead of putting an
+/// old copy of the file back.
+#[test]
+fn a_list_toggle_shows_in_the_settings_and_a_save_keeps_it() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = auto_control_save_config(&dir);
+    let fp = device_manager::fingerprint(&path);
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(path.clone(), Some(fp));
+
+    // Feed 2 (B) off -> on: the list writes the one line, in memory at once.
+    wm.toggle_auto_control(2);
+    wm.auto_control_saver.join();
+    wm.poll_auto_control_saves();
+
+    // The settings open from the running config, so they must show the flip.
+    wm.open_settings_panel(Section::Sources);
+    assert!(
+        wm.settings_panel.working().devices[1].auto_control,
+        "the settings must show the value the list toggle saved"
+    );
+
+    wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+    wait_for_save(&mut wm, "settings save after a list toggle");
+    wm.poll_auto_control_saves();
+
+    let after = std::fs::read_to_string(&path).expect("read config");
+    let parsed: pouncelot_config::AppConfig = serde_yaml_ng::from_str(&after).expect("parse");
+    assert!(parsed.devices[1].auto_control, "the settings save must keep the flag:\n{after}");
+    assert!(parsed.devices[0].auto_control, "the other source keeps its own flag:\n{after}");
+}
+
 #[test]
 fn no_config_path_means_memory_only() {
     let (mut wm, _sink) = wm_two_control_sources();

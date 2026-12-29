@@ -199,6 +199,27 @@ fn source_editors() {
     picture_with(&gpu, "card-scrolled", &down, &mut panel);
 }
 
+/// Task H: the auto-control switch on a source page - off, on, and in a
+/// narrow window. The KVM block sits at the end of the page, below the fold,
+/// so every shot scrolls down to it.
+#[test]
+fn auto_control_switch() {
+    let Some(gpu) = gpu() else { return };
+    let down = Shot { passes: 40, step: 0.05, events: &scroll_down, ..Default::default() };
+
+    let mut device = new::new_vnc_source("office.example", 5900, &[]).expect("a source");
+    let mut panel = open_with(Some(device.clone()));
+    picture_with(&gpu, "auto-control-off", &down, &mut panel);
+
+    device.auto_control = true;
+    let mut panel = open_with(Some(device.clone()));
+    picture_with(&gpu, "auto-control-on", &down, &mut panel);
+
+    let narrow = Shot { size: [768, 1024], passes: 40, step: 0.05, events: &scroll_down, ..Default::default() };
+    let mut panel = open_with(Some(device));
+    picture_with(&gpu, "auto-control-narrow", &narrow, &mut panel);
+}
+
 /// Answers a save with what it was told, or never.
 #[derive(Debug)]
 struct Answer(fn() -> Result<(), SecretError>);

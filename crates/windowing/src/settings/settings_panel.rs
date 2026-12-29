@@ -3705,6 +3705,59 @@ mod tests {
         texts
     }
 
+    /// Like `painted`, but scrolls the source detail pane down first: the KVM
+    /// block sits at the end of a long page, below the fold, and paints only
+    /// after scrolling to it.
+    fn painted_scrolled(panel: &mut SettingsPanel) -> Vec<(String, f32)> {
+        let ctx = crate::egui_look::new_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(3840.0, 8000.0));
+        let mut texts = Vec::new();
+        for frame in 0..6 {
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            if frame < 4 {
+                // Hover the detail pane (right of the 40% source list) so
+                // the wheel scrolls its ScrollArea, then scroll down.
+                input.events.push(egui::Event::PointerMoved(egui::Pos2 { x: 2500.0, y: 4000.0 }));
+                input.events.push(egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Unknown,
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::Vec2 { x: 0.0, y: -20.0 },
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let output = crate::egui_look::run_frame(&ctx, input, |ui| {
+                panel.render(ui.ctx());
+            });
+            texts = settings_sections::painted_texts(&output);
+        }
+        texts
+    }
+
+    /// Task H: the auto-control switch shows only for a source that can take
+    /// control, and hiding it keeps the stored value.
+    #[test]
+    fn the_auto_control_switch_shows_only_for_control_capable_sources() {
+        let switch = "Take control when I pick this source";
+        let mut device = crate::source_editor::new_vnc_source("office.example", 5900, &[]).expect("a source");
+        device.auto_control = true;
+
+        // KVM on: the source can take control, the switch shows.
+        let mut config = AppConfig::default();
+        config.devices = vec![device.clone()];
+        let mut panel = SettingsPanel::default();
+        panel.open(&config, Section::Sources);
+        let texts = painted(&mut panel);
+        assert!(texts.iter().any(|(t, _)| t.contains(switch)), "a controllable source has the switch: {texts:?}");
+        assert!(panel.working().devices[0].auto_control);
+
+        // KVM off: watch-only. The switch is hidden and the value survives.
+        panel.working_mut().devices[0].kvm.as_mut().expect("kvm").enabled = false;
+        let texts = painted(&mut panel);
+        assert!(!texts.iter().any(|(t, _)| t.contains(switch)), "a watch-only source has no switch: {texts:?}");
+        assert!(panel.working().devices[0].auto_control, "hiding the switch must not lose the value");
+    }
+
     /// The rule for text sizes: no text in the settings is smaller than
     /// `MIN_TEXT_SIZE` times the scale. egui draws everything that is not told
     /// otherwise at 12 to 14 points, unreadable on a large screen. A failure
@@ -3765,6 +3818,28 @@ mod tests {
             panel.open(&config, Section::Sources);
             check(&mut panel, &page, must_show);
         }
+
+        // A capture card with KVM and a serial port can take control, so its
+        // page ends in the KVM block with the auto-control switch - below the
+        // fold on a long page, so scroll to it and measure every text there.
+        let mut card = pouncelot_config::ConfigDevice::with_defaults("card", "");
+        card.kvm = Some(pouncelot_config::KvmConfig {
+            enabled: true,
+            serial_port: Some("/dev/ttyUSB0".to_string()),
+            ..Default::default()
+        });
+        let mut config = AppConfig::default();
+        config.devices = vec![card];
+        let mut panel = SettingsPanel::default();
+        panel.open(&config, Section::Sources);
+        let texts = painted_scrolled(&mut panel);
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("Take control when I pick this source")),
+            "card: no auto-control switch in {texts:?}"
+        );
+        let small: Vec<_> =
+            texts.iter().filter(|(_, size)| *size < 2.0 * settings_sections::MIN_TEXT_SIZE).collect();
+        assert!(small.is_empty(), "card: too small: {small:?}");
     }
 
     /// The panel passes serial_supported = cfg!(target_os = "linux") to the
@@ -3779,40 +3854,6 @@ mod tests {
             serial_port: Some("/dev/ttyUSB0".to_string()),
             ..Default::default()
         });
-
-        // A tall screen, as painted() uses: the source page is long and the
-        // KVM block sits at its end, below the fold on a small screen.
-        // The source detail is a ScrollArea clipped to the window height, so
-        // the KVM block at its end paints only after scrolling down to it:
-        // send wheel events over the detail pane, then measure.
-        let painted_scrolled = |panel: &mut SettingsPanel| -> Vec<(String, f32)> {
-            let ctx = crate::egui_look::new_context();
-            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(3840.0, 8000.0));
-            let mut texts = Vec::new();
-            for frame in 0..6 {
-                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-                if frame < 4 {
-                    // Hover the detail pane (right of the 40% source list) so
-                    // the wheel scrolls its ScrollArea, then scroll down.
-                    input.events.push(egui::Event::PointerMoved(egui::Pos2 {
-                        x: 2500.0,
-                        y: 4000.0,
-                    }));
-                    input.events.push(egui::Event::MouseWheel {
-                        source: egui::MouseWheelSource::Unknown,
-                        unit: egui::MouseWheelUnit::Line,
-                        delta: egui::Vec2 { x: 0.0, y: -20.0 },
-                        phase: egui::TouchPhase::Move,
-                        modifiers: egui::Modifiers::NONE,
-                    });
-                }
-                let output = crate::egui_look::run_frame(&ctx, input, |ui| {
-                    panel.render(ui.ctx());
-                });
-                texts = settings_sections::painted_texts(&output);
-            }
-            texts
-        };
 
         let mut panel = SettingsPanel::default();
         panel.open(&config, Section::Sources);
