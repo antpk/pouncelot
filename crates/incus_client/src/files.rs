@@ -61,24 +61,51 @@ pub enum FilesError {
 }
 
 /// The Incus config folder: a non-empty `INCUS_CONF` is used as it is,
-/// else `<home>/.config/incus`; `None` when neither is set. Pure — the
-/// caller passes the environment in.
-pub fn config_dir(incus_conf: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
-    match incus_conf {
-        Some(conf) if !conf.is_empty() => Some(PathBuf::from(conf)),
-        _ => home.map(|home| home.join(".config").join("incus")),
+/// else `<app_data>/incus`, or the older `<home>/.config/incus` when only
+/// that one holds a `config.yml`; `None` when nothing is set. The caller
+/// passes the environment in. Certificates and keys are read from the
+/// same folder.
+pub fn config_dir(
+    incus_conf: Option<OsString>,
+    app_data: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(conf) = incus_conf.filter(|conf| !conf.is_empty()) {
+        return Some(PathBuf::from(conf));
     }
+    let new = app_data.map(|app_data| app_data.join("incus"));
+    let old = home.map(|home| home.join(".config").join("incus"));
+    let set_up = |dir: &Option<PathBuf>| {
+        dir.as_ref().is_some_and(|dir| dir.join("config.yml").is_file())
+    };
+    if set_up(&old) && !set_up(&new) {
+        return old;
+    }
+    new.or(old)
 }
 
-/// The config folder from the real environment (`INCUS_CONF`, `HOME`).
-/// Windows does not set `HOME`; the profile folder takes its place.
+/// The config folder from the real environment (`INCUS_CONF`, `HOME`,
+/// `APPDATA`).
+/// Windows does not set `HOME`; the profile folder takes its place. Since
+/// version 7.0.1 the Incus client uses `%AppData%\incus` there and
+/// `~/Library/Application Support/incus` on macOS, and moves an older
+/// folder to it.
 pub fn default_config_dir() -> Option<PathBuf> {
     let home = if cfg!(windows) {
         std::env::home_dir()
     } else {
         std::env::var_os("HOME").map(PathBuf::from)
     };
-    config_dir(std::env::var_os("INCUS_CONF"), home)
+    let app_data = if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        home.as_ref().map(|home| home.join("Library/Application Support"))
+    } else {
+        None
+    };
+    config_dir(std::env::var_os("INCUS_CONF"), app_data, home)
 }
 
 /// Reads `dir/config.yml` and returns its remotes sorted by name. A
@@ -229,12 +256,60 @@ mod tests {
             (None, None, None),
         ];
         for (incus_conf, home, expected) in cases {
-            let got = config_dir(incus_conf.clone(), home.clone());
+            let got = config_dir(incus_conf.clone(), None, home.clone());
             match expected {
                 Some(path) => assert_eq!(got, Some(PathBuf::from(path))),
                 None => assert_eq!(got, None),
             }
         }
+    }
+
+    /// A new Incus client keeps its files under the app data; the older
+    /// folder counts only while it alone holds a setup.
+    #[test]
+    fn the_new_folder_wins_unless_only_the_old_one_is_set_up() {
+        let app_data = tempfile::tempdir().expect("temp dir");
+        let home = tempfile::tempdir().expect("temp dir");
+        let new = app_data.path().join("incus");
+        let old = home.path().join(".config").join("incus");
+        let find = |conf: Option<&str>| {
+            config_dir(
+                conf.map(OsString::from),
+                Some(app_data.path().to_path_buf()),
+                Some(home.path().to_path_buf()),
+            )
+        };
+        assert_eq!(find(None).as_ref(), Some(&new), "nothing is set up");
+        std::fs::create_dir_all(&old).expect("the old folder");
+        std::fs::write(old.join("config.yml"), "").expect("the old setup");
+        assert_eq!(find(None).as_ref(), Some(&old), "only the old one is set up");
+        std::fs::create_dir(&new).expect("the new folder");
+        assert_eq!(find(None).as_ref(), Some(&old), "the new one is empty");
+        std::fs::write(new.join("config.yml"), "").expect("the new setup");
+        assert_eq!(find(None).as_ref(), Some(&new), "both are set up");
+        assert_eq!(find(Some("/etc/incus-alt")), Some(PathBuf::from("/etc/incus-alt")));
+    }
+
+    /// Every system looks where its Incus client keeps the files. Reads
+    /// only the environment and whether a `config.yml` exists.
+    #[test]
+    fn the_real_folder_is_the_one_of_this_system() {
+        if std::env::var_os("INCUS_CONF").is_some() {
+            return;
+        }
+        let Some(dir) = default_config_dir() else {
+            return;
+        };
+        let old = Path::new(".config").join("incus");
+        let new = if cfg!(windows) {
+            let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+            app_data.unwrap_or_default().join("incus")
+        } else if cfg!(target_os = "macos") {
+            Path::new("Library/Application Support").join("incus")
+        } else {
+            old.clone()
+        };
+        assert!(dir.ends_with(&new) || (dir.ends_with(&old) && dir.join("config.yml").is_file()));
     }
 
     const ONE_CONFIG: &str = "\

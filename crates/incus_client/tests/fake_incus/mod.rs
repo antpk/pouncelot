@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 use std::fs;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,7 +25,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::ServerConfig;
 use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
@@ -59,6 +60,9 @@ pub enum DataMode {
     /// this path; a failed connection ends the websocket.
     #[cfg(unix)]
     Unix(PathBuf),
+    /// The same with a TCP stream to this port of the own computer.
+    #[cfg(windows)]
+    Tcp(u16),
     /// Each message is appended to `recorded()` after sleeping `delay`.
     Record { delay: Duration },
 }
@@ -740,7 +744,17 @@ async fn serve_data(
         // Refuse is answered before the upgrade, so it never arrives.
         DataMode::Refuse => {}
         #[cfg(unix)]
-        DataMode::Unix(path) => unix_data(ws, path).await,
+        DataMode::Unix(path) => {
+            if let Ok(stream) = tokio::net::UnixStream::connect(&path).await {
+                socket_data(ws, stream).await;
+            }
+        }
+        #[cfg(windows)]
+        DataMode::Tcp(port) => {
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+                socket_data(ws, stream).await;
+            }
+        }
         DataMode::Record { delay } => record_data(&mut ws, state, delay).await,
     }
 }
@@ -760,32 +774,29 @@ async fn echo_data(ws: &mut WebSocketStream<tokio_rustls::server::TlsStream<TcpS
     }
 }
 
-/// Copies bytes between the websocket and a Unix stream at `path`;
-/// a failed connection ends the websocket. The two directions run as
-/// two tasks, so a slow peer in one never stalls the other.
-#[cfg(unix)]
-async fn unix_data(
+/// Copies bytes between the websocket and a local stream. The two
+/// directions run as two tasks, so a slow peer in one never stalls the
+/// other.
+async fn socket_data<S: AsyncRead + AsyncWrite + Send + 'static>(
     ws: WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>,
-    path: PathBuf,
+    stream: S,
 ) {
     use tokio_tungstenite::tungstenite::Bytes;
-    let Ok(stream) = tokio::net::UnixStream::connect(&path).await else {
-        return;
-    };
     let (mut stream_read, mut stream_write) = tokio::io::split(stream);
     let (mut ws_sink, mut ws_stream) = ws.split();
     let (ended_tx, mut ended_rx) = tokio::sync::oneshot::channel::<()>();
-    // Websocket to the unix stream; when it ends, it tells the other
-    // half so the unix side ends too.
-    let to_unix = tokio::spawn(async move {
+    // Websocket to the local stream; when it ends, it tells the other
+    // half so the local side ends too.
+    let to_local = tokio::spawn(async move {
         while let Some(Ok(Message::Binary(bytes))) = ws_stream.next().await {
             if stream_write.write_all(&bytes).await.is_err() {
                 break;
             }
         }
+        let _ = stream_write.shutdown().await;
         let _ = ended_tx.send(());
     });
-    // The unix stream to the websocket.
+    // The local stream to the websocket.
     let mut buf = [0u8; 8 * 1024];
     loop {
         tokio::select! {
@@ -798,12 +809,18 @@ async fn unix_data(
                     }
                 }
             },
-            // The websocket ended; the unix side ends with it.
-            _ = &mut ended_rx => break,
+            // The websocket ended; the local side ends with it. What it still
+            // sends is read first: a TCP connection closed with unread bytes
+            // is reset, and the other side loses what it has not read yet.
+            _ = &mut ended_rx => {
+                let rest = async { while let Ok(1..) = stream_read.read(&mut buf).await {} };
+                let _ = tokio::time::timeout(Duration::from_secs(5), rest).await;
+                break;
+            }
         }
     }
     // This task ends the websocket; its half of the copy goes too.
-    to_unix.abort();
+    to_local.abort();
 }
 
 /// Record mode: each message is appended to the recorded bytes after

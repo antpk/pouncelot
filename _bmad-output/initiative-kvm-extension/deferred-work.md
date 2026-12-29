@@ -201,3 +201,9 @@
 - source_plan: `_bmad-output/plan-t11b-rdp-sound-rdpdr.md`
   summary: A device channel message that arrives during the RDP login would probably end the login.
   evidence: Found by reading (unverified, would be serious). The login library reads every frame as its own message. Teleport and IronRDP's client use the same channels and login against Windows, so it is not expected; a login that fails only with sound on would show it.
+- source_plan: `_bmad-output/plan-t13-windows-incus.md`
+  summary: On Linux, Pouncelot ignores `XDG_CONFIG_HOME` when it looks for the Incus client's folder.
+  evidence: Found by reading Incus (commit f843eaf2ae, in 7.0.1 and later). The client uses `$XDG_CONFIG_HOME/incus` and moves `~/.config/incus` there; Pouncelot looks only in `~/.config/incus`. `INCUS_CONF` works around it.
+- source_plan: `_bmad-output/plan-t13-windows-incus.md`
+  summary: Incus servers from the client's system-wide settings are not listed.
+  evidence: Found by reading Incus. The client adds the remotes of `/etc/incus/config.yml` (folder set by `INCUS_GLOBAL_CONF`) to the user's own; Pouncelot reads only the user's.
