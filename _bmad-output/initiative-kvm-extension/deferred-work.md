@@ -186,3 +186,6 @@
 - source_plan: `_bmad-output/plan-t11-rdp-sound.md`
   summary: A server that sends a control message where old-style sound data is due gets it played as noise.
   evidence: Found by the T11 review in ironrdp-rdpsnd 0.12 (`ExpectingWave`). Needs a server that breaks the protocol.
+- source_plan: `_bmad-output/plan-t11-rdp-sound.md`
+  summary: While the next source opens, a sound that newly begins on the old RDP or SPICE connection can be heard for a moment.
+  evidence: Found by the T11 fix review. `SoundFeed::stop` does not prevent a later `start`, and the old connection runs until the new source is in place.

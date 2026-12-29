@@ -164,3 +164,4 @@ Adversarial and edge-case lenses: Gemini Helium. Verification-gap lens: Qwen (me
 | With sound off the client info flags are not read on the wire (adversarial) | false | `add_sound_sets_up_the_sink_and_leaves_everything_else_alone` checks the settings stay as before. | reject |
 | Sound header decoded up to three times; missing trailing newlines (adversarial, verification-gap) | low | No harm in use. | reject |
 
+| Fix review (Gemini Helium): the old connection can start the feed again after `stop`, until it is dropped | low | `SoundFeed::stop` can be followed by `start`; it needs a new sound to begin while the next source opens. SPICE shares the sink. | defer |
