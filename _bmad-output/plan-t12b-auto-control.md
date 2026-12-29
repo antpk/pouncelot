@@ -3,15 +3,14 @@ title: 'T12b: take control automatically when a source is picked'
 type: feature
 ticket: ''
 created: '2026-12-29'
-status: built
+status: in-progress
 baseline_revision: '5f3540fe76df25e568c9ba029b95b802b18a9e8a'
-route: oneshot
+route: full
 route_source: auto
 risk: high
-review: none
-review_source: pinned
+review: ''
+review_source: ''
 lenses_ran: []
-followup_review_recommended: false
 review_loop_iteration: 0
 context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md']
 ---
@@ -85,6 +84,8 @@ Each task: failing test first, then code.
 
 ## Implementation Notes
 
+- A built (4bf17ca). Later tasks write their own `plan-t12b-task-*.md`.
+
 Run 1 (2026-12-29, oneshot, task A only, review none):
 
 - `crates/pouncelot-config/src/lib.rs`: `ConfigDevice.auto_control: bool` with `#[serde(default, skip_serializing_if = "std::ops::Not::not")]`, `false` in `with_defaults`. Three serde tests added (absent -> false, false not written, true round-trips).
@@ -116,21 +117,3 @@ Residual risks: tasks B–I are not implemented; the behaviour (wish, UI, save p
 - `check-windows`, `check-macos`, `scripts/check-source-kinds.sh`, build without `audio` -- pass
 - new tests 30 times in a row -- all pass
 - snapshot tests with `OVERLAY_SNAPSHOT_DIR` -- pictures: button off, on, narrow window
-
-## Auto Run Result
-
-Status: built
-
-Summary: task A only — the per-source setting "take control automatically when I pick this source" (`auto_control`), its config-only controllability check (`can_take_control`), and live apply without restart. No behaviour yet (tasks B–I).
-
-Files changed:
-- `crates/pouncelot-config/src/lib.rs` — `ConfigDevice.auto_control` field (default false, skipped when false), `with_defaults`, 3 serde tests.
-- `crates/pouncelot-config/src/source_caps.rs` — `can_take_control()` mirroring `build_target`; table test for all five source kinds with and without KVM.
-- `crates/windowing/src/settings/live_apply.rs` — `merge_live_with` copies `auto_control` live; `same_pipeline_config` ignores it; test for the only-`auto_control` change on both paths; exhaustive-field guard extended.
-- `crates/device_manager/src/registry.rs`, `crates/windowing/src/input/kvm_manager.rs` (test module), `crates/windowing/src/window/window_tests.rs` — mechanical `auto_control: false` in struct literals.
-
-Review: none, no lenses launched (pinned by the invocation).
-
-Verification (build image): `cargo test -p pouncelot-config` — 78 passed, 0 failed; `cargo test -p windowing --lib live_apply -- --test-threads=1` — 89 passed, 0 failed; `cargo check --all --all-targets` — finished clean (only pre-existing warnings). The plan's full Verification section (ci-local, check-windows/macos, snapshots, 30x repeats) applies to the whole feature and was not run: only task A was in scope.
-
-Residual risks: the field is inert until tasks B–I land; matrix rows about picks, cancels, the list button and saving are untested (they belong to tasks B–I).
