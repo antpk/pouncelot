@@ -360,6 +360,18 @@ pub struct WindowManager {
     pointer_captured: bool,
     /// Ticket 11: replaces actually spawning a new window when set (tests).
     new_window_spawner: Option<Box<dyn Fn(&str)>>,
+    /// Until when control may come back after a loss (task D): a deadline
+    /// only — control never leaves Passive/Active, there is no third state.
+    /// `None` means no wait is running.
+    resume_until: Option<Instant>,
+    /// The last network feed status's Streaming flag, for sinks that cannot
+    /// tell whether the source is connected themselves (GameStream).
+    /// `None`: nothing heard yet.
+    network_streaming: Option<bool>,
+    /// Sanitized `input.kvm_lost_timeout_seconds`: the waiting time after a
+    /// lost connection, in seconds. A value that is not finite or outside
+    /// [`pouncelot_config::KVM_LOST_TIMEOUT_RANGE`] counts as 5.
+    kvm_lost_timeout: f64,
 }
 
 impl WindowManager {
@@ -384,6 +396,7 @@ impl WindowManager {
         let cursor_dot_in_kvm = input_config.cursor_dot_in_kvm;
         let kvm_gesture = input_config.kvm_gesture;
         let kvm_hold_seconds = input_config.kvm_hold_seconds;
+        let kvm_lost_timeout = sanitize_lost_timeout_seconds(input_config.kvm_lost_timeout_seconds);
         Self {
             config,
             window: None,
@@ -480,6 +493,9 @@ impl WindowManager {
             swallow_release: false,
             panel_resume_kvm: false,
             pointer_captured: false,
+            resume_until: None,
+            network_streaming: None,
+            kvm_lost_timeout,
         }
     }
 
@@ -512,6 +528,7 @@ impl WindowManager {
         self.app_menu_key_hint = input.app_menu_key.clone();
         self.settings_key_hint = input.settings_key.clone();
         self.control_gesture = (input.kvm_gesture, sanitize_hold_seconds(input.kvm_hold_seconds));
+        self.kvm_lost_timeout = sanitize_lost_timeout_seconds(input.kvm_lost_timeout_seconds);
         (self.fullscreen_key, self.fullscreen_key_hint) = fullscreen_key_and_hint(input);
         self.input_manager.set_config(crate::input::InputConfig::from_app(input.clone()));
         self.cursor_dot.enabled = input.cursor_dot;
@@ -720,6 +737,8 @@ impl WindowManager {
         if self.list_menu.is_open() {
             self.close_list();
         }
+        // Opening the panel ends any wait to come back (task D).
+        self.resume_until = None;
         self.panel_resume_kvm = self.kvm_active_state();
         if self.panel_resume_kvm {
             // Passive transition: ToggleForward(false) + ReleaseAll to the
@@ -1093,6 +1112,8 @@ impl WindowManager {
     fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
         if !focused {
+            // Focus loss ends any wait to come back (task D).
+            self.resume_until = None;
             // Focus loss ends any hold gesture entirely, button flags too.
             self.hold_gesture.reset();
             // The release of a pressed button may go elsewhere: a later move
@@ -1245,6 +1266,8 @@ impl WindowManager {
                 }
                 self.list_sections_cache = self.list_sections(kind);
                 self.list_sections_dirty = false;
+                // Opening a list ends any wait to come back (task D).
+                self.resume_until = None;
                 self.list_menu.open(kind, &self.list_sections_cache);
                 self.cursor_visible = true;
                 self.apply_cursor_visibility();
@@ -1450,6 +1473,11 @@ impl WindowManager {
         if old_state == new_state {
             return;
         }
+
+        // Any wait to come back ends with the state changing under it (task
+        // D). lose_control sets `resume_until` after this call, so its
+        // deadline survives the transition it caused.
+        self.resume_until = None;
 
         // A leftover wheel fraction belongs to the previous session: it
         // must never bleed into the new one.
@@ -1799,6 +1827,12 @@ impl WindowManager {
         let Some(new_state) = self.gesture_detector.on_ctrl_press(self.get_kvm_state()) else {
             return false;
         };
+        // A control gesture while waiting means "leave control" (task D):
+        // the wait ends and control stays off.
+        if new_state == KvmState::Active && self.resume_until.is_some() {
+            self.resume_until = None;
+            return true;
+        }
         if new_state == KvmState::Active && !self.can_control() {
             // Nothing to take control of; make sure the pointer is free.
             self.release_pointer();
@@ -1850,7 +1884,9 @@ impl WindowManager {
         let (held, started) = self.hold_gesture.running()?;
         let action = match held {
             Held::Quit(_) => HoldAction::Quit,
-            Held::Control if self.kvm_active_state() => HoldAction::StopControl,
+            // While waiting after a loss, a hold means "leave control"
+            // too (task D): the label must not promise to start control.
+            Held::Control if self.kvm_active_state() || self.resume_until.is_some() => HoldAction::StopControl,
             Held::Control => HoldAction::StartControl,
         };
         Some(HoldProgress { action, started, hold: self.hold_gesture.hold_time() })
@@ -1886,6 +1922,12 @@ impl WindowManager {
         if !self.hold_gesture.poll(now) {
             return false;
         }
+        // A control gesture while waiting means "leave control" (task D):
+        // the wait ends and control stays off.
+        if self.get_kvm_state() == KvmState::Passive && self.resume_until.is_some() {
+            self.resume_until = None;
+            return false;
+        }
         let new_state = match self.get_kvm_state() {
             KvmState::Passive => KvmState::Active,
             KvmState::Active => KvmState::Passive,
@@ -1896,6 +1938,67 @@ impl WindowManager {
         }
         self.set_kvm_state(new_state);
         true
+    }
+
+    /// Whether the active source can take input (task D). The sink answers
+    /// when it can (`connected()`); a sink that cannot tell (GameStream)
+    /// falls back to the last network status — anything but a known-down
+    /// state counts as connected.
+    fn source_connected(&self) -> bool {
+        match self.get_kvm_sink().and_then(|s| s.connected()) {
+            Some(c) => c,
+            None => self.network_streaming != Some(false),
+        }
+    }
+
+    /// The source went missing while controlled (task D): control goes off
+    /// at once (releases, pointer free, gates closed) and the window
+    /// remembers until when it may turn control back on.
+    fn lose_control(&mut self, now: Instant) {
+        // Passive transition: releases, pointer free, forwarding off. This
+        // also clears `resume_until` (set_kvm_state); the deadline is set
+        // after, so the wait survives the transition it belongs to.
+        self.set_kvm_state(KvmState::Passive);
+        // After the transition, so the "control lost" notice replaces the
+        // amber "control off" pulse from toggle_to_passive.
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.show_control_lost(&self.device_name);
+        }
+        // Only a waiting time above zero sets a deadline; 0 means "stay off".
+        if self.kvm_lost_timeout > 0.0 {
+            self.resume_until = Some(now + Duration::from_secs_f64(self.kvm_lost_timeout));
+        }
+    }
+
+    /// Watch the connection while controlled, and watch the wait after a
+    /// loss (task D). Called from `about_to_wait` on every wake-up, BEFORE
+    /// the hold gesture: a loss turns control off within one tick, and the
+    /// wait brings control back only while the source is there and the
+    /// user did nothing else.
+    fn poll_control_connection(&mut self, now: Instant) {
+        if self.kvm_active_state() {
+            if !self.source_connected() {
+                self.lose_control(now);
+            }
+            return;
+        }
+        let Some(deadline) = self.resume_until else {
+            return;
+        };
+        // The wait ends when it runs out, or when the user did something
+        // else: focus left, or a list or the settings panel opened.
+        if now > deadline || !self.focused || self.list_open() || self.modal_open() {
+            self.resume_until = None;
+            return;
+        }
+        // Back and nothing in the way: control returns, releases first so
+        // the target's stale state is cleared before any new input.
+        if self.source_connected() && self.can_control() {
+            self.resume_until = None;
+            self.hold_gesture.cancel();
+            self.set_kvm_state(KvmState::Active);
+            self.release_everything("connection back");
+        }
     }
 
     /// Set all configured device names (indexed by feed number).
@@ -1959,6 +2062,10 @@ impl WindowManager {
     /// `WindowCommand::SetNetworkStatus`; the overlay stores the latest
     /// value only — no I/O on the render path.
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
+        // Task D: the Streaming flag is how a GameStream-like sink (which
+        // cannot tell whether the source is connected itself) answers
+        // `source_connected`. The existing code below is kept as it is.
+        self.network_streaming = status.as_ref().map(|s| *s == NetworkFeedStatus::Streaming);
         // E09-REQ-13 (story 9.3): a VNC or SPICE feed reporting Streaming
         // means its driver is live again — clear the input latch and the
         // per-connection mouse state so input flows on the new connection.
@@ -2135,6 +2242,10 @@ impl WindowManager {
         // ReleaseAll while the sink still points at it, exactly as a feed
         // switch does before it changes the target.
         self.flush_release_before_target_change();
+        // A source-list change ends any wait to come back, and the network
+        // status it watched belonged to the old list (task D).
+        self.resume_until = None;
+        self.network_streaming = None;
 
         let old_names: Vec<String> = old_rt.iter().map(|d| d.name.clone()).collect();
         let new_names: Vec<String> = new_rt.iter().map(|d| d.name.clone()).collect();
@@ -2443,6 +2554,10 @@ impl WindowManager {
         self.hold_gesture.cancel();
         // Closing the settings must not take control of a different computer.
         self.panel_resume_kvm = false;
+        // The wait (and the network status it watched) belongs to the old
+        // source (task D).
+        self.resume_until = None;
+        self.network_streaming = None;
 
         // The pending must-deliver flags (ReleaseAll / ReleaseKeys /
         // mouse-button resend) belong to the OLD target: flush them to
@@ -4529,6 +4644,11 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
             self.frame_dirty = true;
         }
 
+        // Connection watch (task D): a lost source turns control off within
+        // one tick, and the wait may bring it back. Checked BEFORE the hold
+        // gesture, so a loss is never answered by a new control hold.
+        self.wm.poll_control_connection(Instant::now());
+
         // Hold timer: the loop wakes every ~16 ms, so the hold time is
         // checked here. A completed control hold toggles KVM and repaints
         // (the toggle pulse overlay).
@@ -4856,6 +4976,17 @@ fn fullscreen_key_and_hint(input: &AppConfig) -> (Option<ParsedKey>, String) {
 /// to quit.
 fn tap_leaves_fullscreen(key: QuitKey, fullscreen: bool) -> bool {
     key == QuitKey::Esc && fullscreen
+}
+
+/// The waiting time after a lost connection, clamped (task D): seconds
+/// outside [`pouncelot_config::KVM_LOST_TIMEOUT_RANGE`] (or NaN) become
+/// 5.0.
+fn sanitize_lost_timeout_seconds(secs: f64) -> f64 {
+    if pouncelot_config::KVM_LOST_TIMEOUT_RANGE.contains(&secs) {
+        secs
+    } else {
+        5.0
+    }
 }
 
 /// Whether `code` is `key` with exactly the modifier the binding names held,

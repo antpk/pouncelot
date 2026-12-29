@@ -5354,3 +5354,259 @@ fn a_changed_list_lands_the_pointer_on_the_new_sources_control() {
         "the pointer does not outlive the controlled source it was captured for"
     );
 }
+
+// ---- Task D: losing control when the controlled source goes away ----
+//
+// There is no third control state: on a loss control goes off at once and
+// the window only remembers until when it may turn it on again. The tests
+// drive `poll_control_connection` with made-up `Instant`s — never sleep.
+
+/// Control on through the real transitions: pointer captured, forwarding
+/// on, and the sink log cleared. `wm_with_fake_sink` only sets the manager
+/// state, so the transitions have to run here.
+fn wm_controlled() -> (WindowManager, RecordingSink) {
+    let (mut wm, sink) = wm_with_fake_sink();
+    wm.set_kvm_state(KvmState::Passive);
+    wm.set_kvm_state(KvmState::Active);
+    wm.set_focused(true);
+    sink.take();
+    (wm, sink)
+}
+
+/// The shared shape of "the wait ends" tests: control on, the source goes
+/// away and the wait is running — then `end_the_wait` runs, and the source
+/// comes back. Control must stay off and the sink must see nothing.
+fn wait_ends_with(end_the_wait: impl FnOnce(&mut WindowManager, &RecordingSink, Instant)) {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    assert!(wm.resume_until.is_some(), "the wait is running before the action");
+    sink.take();
+
+    end_the_wait(&mut wm, &sink, t0);
+
+    assert!(wm.resume_until.is_none(), "the action ended the wait");
+    sink.set_connected(Some(true));
+    sink.take();
+    wm.poll_control_connection(t0 + Duration::from_secs(1));
+    wm.poll_control_connection(t0 + Duration::from_secs(6));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive, "control stays off after the source returns");
+    assert_eq!(sink.take(), vec![], "and the sink sees nothing");
+}
+
+#[test]
+fn losing_the_source_takes_control_off_and_releases() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    assert!(wm.pointer_captured);
+
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(!wm.pointer_captured, "the pointer is free with control off");
+    assert_eq!(
+        sink.take(),
+        vec![Call::SetForwarding(false), Call::ReleaseAll],
+        "the sink got the releases"
+    );
+    // The wait: five seconds from the loss poll (the default timeout).
+    assert_eq!(wm.resume_until, Some(t0 + Duration::from_secs(5)));
+
+    // The forward path is gated on `kvm_active && focused`
+    // (handle_keyboard_input): during the wait control is off even though
+    // the window is focused, so a key press stays local — the sink saw
+    // nothing but the loss releases.
+    assert!(wm.is_focused());
+    assert!(!wm.kvm_active_state());
+}
+
+#[test]
+fn source_back_within_the_wait_takes_control_on_again() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    sink.take();
+
+    sink.set_connected(Some(true));
+    wm.poll_control_connection(t0 + Duration::from_secs(3));
+
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+    assert!(wm.resume_until.is_none(), "the wait ends with the return");
+    // Coming back re-enables forwarding, then releases so the target's
+    // stale state is cleared before any new input: ReleaseAll is the first
+    // release/press call the sink sees after the return.
+    assert_eq!(sink.take(), vec![Call::SetForwarding(true), Call::ReleaseAll]);
+}
+
+#[test]
+fn source_back_after_the_wait_stays_off() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    sink.take();
+
+    sink.set_connected(Some(true));
+    // Past the five-second wait.
+    wm.poll_control_connection(t0 + Duration::from_secs(6));
+
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.resume_until.is_none(), "the wait ran out");
+    assert_eq!(sink.take(), vec![], "nothing reaches the sink once the wait ran out");
+
+    // Later polls with the source there change nothing either.
+    wm.poll_control_connection(t0 + Duration::from_secs(30));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn a_zero_wait_never_brings_control_back() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    // The live-apply path, the way the setting reaches the window.
+    let input = pouncelot_config::InputConfig {
+        kvm_lost_timeout_seconds: 0.0,
+        ..Default::default()
+    };
+    wm.apply_input_config(&input);
+
+    sink.set_connected(Some(false));
+    wm.poll_control_connection(t0);
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.resume_until.is_none(), "a zero waiting time sets no deadline");
+    sink.take();
+
+    sink.set_connected(Some(true));
+    wm.poll_control_connection(t0 + Duration::from_secs(1));
+    wm.poll_control_connection(t0 + Duration::from_secs(60));
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert_eq!(sink.take(), vec![]);
+}
+
+#[test]
+fn a_lost_timeout_outside_the_range_counts_as_five() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    for (secs, expected) in [
+        (f64::NAN, 5.0),
+        (f64::INFINITY, 5.0),
+        (-1.0, 5.0),
+        (60.1, 5.0),
+        (12.0, 12.0),
+        (0.0, 0.0),
+        (60.0, 60.0),
+    ] {
+        let input = pouncelot_config::InputConfig {
+            kvm_lost_timeout_seconds: secs,
+            ..Default::default()
+        };
+        wm.apply_input_config(&input);
+        assert_eq!(wm.kvm_lost_timeout, expected, "kvm_lost_timeout_seconds = {secs}");
+    }
+}
+
+#[test]
+fn switching_feed_ends_the_wait() {
+    wait_ends_with(|wm, _sink, _t0| {
+        wm.change_feed_state(1);
+    });
+}
+
+#[test]
+fn opening_settings_ends_the_wait() {
+    wait_ends_with(|wm, _sink, _t0| {
+        wm.open_settings_panel(Section::Sources);
+    });
+}
+
+#[test]
+fn opening_a_list_ends_the_wait() {
+    use crate::feed_menu::{FeedInfo, FeedKind, ListAction, ListKind};
+
+    wait_ends_with(|wm, _sink, _t0| {
+        let feeds = ["A", "B"]
+            .iter()
+            .map(|n| FeedInfo { name: n.to_string(), kind: FeedKind::Capture })
+            .collect();
+        let (tx, _rx) = crossbeam::channel::unbounded();
+        wm.set_feeds(feeds, tx, _rx);
+        assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+        assert!(wm.list_open());
+    });
+}
+
+#[test]
+fn focus_lost_and_regained_ends_the_wait() {
+    wait_ends_with(|wm, _sink, _t0| {
+        wm.set_focused(false);
+        wm.set_focused(true);
+    });
+}
+
+#[test]
+fn a_control_gesture_while_waiting_leaves_control_off() {
+    wait_ends_with(|wm, _sink, _t0| {
+        // Triple Right Ctrl: the wait ends and control stays off.
+        assert!(!wm.triple_ctrl_press());
+        assert!(!wm.triple_ctrl_press());
+        assert!(wm.triple_ctrl_press());
+        assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    });
+}
+
+#[test]
+fn a_changed_source_list_ends_the_wait() {
+    wait_ends_with(|wm, _sink, _t0| {
+        // Capture-only devices (no KVM config): reconcile rebuilds them as
+        // see-only targets without spawning workers.
+        let old_cfg = two_source_config();
+        let mut new_cfg = two_source_config();
+        new_cfg.devices.pop();
+        wm.apply_sources(&old_cfg.devices, &new_cfg.devices);
+    });
+}
+
+#[test]
+fn a_gamestream_like_sink_answers_through_the_network_status() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    // GameStream cannot tell whether the source is connected itself.
+    sink.set_connected(None);
+    assert!(wm.source_connected(), "nothing heard yet counts as connected");
+
+    // Unreachable: control goes off and the wait starts.
+    wm.set_network_status(Some(NetworkFeedStatus::HostUnreachable));
+    assert!(!wm.source_connected());
+    wm.poll_control_connection(t0);
+    assert_eq!(wm.get_kvm_state(), KvmState::Passive);
+    assert!(wm.resume_until.is_some());
+    sink.take();
+
+    // Streaming again within the wait: control comes back.
+    wm.set_network_status(Some(NetworkFeedStatus::Streaming));
+    assert!(wm.source_connected());
+    wm.poll_control_connection(t0 + Duration::from_secs(2));
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+    assert_eq!(sink.take(), vec![Call::SetForwarding(true), Call::ReleaseAll]);
+}
+
+#[test]
+fn a_ch9329_like_sink_is_never_lost() {
+    let t0 = Instant::now();
+    let (mut wm, sink) = wm_controlled();
+    // CH9329 reports no connection state and there is no network status:
+    // a loss must never be invented.
+    sink.set_connected(None);
+    assert!(wm.network_streaming.is_none());
+
+    for i in 0..5 {
+        wm.poll_control_connection(t0 + Duration::from_secs(i));
+    }
+    assert_eq!(wm.get_kvm_state(), KvmState::Active);
+    assert!(wm.resume_until.is_none());
+    assert_eq!(sink.take(), vec![]);
+}
