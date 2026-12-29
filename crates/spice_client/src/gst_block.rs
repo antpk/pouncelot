@@ -118,11 +118,17 @@ mod tests {
         fn gst_element_factory_make(factory: *const c_char, name: *const c_char) -> *mut c_void;
     }
 
-    /// Is `name` in the registry? `find` lends the answer, so nothing is unrefed.
+    /// Is `name` in the registry?
     fn findable(name: &CStr) -> bool {
-        // SAFETY: `name` is a valid NUL-terminated string; the returned
-        // pointer is borrowed from the registry and is only tested for null.
-        unsafe { !gst_element_factory_find(name.as_ptr()).is_null() }
+        // SAFETY: `name` is a valid NUL-terminated string; a factory that
+        // comes back is a reference of ours and is released.
+        unsafe {
+            let factory = gst_element_factory_find(name.as_ptr());
+            if !factory.is_null() {
+                gst_object_unref(factory);
+            }
+            !factory.is_null()
+        }
     }
 
     /// Can `name` be made? The element is unrefed at once, never started.

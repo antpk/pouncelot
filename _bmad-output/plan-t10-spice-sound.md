@@ -3,14 +3,14 @@ title: 'T10: SPICE and Incus sound'
 type: feature
 ticket: ''
 created: '2026-12-29'
-status: in-progress
+status: built
 baseline_revision: '8928574e1954b392d4099b9775ac25697f101ed2'
 route: full
 route_source: pinned
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 review_loop_iteration: 0
 context:
   - '_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md'
@@ -91,12 +91,12 @@ Switching away drops the driver's session and `sync_network_audio` (T9) stops an
 ## Tasks
 
 - [x] A0 (own first commit) `gst_block.rs` (new), `glib_thread.rs`, `lib.rs`: the GStreamer block. G1, G2.
-- [ ] A1 `playback_sound.rs` (new), `lib.rs`: `SoundEvent`, `SoundSink`, `PlaybackSound` (format, gain, closed). Plain code. P1-P5.
-- [ ] A2 `playback_signals.rs` (new), `lib.rs`: connect a playback channel's signals. Unsafe. F1, F2.
-- [ ] A3 `session.rs`, `provider.rs`: wire the session. S1-S6.
-- [ ] A4 `spice_feed.rs` (and the call in `incus_feed.rs` tests if needed): the drivers. C1-C7.
-- [ ] A5 `sound_feed.rs` tests: L1, L2.
-- [ ] A6 README, docs, initiative file (tick 5.6, 5.7; listening list in 1.6), deferred work.
+- [x] A1 `playback_sound.rs` (new), `lib.rs`: `SoundEvent`, `SoundSink`, `PlaybackSound` (format, gain, closed). Plain code. P1-P5.
+- [x] A2 `playback_signals.rs` (new), `lib.rs`: connect a playback channel's signals. Unsafe. F1, F2.
+- [x] A3 `session.rs`, `provider.rs`: wire the session. S1-S6.
+- [x] A4 `spice_feed.rs` (and the call in `incus_feed.rs` tests if needed): the drivers. C1-C7.
+- [x] A5 `sound_feed.rs` tests: L1, L2.
+- [x] A6 README, docs, initiative file (tick 5.6, 5.7; listening list in 1.6), deferred work.
 
 ## Verification
 
@@ -104,7 +104,28 @@ Switching away drops the driver's session and `sync_network_audio` (T9) stops an
 
 ## Implementation Notes
 
+- Built by Qwen (Pi, low thinking) with `bmad-build-auto`: A0 to A4. A5, A6 and the review fixes by the thread.
+- A5 adds no new behaviour: it measures what T9's ring does, so there was no failing test first.
+- Lenses: blind-hunter, edge-case-hunter and intent-alignment by Gemini Helium; verification-gap by Qwen (medium). Helium also read the fix commit.
+- Checked natively (system GStreamer, plugins present): with the block taken out of the thread, `tests/gst_elements.rs` fails on `autoaudiosrc`. The build image has no audio or video plugins, so there the test says it proves nothing.
+
 ## Review Triage Log
 
 | Finding | Verdict | Evidence | Route |
 |---|---|---|---|
+| The test for the microphone elements proves nothing (verification-gap: none in the image; found while fixing: another test removed them first, on every computer) | medium | A native run printed "not installed" for elements that are installed. | patch: moved to `tests/gst_elements.rs`, seen failing without the block |
+| No test sees that the thread runs the block | medium | Removing the call broke no test. | patch: `tests/gst_thread.rs`, seen failing without the call |
+| An absurd channel count makes the unfinished frame grow without end (blind, edge) | low | `start` only asked for `channels >= 1`; the fix is one condition. | patch: 1 to 64, test seen failing |
+| Comment in `lib.rs` names two modules with unsafe code (edge) | low | There are three. | patch |
+| A test helper leaks a factory reference and says it is borrowed (fix review) | low | `gst_element_factory_find` gives a reference. | patch |
+| Build without `audio` is checked by no automatic gate (verification-gap) | low | No Makefile or workflow line uses `--no-default-features`; true before this change. Checked by hand here. | defer |
+| `notify::volume` / `notify::mute` wiring has no test (verification-gap, intent, edge) | low | The library's property setters are empty, so no test can set a value without a server. | reject: in the listening list (1.6) |
+| Volume pointer may be unaligned; property type may differ (blind) | false | The array is made with `g_new(guint16, n)`; the property is a pointer in the version we build. | reject |
+| Null `user_data` or null registry (blind, edge) | false | `user_data` is the box we pass; `gst_registry_get` returns the process-wide registry after a good init. | reject |
+| No `catch_unwind` in callbacks (blind) | false | Release aborts on panic anyway; the callbacks use no operation that panics. | reject |
+| If GStreamer fails to start, the block is skipped while sound stays on (blind) | low | spice-gtk then makes no audio object either. A later successful start is not expected, and repeating the block adds a path nobody can test. | reject |
+| `enable-audio` stays on for a short time, or turns off before the playback channel exists (blind, edge) | false | All channel creations of the list are queued before the display channel can open, and the switch-off is queued behind them. | reject |
+| `ended()`/`stop()` drop the feed without stopping it (blind, edge) | false | The capture loop calls `sync_network_audio` every turn, which stops the old feed; the session's teardown sends Stop too. | reject |
+| A bad format logs a line at every start; a failed borrow is silent; other channel events are ignored; a dead playback channel keeps its signals (blind, edge) | low | Needs a broken server or cannot happen on one thread; each fix adds state. | reject |
+| A test removes `fakesink` for the rest of the process (blind) | low | No other test uses it. | reject |
+| No test for a GStreamer that cannot start, or for log lines (edge, intent) | low | Would need a way to fake the failure. | reject |

@@ -171,3 +171,6 @@
 - source_plan: `_bmad-output/plan-t10-spice-sound.md`
   summary: SPICE sound does not report its delay to the server, so lip sync with video streams is not adjusted.
   evidence: `spice_playback_channel_set_delay` is not called, because it moves the clock the video streams are timed with. To be judged when a real VM is listened to.
+- source_plan: `_bmad-output/plan-t10-spice-sound.md`
+  summary: No automatic check builds Pouncelot without the `audio` feature.
+  evidence: Found by the T10 review. `ci-local` uses `--all-features` and default features; `cargo check -p cli_interface --no-default-features` was run by hand only.
