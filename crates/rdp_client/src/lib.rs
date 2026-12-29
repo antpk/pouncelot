@@ -13,6 +13,10 @@
 
 mod arrow;
 mod certificate;
+// The RDPDR device channel (plan T11b task A1); task B wires it in
+// beside the sound channel.
+#[allow(dead_code)]
+mod devices;
 mod driver;
 mod error;
 mod input;

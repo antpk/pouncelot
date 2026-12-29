@@ -91,7 +91,7 @@ FreeRDP at 6484471, IronRDP at a0d1161, Microsoft Open Specifications as publish
 ## Tasks & Acceptance
 
 **Execution** (one Qwen task each, tests first):
-- [ ] A1 `devices.rs`, `lib.rs` -- the channel and its start, P1-P4, P7 -- Windows needs it for sound
+- [x] A1 `devices.rs`, `lib.rs` -- the channel and its start, P1-P4, P7 -- Windows needs it for sound
 - [ ] A2 `devices.rs` -- refusals and broken input, P5, P6 -- nothing is ever served
 - [ ] B `driver.rs`, `driver_sound_tests.rs`, `tests/sound_announce.rs` -- wire it in, S1, S2, D1
 - [ ] C `sound.rs`, `devices.rs`, `driver.rs` -- log lines, L1
@@ -106,6 +106,7 @@ FreeRDP at 6484471, IronRDP at a0d1161, Microsoft Open Specifications as publish
 
 - Investigation and plan by the thread itself; the protocol points were to be checked there anyway.
 - Plan approved by the brief from the planning thread, which carries the owner's decision; no open questions.
+- A1 (this commit): `DeviceChannel` in `crates/rdp_client/src/devices.rs` answers the start of the channel (P1 announce reply + client name, P2 general capability set only, P3 empty device list, P4 silence for everything else, P7 repeatable) with hand-written byte tests; declared in `lib.rs` behind `#[allow(dead_code)]` for task B. Minor-version clamp: the announce reply and the capability response both carry `min(13, server minor)`, defaulting to 13 before any announce, so a capability request that arrives first is answered with the version this client implements. The client id is always echoed (the plan's choice), not re-randomised for old servers. A2's refusal arms go on the same `(component, packet id)` match.
 
 ## Plan Change Log
 
