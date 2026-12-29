@@ -7,7 +7,7 @@
 //! lookup in `Session::new`, the sound-channel branch in the stream loop and
 //! the reply path all run exactly as they do against a real server. If
 //! someone rewires those call sites back to `self.stage.process` or
-//! `single_sequence_step_read`, or drops the `sound_channel` lookup, these
+//! `single_sequence_step_read`, or drops the `channels` lookup, these
 //! tests fail even though the unit tests stay green.
 
 use std::any::TypeId;
@@ -40,6 +40,7 @@ use tokio_rustls::rustls::{
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::devices::DeviceChannel;
 use crate::error::RdpError;
 use crate::sound::SoundChannel;
 
@@ -133,8 +134,12 @@ fn client_config() -> ClientConfig {
     config
 }
 
-/// A `ConnectionResult` by hand, with the sound channel at 1004 — the only
-/// way these tests reach `Session::new` without a real login.
+/// The device channel id the fake server uses, as in the unit tests.
+const DEVICE_CHANNEL: u16 = 1006;
+
+/// A `ConnectionResult` by hand, with the sound channel at 1004 and the
+/// device channel at 1006 — the only way these tests reach `Session::new`
+/// without a real login.
 fn connection_result() -> ConnectionResult {
     let connector = anonymous_connector(64, 64);
     let mut static_channels = StaticChannelSet::new();
@@ -144,6 +149,13 @@ fn connection_result() -> ConnectionResult {
         static_channels.get_channel_id_by_type::<SoundChannel>(),
         Some(SOUND_CHANNEL),
         "the session looks the sound channel up by type"
+    );
+    static_channels.insert(DeviceChannel::new("pouncelot".to_string()));
+    static_channels.attach_channel_id(TypeId::of::<DeviceChannel>(), DEVICE_CHANNEL);
+    assert_eq!(
+        static_channels.get_channel_id_by_type::<DeviceChannel>(),
+        Some(DEVICE_CHANNEL),
+        "the session looks the device channel up by type"
     );
     ConnectionResult {
         selected_protocol: SecurityProtocol::HYBRID,

@@ -42,6 +42,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_rustls::client::TlsStream;
 
 use crate::certificate::{check, no_answer, secure};
+use crate::devices::DeviceChannel;
 use crate::error::{describe, during_login, from_connector, from_error_info, from_io, EndReason, Phase, RdpError};
 use crate::input::{Batch, Translator};
 use crate::sound::SoundChannel;
@@ -206,15 +207,19 @@ pub(crate) fn anonymous_connector(width: u16, height: u16) -> ClientConnector {
     ClientConnector::new(config, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
 }
 
-/// Set up the sound sink. With one, the audio is played on this machine
-/// and the `rdpsnd` static channel is announced; without one, nothing
-/// about the connector changes.
+/// Set up the sound sink. With one, the audio is played on this machine,
+/// the `rdpsnd` static channel is announced, and the `rdpdr` device
+/// channel is announced beside it — Windows sends nothing on the sound
+/// channel without it ([MS-RDPEA] Appendix A). Without one, nothing about
+/// the connector changes.
 fn add_sound(connector: &mut ClientConnector, sink: Option<SoundSink>) {
     let Some(sink) = sink else {
         return;
     };
     connector.config.audio_playback_mode = Some(AudioPlaybackMode::Client);
     connector.attach_static_channel(SoundChannel::new(sink));
+    // The neutral client name the connection already sends.
+    connector.attach_static_channel(DeviceChannel::new(connector.config.client_name.clone()));
 }
 
 /// NTLM needs no other server. Refusing keeps a Kerberos lookup from ever
@@ -322,21 +327,39 @@ fn from_session(error: ironrdp_session::SessionError) -> RdpError {
     RdpError::Protocol(describe(&error))
 }
 
-/// A sound fault is warned about once per session, not once per broken
-/// frame; the frame itself is still dropped.
+/// The ids of the two static channels the session answers itself: the
+/// sound channel and the device channel. A broken or oversize frame on
+/// either is dropped instead of ending the session.
 #[derive(Debug, Default)]
-struct SoundFault {
+struct ChannelPair {
+    sound: Option<u16>,
+    device: Option<u16>,
+}
+
+impl ChannelPair {
+    /// Whether an MCS send data indication names one of the two channels.
+    fn on_one_of_them(&self, pdu: &[u8]) -> bool {
+        ironrdp_pdu::mcs::decode_send_data_indication(pdu).is_ok_and(|ctx| {
+            Some(ctx.channel_id) == self.sound || Some(ctx.channel_id) == self.device
+        })
+    }
+}
+
+/// A fault on one of the session's channels is warned about once per
+/// session, not once per broken frame; the frame itself is still dropped.
+#[derive(Debug, Default)]
+struct ChannelFault {
     warned: bool,
 }
 
-impl SoundFault {
+impl ChannelFault {
     fn warn_once(&mut self, error: &ironrdp_session::SessionError) {
         if self.warned {
             return;
         }
         self.warned = true;
         warn!(
-            "ignoring a broken sound message; the session goes on: {}",
+            "ignoring a broken sound or device message; the session goes on: {}",
             describe(error)
         );
     }
@@ -346,14 +369,15 @@ impl SoundFault {
 ///
 /// `ActiveStage::process` fails on a broken or oversize chunk on a static
 /// channel, and an error there ends the session. That is right for every
-/// channel but the sound one: a fault in the sound stream must never end
-/// a session. So a failure on a frame that names the sound channel is
-/// warned about once and dropped; every other error is returned as before.
+/// channel but the sound and device ones: a fault in either stream must
+/// never end a session. So a failure on a frame that names one of the two
+/// channels is warned about once and dropped; every other error is
+/// returned as before.
 fn process_server_pdu(
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
-    sound_channel: Option<u16>,
-    sound_fault: &mut SoundFault,
+    channels: &ChannelPair,
+    channel_fault: &mut ChannelFault,
     action: ironrdp_pdu::Action,
     pdu: &[u8],
     received_at: Option<MonotonicInstant>,
@@ -361,11 +385,9 @@ fn process_server_pdu(
     match stage.process(image, action, pdu, received_at) {
         Ok(outputs) => Ok(outputs),
         Err(error) => {
-            if let (Some(channel_id), ironrdp_pdu::Action::X224) = (sound_channel, action) {
-                let on_the_sound_channel = ironrdp_pdu::mcs::decode_send_data_indication(pdu)
-                    .is_ok_and(|ctx| ctx.channel_id == channel_id);
-                if on_the_sound_channel {
-                    sound_fault.warn_once(&error);
+            if let ironrdp_pdu::Action::X224 = action {
+                if channels.on_one_of_them(pdu) {
+                    channel_fault.warn_once(&error);
                     return Ok(Vec::new());
                 }
             }
@@ -380,8 +402,8 @@ enum ReactivateStep {
     /// The activation sequence took the PDU; the `Written` says what the
     /// sequence wants sent back.
     Sequence(Written),
-    /// A sound PDU went to the stage instead of the sequence.
-    Sound(Vec<ActiveStageOutput>),
+    /// A sound or device PDU went to the stage instead of the sequence.
+    Channel(Vec<ActiveStageOutput>),
 }
 
 /// The reactivation took too long.
@@ -391,17 +413,17 @@ fn no_desktop() -> RdpError {
 
 /// One step of the reactivation read: what `single_sequence_step_read`
 /// does, with one difference. A PDU that is an MCS send data indication
-/// on the sound channel is not activation traffic: the stage answers it
-/// and the sequence never sees it, so a wave arriving while the desktop
-/// is set up again cannot end the session. With no sound channel the
-/// behaviour is exactly the library's.
+/// on the sound or device channel is not activation traffic: the stage
+/// answers it and the sequence never sees it, so a wave or a device
+/// message arriving while the desktop is set up again cannot end the
+/// session. With neither channel the behaviour is exactly the library's.
 async fn reactivation_step_read<S>(
     framed: &mut Framed<S>,
     sequence: &mut dyn Sequence,
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
-    sound_channel: Option<u16>,
-    sound_fault: &mut SoundFault,
+    channels: &ChannelPair,
+    channel_fault: &mut ChannelFault,
     buf: &mut WriteBuf,
     deadline: tokio::time::Instant,
 ) -> Result<ReactivateStep, RdpError>
@@ -427,29 +449,25 @@ where
             )
         })?;
 
-    // The check `process_server_pdu` makes: a send data indication on the
-    // sound channel is sound, not activation traffic, so the sequence must
-    // not see it.
-    let on_the_sound_channel = sound_channel.is_some_and(|channel_id| {
-        ironrdp_pdu::mcs::decode_send_data_indication(&pdu)
-            .is_ok_and(|ctx| ctx.channel_id == channel_id)
-    });
-    if on_the_sound_channel {
-        // The caller's timeout only ends a read that waits, and sound that
-        // is already there never does.
+    // The check `process_server_pdu` makes: a send data indication on one
+    // of the session's channels is not activation traffic, so the sequence
+    // must not see it.
+    if channels.on_one_of_them(&pdu) {
+        // The caller's timeout only ends a read that waits, and a frame
+        // that is already there never does.
         if tokio::time::Instant::now() >= deadline {
             return Err(no_desktop());
         }
         let outputs = process_server_pdu(
             stage,
             image,
-            sound_channel,
-            sound_fault,
+            channels,
+            channel_fault,
             ironrdp_pdu::Action::X224,
             &pdu,
             framed.last_read_at(),
         )?;
-        return Ok(ReactivateStep::Sound(outputs));
+        return Ok(ReactivateStep::Channel(outputs));
     }
 
     let written = sequence
@@ -482,10 +500,11 @@ struct Session {
     dirty: bool,
     /// The server has drawn something; before that the image is only black.
     drawn: bool,
-    /// The sound channel's id, remembered at login; None when sound is off.
-    sound_channel: Option<u16>,
-    /// A sound fault is warned about once per session.
-    sound_fault: SoundFault,
+    /// The sound and device channel ids, remembered at login; None when
+    /// sound is off.
+    channels: ChannelPair,
+    /// A fault on one of the two channels is warned about once per session.
+    channel_fault: ChannelFault,
 }
 
 /// A black screen of the server's size. The library takes up to 32766 on each
@@ -506,10 +525,11 @@ impl Session {
     ) -> Result<Self, RdpError> {
         let DesktopSize { width, height } = connection.desktop_size;
         info!("RDP desktop is {width}x{height}");
-        // The id has to be read before the set moves into the stage.
-        let sound_channel = connection
-            .static_channels
-            .get_channel_id_by_type::<SoundChannel>();
+        // The ids have to be read before the set moves into the stage.
+        let channels = ChannelPair {
+            sound: connection.static_channels.get_channel_id_by_type::<SoundChannel>(),
+            device: connection.static_channels.get_channel_id_by_type::<DeviceChannel>(),
+        };
         let stage = ActiveStageBuilder {
             static_channels: connection.static_channels,
             user_channel_id: connection.user_channel_id,
@@ -534,8 +554,8 @@ impl Session {
             interval: Duration::from_secs(1) / max_fps.clamp(1, 120),
             dirty: false,
             drawn: false,
-            sound_channel,
-            sound_fault: SoundFault::default(),
+            channels,
+            channel_fault: ChannelFault::default(),
         })
     }
 
@@ -605,8 +625,8 @@ impl Session {
                     let outputs = process_server_pdu(
                         &mut self.stage,
                         &mut self.image,
-                        self.sound_channel,
-                        &mut self.sound_fault,
+                        &self.channels,
+                        &mut self.channel_fault,
                         action,
                         &pdu,
                         received_at,
@@ -680,8 +700,8 @@ impl Session {
                 &mut activation,
                 &mut self.stage,
                 &mut self.image,
-                self.sound_channel,
-                &mut self.sound_fault,
+                &self.channels,
+                &mut self.channel_fault,
                 &mut buffer,
                 deadline,
             );
@@ -689,9 +709,9 @@ impl Session {
                 .await
                 .map_err(|_| no_desktop())??;
             match step {
-                // The channel answered a sound PDU; the activation state
-                // is untouched, so the loop reads on.
-                ReactivateStep::Sound(outputs) => {
+                // The channel answered a sound or device PDU; the
+                // activation state is untouched, so the loop reads on.
+                ReactivateStep::Channel(outputs) => {
                     for output in outputs {
                         if let ActiveStageOutput::ResponseFrame(frame) = output {
                             self.write(&frame).await?;
@@ -843,6 +863,7 @@ mod driver_sound_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices::DeviceChannel;
     use core_pipeline::SoundSink;
     use ironrdp_core::{encode_vec, impl_as_any};
     use ironrdp_pdu::gcc::ChannelName;
@@ -927,8 +948,9 @@ mod tests {
         )
     }
 
-    /// A real stage with the sound channel at 1004 and a stub channel at
-    /// 1005, the way a connected session would have them.
+    /// A real stage with the sound channel at 1004, a stub channel at
+    /// 1005 and the device channel at 1006, the way a connected session
+    /// would have them.
     fn sound_stage() -> ActiveStage {
         let mut static_channels = StaticChannelSet::new();
         static_channels.insert(SoundChannel::new(sink()));
@@ -945,6 +967,12 @@ mod tests {
             static_channels.get_channel_id_by_type::<OtherChannel>(),
             Some(1005)
         );
+        static_channels.insert(DeviceChannel::new("pouncelot".to_string()));
+        static_channels.attach_channel_id(TypeId::of::<DeviceChannel>(), 1006);
+        assert_eq!(
+            static_channels.get_channel_id_by_type::<DeviceChannel>(),
+            Some(1006)
+        );
         ActiveStageBuilder {
             static_channels,
             user_channel_id: 1003,
@@ -958,9 +986,9 @@ mod tests {
         .build()
     }
 
-    /// Row D2 of T11-B2: with a sink the connector plays the audio on this
-    /// machine and announces the `rdpsnd` static channel; without one,
-    /// nothing about the connector changes.
+    /// Rows D1 and D2 of T11b: with a sink the connector plays the audio
+    /// on this machine and announces the `rdpsnd` and `rdpdr` static
+    /// channels; without one, nothing about the connector changes.
     #[test]
     fn add_sound_sets_up_the_sink_and_leaves_everything_else_alone() {
         let mut with = anonymous_connector(1280, 720);
@@ -969,12 +997,18 @@ mod tests {
             with.config.audio_playback_mode,
             Some(AudioPlaybackMode::Client)
         );
-        assert_eq!(with.static_channels.len(), 1, "one static channel");
+        assert_eq!(with.static_channels.len(), 2, "two static channels");
         assert!(
             with.static_channels
                 .get_by_channel_name(&ChannelName::from_static(b"rdpsnd\0\0"))
                 .is_some(),
             "the channel is named rdpsnd"
+        );
+        assert!(
+            with.static_channels
+                .get_by_channel_name(&ChannelName::from_static(b"rdpdr\0\0\0"))
+                .is_some(),
+            "the channel is named rdpdr"
         );
         assert!(
             !with.config.enable_audio_capture,
@@ -1004,13 +1038,14 @@ mod tests {
     fn s1_a_broken_chunk_on_the_sound_channel_never_ends_the_session() {
         let mut stage = sound_stage();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
-        let mut fault = SoundFault::default();
+        let mut fault = ChannelFault::default();
+        let channels = ChannelPair { sound: Some(1004), device: Some(1006) };
 
         let broken = server_frame(1004, &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]));
         let outputs = process_server_pdu(
             &mut stage,
             &mut image,
-            Some(1004),
+            &channels,
             &mut fault,
             Action::X224,
             &broken,
@@ -1024,7 +1059,7 @@ mod tests {
         let outputs = process_server_pdu(
             &mut stage,
             &mut image,
-            Some(1004),
+            &channels,
             &mut fault,
             Action::X224,
             &good,
@@ -1049,13 +1084,14 @@ mod tests {
     fn m1_an_oversize_first_fragment_is_refused_and_keeps_nothing() {
         let mut stage = sound_stage();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
-        let mut fault = SoundFault::default();
+        let mut fault = ChannelFault::default();
+        let channels = ChannelPair { sound: Some(1004), device: Some(1006) };
 
         let oversize = server_frame(1004, &chunk(ChannelControlFlags::FLAG_FIRST, 1 << 30, &[7; 8]));
         let outputs = process_server_pdu(
             &mut stage,
             &mut image,
-            Some(1004),
+            &channels,
             &mut fault,
             Action::X224,
             &oversize,
@@ -1068,7 +1104,7 @@ mod tests {
         let outputs = process_server_pdu(
             &mut stage,
             &mut image,
-            Some(1004),
+            &channels,
             &mut fault,
             Action::X224,
             &good,
@@ -1111,8 +1147,8 @@ mod tests {
                 &mut sequence,
                 &mut sound_stage(),
                 &mut DecodedImage::new(PixelFormat::RgbA32, 64, 64),
-                Some(1004),
-                &mut SoundFault::default(),
+                &ChannelPair { sound: Some(1004), device: Some(1006) },
+                &mut ChannelFault::default(),
                 &mut WriteBuf::new(),
                 past,
             )
@@ -1145,7 +1181,8 @@ mod tests {
             let mut sequence = factory.create();
             let mut stage = sound_stage();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
-            let mut fault = SoundFault::default();
+            let mut fault = ChannelFault::default();
+            let channels = ChannelPair { sound: Some(1004), device: Some(1006) };
             let mut framed = TokioFramed::new(client);
             let mut buffer = WriteBuf::new();
 
@@ -1156,7 +1193,7 @@ mod tests {
                 &mut sequence,
                 &mut stage,
                 &mut image,
-                Some(1004),
+                &channels,
                 &mut fault,
                 &mut buffer,
                 far(),
@@ -1164,7 +1201,7 @@ mod tests {
             .await
             .expect("a sound PDU never ends the reactivation");
             match step {
-                ReactivateStep::Sound(outputs) => assert!(
+                ReactivateStep::Channel(outputs) => assert!(
                     outputs
                         .iter()
                         .any(|output| matches!(output, ActiveStageOutput::ResponseFrame(_))),
@@ -1203,7 +1240,7 @@ mod tests {
                 &mut sequence,
                 &mut stage,
                 &mut image,
-                Some(1004),
+                &channels,
                 &mut fault,
                 &mut buffer,
                 far(),
@@ -1239,7 +1276,7 @@ mod tests {
             let mut sequence = factory.create();
             let mut stage = sound_stage();
             let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
-            let mut fault = SoundFault::default();
+            let mut fault = ChannelFault::default();
             let mut framed = TokioFramed::new(client);
             let mut buffer = WriteBuf::new();
 
@@ -1248,7 +1285,7 @@ mod tests {
                 &mut sequence,
                 &mut stage,
                 &mut image,
-                None,
+                &ChannelPair::default(),
                 &mut fault,
                 &mut buffer,
                 far(),
@@ -1270,14 +1307,15 @@ mod tests {
     fn s2_a_broken_chunk_elsewhere_is_still_an_error() {
         let mut stage = sound_stage();
         let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
-        let mut fault = SoundFault::default();
+        let mut fault = ChannelFault::default();
+        let channels = ChannelPair { sound: Some(1004), device: Some(1006) };
 
         // A broken chunk on the other channel: the session ends.
         let broken = server_frame(1005, &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]));
         let error = process_server_pdu(
             &mut stage,
             &mut image,
-            Some(1004),
+            &channels,
             &mut fault,
             Action::X224,
             &broken,
@@ -1287,16 +1325,16 @@ mod tests {
         assert!(matches!(error, RdpError::Protocol(_)), "{error}");
         assert!(
             !fault.warned,
-            "a fault that is not on the sound channel is not the sound fault"
+            "a fault that is not on a channel of the session is not the channel fault"
         );
 
-        // The same broken frame on the sound channel, but with no sound
-        // channel in the session: the session ends as before.
+        // The same broken frame on the sound channel, but with no channels
+        // in the session: the session ends as before.
         let broken = server_frame(1004, &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]));
         let error = process_server_pdu(
             &mut stage,
             &mut image,
-            None,
+            &ChannelPair::default(),
             &mut fault,
             Action::X224,
             &broken,
@@ -1304,5 +1342,162 @@ mod tests {
         )
         .expect_err("without a sound channel the session ends as before");
         assert!(matches!(error, RdpError::Protocol(_)), "{error}");
+    }
+
+    /// A server announce on the device channel: the core component, the
+    /// announce packet id, version 1.13 and a client id ([MS-RDPEFS]
+    /// 2.2.2.2), the bytes the channel answers with the announce reply
+    /// and the client name.
+    pub(super) fn device_announce() -> Vec<u8> {
+        let mut payload = vec![0x72, 0x44, 0x6E, 0x49]; // core, server announce
+        payload.extend_from_slice(&[0x01, 0x00, 0x0D, 0x00]); // version 1.13
+        payload.extend_from_slice(&[0x78, 0x56, 0x34, 0x12]); // client id
+        chunk(
+            ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+            u32::try_from(payload.len()).expect("the announce fits in a u32"),
+            &payload,
+        )
+    }
+
+    /// Row S1 of T11b on the device channel: a broken chunk — a last
+    /// fragment with no first fragment before it — and a message over the
+    /// channel's size limit are warned about once and dropped; the
+    /// session goes on, and a good server announce on the channel is still
+    /// answered.
+    #[test]
+    fn s1_a_broken_chunk_on_the_device_channel_never_ends_the_session() {
+        let mut stage = sound_stage();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+        let mut fault = ChannelFault::default();
+        let channels = ChannelPair { sound: Some(1004), device: Some(1006) };
+
+        let broken = server_frame(1006, &chunk(ChannelControlFlags::FLAG_LAST, 3, &[1, 2, 3]));
+        let outputs = process_server_pdu(
+            &mut stage,
+            &mut image,
+            &channels,
+            &mut fault,
+            Action::X224,
+            &broken,
+            None,
+        )
+        .expect("a device fault never ends the session");
+        assert!(outputs.is_empty(), "the broken chunk produces no outputs");
+        assert!(fault.warned, "the fault is warned about");
+
+        let oversize = server_frame(1006, &chunk(ChannelControlFlags::FLAG_FIRST, 1 << 30, &[7; 8]));
+        let outputs = process_server_pdu(
+            &mut stage,
+            &mut image,
+            &channels,
+            &mut fault,
+            Action::X224,
+            &oversize,
+            None,
+        )
+        .expect("an oversize device fragment never ends the session");
+        assert!(outputs.is_empty(), "the oversize fragment produces no outputs");
+
+        let good = server_frame(1006, &device_announce());
+        let outputs = process_server_pdu(
+            &mut stage,
+            &mut image,
+            &channels,
+            &mut fault,
+            Action::X224,
+            &good,
+            None,
+        )
+        .expect("the channel still works after a fault");
+        assert!(
+            outputs
+                .iter()
+                .any(|output| matches!(output, ActiveStageOutput::ResponseFrame(_))),
+            "the announce is answered: {outputs:?}"
+        );
+    }
+
+    /// Row S2 of T11b on the device channel: a frame on the device channel
+    /// arriving while the desktop is set up again is answered by the stage
+    /// and the activation sequence never sees it; after the deadline it is
+    /// refused like sound.
+    #[test]
+    fn s2_a_device_pdu_during_reactivation_never_reaches_the_sequence() {
+        let runtime = runtime().expect("the runtime starts");
+        runtime.block_on(async {
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            server
+                .write_all(&server_frame(1006, &device_announce()))
+                .await
+                .expect("the device frame is queued");
+
+            let connector = anonymous_connector(1280, 720);
+            let factory =
+                ironrdp_connector::connection_activation::ConnectionActivationFactory::new(
+                    connector.config, 1002, 1003,
+                );
+            let mut sequence = factory.create();
+            let mut stage = sound_stage();
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+            let mut fault = ChannelFault::default();
+            let channels = ChannelPair { sound: Some(1004), device: Some(1006) };
+            let mut framed = TokioFramed::new(client);
+            let mut buffer = WriteBuf::new();
+
+            // The device announce: the channel answers it, the sequence
+            // stays where it was.
+            let step = reactivation_step_read(
+                &mut framed,
+                &mut sequence,
+                &mut stage,
+                &mut image,
+                &channels,
+                &mut fault,
+                &mut buffer,
+                far(),
+            )
+            .await
+            .expect("a device PDU never ends the reactivation");
+            match step {
+                ReactivateStep::Channel(outputs) => assert!(
+                    outputs
+                        .iter()
+                        .any(|output| matches!(output, ActiveStageOutput::ResponseFrame(_))),
+                    "the announce is answered: {outputs:?}"
+                ),
+                ReactivateStep::Sequence(written) => {
+                    panic!("the device PDU went to the activation sequence: {written:?}")
+                }
+            }
+            assert!(
+                matches!(
+                    sequence.connection_activation_state(),
+                    ConnectionActivationState::CapabilitiesExchange
+                ),
+                "the sequence is still in the state it was in"
+            );
+
+            // After the deadline the same frame is refused, like sound:
+            // the deadline is checked after the read, so a frame must be
+            // there for the read to take.
+            server
+                .write_all(&server_frame(1006, &device_announce()))
+                .await
+                .expect("the second device frame is queued");
+            let past = tokio::time::Instant::now() - Duration::from_secs(1);
+            let error = reactivation_step_read(
+                &mut framed,
+                &mut sequence,
+                &mut stage,
+                &mut image,
+                &channels,
+                &mut fault,
+                &mut buffer,
+                past,
+            )
+            .await
+            .expect_err("a device PDU after the deadline ends the reactivation");
+            assert!(matches!(error, RdpError::ConnectionLost(_)), "{error}");
+        });
     }
 }
