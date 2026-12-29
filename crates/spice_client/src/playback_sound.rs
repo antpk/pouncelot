@@ -5,9 +5,8 @@
 //! the channel's `playback-start`, `playback-data`, volume and mute state
 //! and answers with [`SoundEvent`]s a sink consumes. Packets cut anywhere
 //! are reassembled into whole 16-bit frames; volume is applied with
-//! spice-gtk's own cubic curve `(v / 65535)^3`, clamped to i16. Not used
-//! by other code yet — tasks A2/A3 wire it in, and then the
-//! `#[allow(dead_code)]` below comes off.
+//! spice-gtk's own cubic curve `(v / 65535)^3`, clamped to i16. Task A3
+//! wires it into the session ([`crate::playback_signals::connect_playback`]).
 
 /// One thing the playback channel said, for the sink.
 pub enum SoundEvent<'a> {
@@ -23,8 +22,6 @@ pub enum SoundEvent<'a> {
 pub type SoundSink = Box<dyn FnMut(SoundEvent<'_>) + Send>;
 
 /// Translates one playback channel's state into [`SoundEvent`]s.
-// Dead until tasks A2/A3 wire the session up.
-#[allow(dead_code)]
 pub(crate) struct PlaybackSound {
     sink: SoundSink,
     /// A good `start` arrived and no `stop`/`close` since.
@@ -43,7 +40,6 @@ pub(crate) struct PlaybackSound {
     mute: bool,
 }
 
-#[allow(dead_code)]
 impl PlaybackSound {
     /// A sound for `sink`, not started yet.
     pub(crate) fn new(sink: SoundSink) -> Self {

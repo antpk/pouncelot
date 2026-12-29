@@ -40,9 +40,7 @@ struct DataState {
 
 /// Connect a playback channel's signals to `sound`: `playback-start`,
 /// `playback-data`, `playback-stop`, `notify::volume` and `notify::mute`,
-/// and read the current volume and mute once. Task A3 calls this.
-// Dead until task A3 wires the session up.
-#[allow(dead_code)]
+/// and read the current volume and mute once.
 pub(crate) fn connect_playback(
     channel: &PlaybackChannel,
     sound: Rc<RefCell<PlaybackSound>>,
