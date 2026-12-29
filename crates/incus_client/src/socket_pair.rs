@@ -184,9 +184,10 @@ fn check(a: TcpStream, b: TcpStream, limit: Duration) -> Result<SocketPair> {
     expect(&b, &a)?;
     let (mut a, mut b) = (a, b);
     exchange_numbers(&mut a, &mut b, limit)?;
-    // Done: still in blocking mode; no read timeout, TCP_NODELAY on both.
+    // Done: still in blocking mode; no timeouts, TCP_NODELAY on both.
     for s in [&a, &b] {
         s.set_read_timeout(None)?;
+        s.set_write_timeout(None)?;
         s.set_nodelay(true)?;
     }
     Ok(SocketPair { ours: a, theirs: b })
@@ -209,17 +210,26 @@ fn exchange_numbers(a: &mut TcpStream, b: &mut TcpStream, limit: Duration) -> Re
             .map_err(|_| Error::other("random source failed"))?;
     }
     let left = || limit.saturating_sub(start.elapsed());
-    // 16 bytes always fit in the send buffer of a new connection, so these
-    // writes do not wait.
-    a.write_all(there)?;
+    write_number(a, there, left)?;
     if read_number(b, left)? != *there {
         return Err(ErrorKind::PermissionDenied.into());
     }
-    b.write_all(back)?;
+    write_number(b, back, left)?;
     if read_number(a, left)? != *back {
         return Err(ErrorKind::PermissionDenied.into());
     }
     Ok(())
+}
+
+/// Sends one number. 16 bytes fit in the send buffer of a new connection, so
+/// this does not wait; the limit is there for a system that behaves oddly.
+fn write_number(s: &mut TcpStream, number: &[u8], left: impl Fn() -> Duration) -> Result<()> {
+    let left = left();
+    if left.is_zero() {
+        return Err(ErrorKind::TimedOut.into());
+    }
+    s.set_write_timeout(Some(left))?;
+    s.write_all(number)
 }
 
 /// Reads one number. Every single read waits at most the time that is left,

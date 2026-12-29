@@ -84,7 +84,8 @@ pub fn config_dir(
     new.or(old)
 }
 
-/// The config folder from the real environment (`INCUS_CONF`, `HOME`).
+/// The config folder from the real environment (`INCUS_CONF`, `HOME`,
+/// `APPDATA`).
 /// Windows does not set `HOME`; the profile folder takes its place. Since
 /// version 7.0.1 the Incus client uses `%AppData%\incus` there and
 /// `~/Library/Application Support/incus` on macOS, and moves an older
@@ -96,7 +97,9 @@ pub fn default_config_dir() -> Option<PathBuf> {
         std::env::var_os("HOME").map(PathBuf::from)
     };
     let app_data = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
+        std::env::var_os("APPDATA")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
         home.as_ref().map(|home| home.join("Library/Application Support"))
     } else {
@@ -299,7 +302,8 @@ mod tests {
         };
         let old = Path::new(".config").join("incus");
         let new = if cfg!(windows) {
-            Path::new("Roaming").join("incus")
+            let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
+            app_data.unwrap_or_default().join("incus")
         } else if cfg!(target_os = "macos") {
             Path::new("Library/Application Support").join("incus")
         } else {

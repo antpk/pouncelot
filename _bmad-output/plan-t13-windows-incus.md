@@ -3,14 +3,14 @@ title: 'T13: Incus virtual machines from Windows'
 type: feature
 ticket: '6.3 (epic-windows-app tickets 5 and 6)'
 created: '2026-12-29'
-status: approved
+status: in-review
 baseline_revision: '9264ed5'
 route: full
 route_source: pinned
 risk: high
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [adversarial, edge-case-hunter, verification-gap]
 followup_review_recommended: false
 review_loop_iteration: 0
 context:
@@ -197,3 +197,36 @@ The pair's code needs a few direct Windows calls (`unsafe`): one file, reviewed 
 | 4 | Opening the websocket when SPICE asks may block its thread | It does not: the bridge's thread opens it. Said so |
 | 5 | Which error stands behind S4; `wait_for_ends`; `spice_feed.rs`; `Cargo.toml`; no task for the existing tests | Right. Added to the tasks |
 | 6 | `sim_once` can hang, leak or return a wrong pair? | No finding |
+
+## Review Triage Log
+
+Final review of the whole branch at f873af9. Helium (high) and Qwen (medium), each with the lenses adversarial, edge cases and verification gaps.
+
+### Helium
+
+Main question: "No, not without administrator or kernel-level rights", with every step from bind to the end looked at.
+
+| # | Finding | Verdict and what was done |
+|---|---|---|
+| 1 | After `LocalSocket` on Windows the console counts as half open for 12 s, though the server was not asked | medium, patched: no wait on Windows |
+| 2 | An empty `APPDATA` gives the folder `incus` in the current folder | low, patched |
+| 3, 18 | The message names a folder that is looked up a second time after the list | low, rejected: only a text, and it differs only if the setup changes in the same millisecond |
+| 4 | The random numbers are written without a time limit | low, patched: the limit now covers writing too |
+| 5 | A new `config.yml` that cannot be read lets the old folder win | low, rejected: needs both folders and wrong rights; the rule of the planning thread is "really holds a `config.yml`" |
+| 6 | The 5 ms sleep can pass the 2 s limit | low, rejected: 5 ms |
+| 7 | `WSAPoll` before Windows 10 version 2004 does not report a failed connect | low, rejected: each wait ends after 700 ms and is tried again, as planned |
+| 8 | The own address is not compared, only the partner's | low, rejected: nothing comes of it |
+| 9 | A channel that had a socket and asks again after the end is not waited for | false: a channel that asks for a socket runs nothing any more; the NEED_SECURED test shows that its session goes away |
+| 10 | `take()` can still give a socket between "ended" and "cut" | false: the cut follows at once and ends that channel too |
+| 11 | No full stop in the message; the comment does not name `APPDATA` | comment patched; no full stop on purpose, it would look like a part of the path |
+| 12 | `take()` uses up a pair when it fails, without a log line | low, rejected: the session ends with its own message |
+| 14, 19 | Two texts promise more than the tests do | patched: lower limit in the test, 127.0.0.2 and `::ffff:0.0.0.0` in the attack test |
+| 15 | No test notices when the random numbers are not compared | high, patched: new test with one wrong bit in each direction, and a control |
+| 16 | The leak test counts nothing on macOS | medium, patched: counts files there |
+| 17 | A test expects `%AppData%` to end in `Roaming` | medium, patched |
+| 20 | No test for: the order in S4, a refused hand-over (C4), a second request (C5), a request after the end (C8) | C5 and C8 patched with a test. S4 and C4 cannot be provoked without a way into the code only for tests; both read by the thread |
+| 21 | The posing program closes its socket before the test looks at it | low, patched: it stays connected |
+
+### Found by the thread while fixing
+
+The bridge test `input_arrives_while_pictures_wait` failed on Windows after many good runs: the last input was lost. Windows resets a TCP connection that is closed with unread bytes, and the other end loses what it has not read yet; Unix sockets do not. For a person: a key that stays pressed in the VM after the source ends. **high, patched:** on ready sockets the session first ends only the sending of the inputs channel and waits, for at most 300 ms, until the bridge has read everything and closes (`finish_sending`). The bridge closes its end before it waits for the server's answer. Test `u4_...` fails without the fix; the bridge test passed 40 times in a row on Windows, before it failed in the first or second round. TCP and Unix sessions end as before.

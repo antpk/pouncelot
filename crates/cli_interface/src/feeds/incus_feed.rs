@@ -64,6 +64,8 @@ impl Hold {
                 Duration::ZERO
             }
             // It was never asked.
+            // On Windows the sockets are made before the server is asked.
+            ApiError::LocalSocket if cfg!(windows) => Duration::ZERO,
             ApiError::Files(_) => Duration::ZERO,
             ApiError::Unreachable
             | ApiError::Certificate

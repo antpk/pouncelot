@@ -50,8 +50,8 @@ impl Second {
     fn attack(&mut self, a: &Socket, b: &Socket) -> Vec<String> {
         writeln!(self.child.stdin.as_mut().unwrap(), "{} {}", port(a), port(b)).unwrap();
         let lines = self.lines_until("done");
-        // It really tried: 2 ports, each with 3 calls and 15 binds.
-        assert_eq!(lines.iter().filter(|line| line.starts_with("tried")).count(), 36);
+        // It really tried: 2 ports, each with 3 calls and 21 binds.
+        assert_eq!(lines.iter().filter(|line| line.starts_with("tried")).count(), 48);
         lines.iter().filter_map(|line| line.strip_prefix("worked ")).map(str::to_owned).collect()
     }
 }
@@ -122,7 +122,10 @@ fn socket(address: SocketAddr) -> Socket {
 /// Tries to bind the port of one end in every way, and then to call the
 /// other end as if it were this one.
 fn take_port(name: &str, mine: u16, other: u16) {
-    for ip in ["127.0.0.1", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1"] {
+    let addresses = [
+        "127.0.0.1", "127.0.0.2", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1", "::ffff:0.0.0.0",
+    ];
+    for ip in addresses {
         for how in ["plain", "reuse", "exclusive"] {
             let address = SocketAddr::new(ip.parse().unwrap(), mine);
             let s = socket(address);
@@ -139,6 +142,8 @@ fn take_port(name: &str, mine: u16, other: u16) {
                 let to = SocketAddr::new(to.parse().unwrap(), other);
                 if s.connect_timeout(&to.into(), CONNECT).is_ok() {
                     println!("worked as {name}");
+                    // Stays connected, so that the test can look at it.
+                    std::mem::forget(s);
                 }
             }
         }

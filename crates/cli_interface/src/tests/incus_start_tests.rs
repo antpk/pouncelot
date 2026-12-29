@@ -140,7 +140,8 @@ fn dropping_the_capture_does_not_wait_for_a_silent_server() {
     assert!(dropped.elapsed() < Duration::from_millis(300));
 }
 
-/// What this process has open: handles on Windows, else files; and threads.
+/// What this process has open: handles on Windows, files and threads on
+/// Linux, files on macOS.
 fn open_things() -> usize {
     #[cfg(windows)]
     {
@@ -157,8 +158,8 @@ fn open_things() -> usize {
         let entries = |dir| std::fs::read_dir(dir).expect("a folder of /proc").count();
         entries("/proc/self/fd") + entries("/proc/self/task")
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    0
+    #[cfg(target_os = "macos")]
+    std::fs::read_dir("/dev/fd").expect("the list of files").count()
 }
 
 /// Opens the VM and ends it `rounds` times after `use_it`; what is open

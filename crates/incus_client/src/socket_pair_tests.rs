@@ -60,7 +60,7 @@ fn s3_wrong_partner_is_refused() {
 }
 
 /// S3 silent partner: the far ends never send, so the exchange stops with
-/// TimedOut at the limit, not before and not later.
+/// TimedOut at the limit, not at once and not much later.
 #[test]
 fn s3_silent_partner_times_out() {
     let (client1, _silent1) = connected_pair();
@@ -70,7 +70,42 @@ fn s3_silent_partner_times_out() {
     let start = Instant::now();
     let err = exchange_numbers(&mut a, &mut b, Duration::from_millis(300)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::TimedOut);
-    assert!(start.elapsed() < Duration::from_millis(1300));
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(250), "gave up after {took:?}");
+    assert!(took < Duration::from_millis(1300), "took {took:?}");
+}
+
+/// S3 wrong number: somebody between the two sockets passes everything on,
+/// but changes one bit of the number `spoil` counts. Each number is compared.
+#[test]
+fn s3_a_wrong_number_is_refused_in_both_directions() {
+    let exchange = |spoil: Option<usize>| {
+        let (mut a, mut far_a) = connected_pair();
+        let (mut b, mut far_b) = connected_pair();
+        let between = std::thread::spawn(move || {
+            for turn in 0..2 {
+                let (from, to) = match turn {
+                    0 => (&mut far_a, &mut far_b),
+                    _ => (&mut far_b, &mut far_a),
+                };
+                let mut number = [0u8; 16];
+                if from.read_exact(&mut number).is_err() {
+                    return;
+                }
+                if spoil == Some(turn) {
+                    number[15] ^= 1;
+                }
+                to.write_all(&number).unwrap();
+            }
+        });
+        let result = exchange_numbers(&mut a, &mut b, Duration::from_secs(5));
+        drop((a, b));
+        between.join().unwrap();
+        result.map_err(|e| e.kind())
+    };
+    assert_eq!(exchange(None), Ok(()), "the control");
+    assert_eq!(exchange(Some(0)), Err(ErrorKind::PermissionDenied));
+    assert_eq!(exchange(Some(1)), Err(ErrorKind::PermissionDenied));
 }
 
 /// The sockets come from `call_each_other` in non-blocking mode; the exchange
