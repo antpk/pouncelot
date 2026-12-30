@@ -4,9 +4,9 @@ Pouncelot 0.2.0 adds Windows machines over Remote Desktop, sound from virtual ma
 
 | | |
 |:---:|---|
-| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/pouncelot.svg" alt="Woodsy" width="72"><br>**Woodsy** | "Pick a source and I take the controls for you, if you ask me to. Bow tie on." |
-| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/cat-link.svg" alt="Link" width="72"><br>**Link** | "My first job in the app: sit by 'Connecting…'. I have trained for this all my life." |
-| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/cat-emma.svg" alt="Emma" width="72"><br>**Emma** | "My first job in the app: stand next to the errors. I was still nowhere near it." |
+| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/pouncelot.svg" alt="Woodsy" width="72"><br>**Woodsy** | "Pick a computer and I take the controls. No, I can't drive. Yes, I have a bow tie." |
+| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/cat-link.svg" alt="Link" width="72"><br>**Link** | "Still connecting. Have you tried sitting on it?" |
+| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/cat-emma.svg" alt="Emma" width="72"><br>**Emma** | "They put my face on every error message. This is a stitch-up. I want a lawyer. And tuna." |
 
 ## Downloads
 
