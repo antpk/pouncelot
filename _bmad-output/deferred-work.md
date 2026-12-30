@@ -13,3 +13,11 @@
 - source_plan: `_bmad-output/plan-show-version.md`
   summary: In a narrow window the Advanced settings page cuts off the config file path and the note below it.
   evidence: Seen in the narrow snapshot picture; the long path widens the grid. The path row is older than this change.
+
+- source_plan: none (documentation check for 0.2.0, 2026-12-30; no code change for that release)
+  summary: A GameStream source ignores its own sound switch (`devices[].audio_enabled`, `audio.per_device`); only `audio.enabled` silences it.
+  evidence: Checked by reading, not run. `gamestream_feed.rs:170` hands its sound to `sync_network_audio` (`network_feed.rs:286`), whose `activate_stream_source` (`network_feed.rs:240`) registers it without calling `audio_enabled_for`, which `spice_feed.rs:140` and `rdp_feed.rs:92` do. `audio.rs` `start` opens no output when `audio.enabled` is off. Only hand-edited files are affected: the settings have the switch for capture cards only.
+
+- source_plan: none (documentation check for 0.2.0, 2026-12-30; no code change for that release)
+  summary: Brightness, contrast and the triple Right Ctrl time come from the first source in the list even when it is switched off; after a save in the settings they come from the first enabled one.
+  evidence: `cli_interface/src/startup/window_start.rs:47-56` and `:98` use `config.devices.first()`; `windowing/src/settings/live_apply.rs:269` uses the first enabled source. `docs/configuration.md` describes the start-up behaviour.

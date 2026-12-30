@@ -3,7 +3,7 @@
 
 ## Pouncelot
 
-Pouncelot (called Project X until December 2026): watch and control computers from Linux, Windows and macOS. Capture cards (V4L2, Linux only), VNC, GameStream, SPICE and Incus sources → FFmpeg decode → wgpu render in a decorationless winit window with an egui overlay. Keyboard and mouse go back through the network source or a CH9329 serial HID bridge (`input_forwarder`). Rust 2021 Cargo workspace; toolchain pinned by the `Dockerfile` image, no `rust-toolchain.toml`. Planning is BMad Method v7 in `_bmad-output/`. The workspace crates are in `crates/`.
+Pouncelot (called Project X until December 2026): watch and control computers from Linux, Windows and macOS. Capture cards (V4L2, Linux only), VNC, GameStream, SPICE, Incus and RDP sources → FFmpeg decode where a source needs it → wgpu render in a decorationless winit window with an egui overlay. Keyboard and mouse go back through the network source or a CH9329 serial HID bridge (`input_forwarder`). Rust 2021 Cargo workspace; toolchain pinned by the `Dockerfile` image, no `rust-toolchain.toml`. Planning is BMad Method v7 in `_bmad-output/`. The workspace crates are in `crates/`.
 
 ## Policy
 
@@ -12,11 +12,11 @@ Pouncelot (called Project X until December 2026): watch and control computers fr
 
 ## Where things are
 
-- Active initiative: `_bmad-output/initiative-kvm-extension/` (tickets and plans under `tickets/`); Phase 1 is `initiative-capture-utility/` (closed). Ask the `bmad` agent what's next; `bmad-build` implements a ticket.
+- Active initiative: `_bmad-output/initiative-tidy-sound-platforms/`, whose threads' plans are `_bmad-output/plan-*.md`; Phase 1 is `initiative-capture-utility/` (closed). Ask the `bmad` agent what's next; `bmad-build` implements a ticket.
 
 ## Running and verifying
 
-- Both container targets (rootless podman) and native builds work. Build natively with `make native-check`, `native-test`, `native-build` or `native-release` rather than plain `cargo` — the targets write to `target/host/` so native and container output never mix. Both link the system FFmpeg 9.x (`ffmpeg-next` 9.1).
+- Both container targets (rootless podman) and native builds work. Build natively with `make native-check`, `native-test`, `native-build` or `native-release` rather than plain `cargo` — the targets write to `target/host/` so native and container output never mix. Both link FFmpeg 9.x (`ffmpeg-next` 9.1): native builds the system one, container builds the image's own.
 - Run `make build` once first; the other targets run in the `pouncelot-build` image (Ubuntu 22.04 base, so that the AppImage also runs on older systems; FFmpeg 9.1 and spice-gtk are built from source in it) and write to `target/container/`.
 - Iterate with `make check`; full release builds are slow (`lto = true`, `codegen-units = 1`).
 - After touching code that is specific to one system, or a dependency, run `make check-windows` (links everything for Windows, about a minute) and `make check-macos`; both run on Linux. `scripts/test-windows.sh user@host` runs the tests on a Windows computer over SSH.
@@ -42,7 +42,7 @@ Pouncelot (called Project X until December 2026): watch and control computers fr
 - `input_forwarder` returns structured `Result` errors; serial failures must never crash Pouncelot or stall video.
 - Menu text is never smaller than 15 points times the UI scale. egui draws unstyled widgets (input boxes, buttons, lists) at 12 to 14 points: call `settings_sections::apply_form_style` in every form and make drop-downs with `settings_sections::combo_box` and input boxes with `egui_look::text_field`. The test `no_text_in_the_settings_is_too_small` measures every settings page; add new pages and source kinds to it.
 - `egui_look.rs` fixes egui's fonts and default style, so that an egui update does not change our pages; make every egui context with `egui_look::new_context`. Before and after an update of wgpu or egui, draw all pages to files with `OVERLAY_SNAPSHOT_DIR=<folder>` and compare them: `cargo test -p windowing --lib snapshot_tests`, `--test overlay_gpu_render` and `--test overlay_states_render`.
-- Config changes need an app restart, and missing fields silently fall back to defaults — check a field's default before relying on it.
+- Some settings apply while the app runs (`settings/live_apply.rs`), the rest need a restart, and missing fields silently fall back to defaults — check a field's default before relying on it.
 - Folder names, config paths and `POUNCELOT_*` environment names live only in `crates/device_manager/src/app_paths.rs`; use it instead of building paths. The device lock folder there keeps its old `project-x` name on purpose, so old and new copies see each other's locks.
 
 <!-- /bmad:context -->

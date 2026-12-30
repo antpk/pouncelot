@@ -57,7 +57,7 @@ Take the file for your system from the [newest release](https://github.com/antpk
 | System | File | How to start it |
 |---|---|---|
 | Linux (Ubuntu 22.04, Debian 12, Fedora or newer; SteamOS) | `pouncelot-*-x86_64.AppImage` | `chmod +x` the file, then open it. If nothing happens, run it with `--appimage-extract-and-run` |
-| Windows 10 and 11 | `pouncelot-*-windows-x86_64.zip` | Unpack the whole folder, then open `pouncelot.exe` |
+| Windows 11 (Windows 10 should work, but has not been tried) | `pouncelot-*-windows-x86_64.zip` | Unpack the whole folder, then open `pouncelot.exe` |
 | macOS 13 or newer, Apple processor | `pouncelot-*-macos-arm64.zip` | Unpack it and move Pouncelot to Applications, then see below |
 
 The downloads are not signed, so Windows and macOS warn the first time:
@@ -65,9 +65,9 @@ The downloads are not signed, so Windows and macOS warn the first time:
 - **Windows:** choose **More info**, then **Run anyway**.
 - **macOS:** open Pouncelot once and close the warning. Then go to **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**. macOS also asks whether Pouncelot may find devices on the local network: allow it, or your other computers cannot be reached.
 
-SPICE and Incus virtual machines have sound too; it has been heard once, from a Windows VM. For sound over RDP, Pouncelot also announces Windows' device redirection channel, with nothing shared on it.
+SPICE and Incus virtual machines have sound too; it has been heard once, from a Windows VM. Sound over RDP has been heard from a Windows 11 virtual machine. For that sound, Pouncelot also announces Windows' device redirection channel, with nothing shared on it.
 
-So far, capture cards work only on Linux, SPICE is not tested on a real Windows computer, and Incus on Windows has only been tried in a Windows 11 VM.
+macOS was tried by hand on an Intel Mac; the download for Apple processors has only been built and tested automatically. So far, capture cards work only on Linux, SPICE is not tested on a real Windows computer, and Incus on Windows has only been tried in a Windows 11 VM.
 
 If something goes wrong, `pouncelot.log` helps. Its first line names the version and the system, so a bug report can say which build it is about. Each start replaces it, so copy it before you open Pouncelot again. It is in `%LOCALAPPDATA%\Pouncelot` on Windows and in `~/Library/Application Support/pouncelot` on macOS.
 
@@ -99,13 +99,13 @@ While control (KVM) is active, keys go to the remote machine instead of Pouncelo
 
 **Take control on a pick:** mark a source with the keyboard-and-mouse button in the feeds list, with `C`, or with **Take control when I pick this source** in its settings. Picking it then starts control as soon as its picture is there. [Details](docs/configuration.md#taking-control-on-a-pick).
 
-**Top bar buttons:** active feed name (`F2`), **Apps** (`F3`, GameStream only), **Settings** (`F12`), **Control** (with gesture hint; only on controllable sources), **Full screen** (`F`), and **Quit**.
+**Top bar buttons:** active feed name (`F2`), **Control** (with gesture hint; only on controllable sources), **Apps** (`F3`, GameStream only), **Settings** (`F12`), **Full screen** (`F`), and **Quit**.
 
 **Frame rate:** switch on **Show frame rate** under **Settings > Display** to see at the bottom left how many new pictures per second the active source sends. 0 is normal while its picture stands still.
 
 ## Known Issues
 
-- **Unplugging a capture card while you watch it:** the picture stops, and Pouncelot must be started again. Network sources reconnect by themselves.
+- **A capture card that keeps disconnecting:** an unplugged card comes back by itself when you plug it in again. After three returns within a minute it stays away; check the cable and choose it again. Network sources reconnect by themselves.
 - **Settings without an effect:** `input.edge_detection` (all but `sensitivity`), `input.pulse_confirmation`, `pipeline.buffer_count` and `pipeline.latency_target_ms` are accepted and some appear in the settings, but nothing uses them yet.
 
 ## Troubleshooting

@@ -85,20 +85,20 @@ class Drawing:
 
 def overview():
     d = Drawing("overview", "From another computer to your window",
-                "Pictures from a capture card, VNC, GameStream, SPICE or Incus go to the capture thread, which hands the "
+                "Pictures from a capture card, VNC, GameStream, SPICE, Incus or Windows Remote Desktop go to the capture thread, which hands the "
                 "newest one to the window. Keyboard and mouse go from the window back to the source.", 680)
     d.panel(28, 84, 320, 472, "Your other computers")
     d.panel(462, 84, 300, 472, "Capture thread")
     d.panel(876, 84, 296, 472, "Window")
     sources = [("Capture card", "picture over USB, Linux only"), ("VNC", "and a Mac’s Screen Sharing"),
-               ("GameStream", "a PC that runs Sunshine"), ("SPICE and Incus", "virtual machines")]
+               ("GameStream", "a PC that runs Sunshine"), ("SPICE and Incus", "virtual machines"), ("RDP", "Windows Remote Desktop")]
     for i, (name, what) in enumerate(sources):
-        y = 136 + i * 102
-        d.box(48, y, 280, 86, "card")
-        d.box(48, y + 18, 5, 50, "tick", 2)
-        d.text(72, y + 38, name, "h2")
-        d.text(72, y + 62, what, "sub")
-        d.line(f"M328 {y + 43} C400 {y + 43} 390 300 454 300", arrow=i == 0)
+        y = 134 + i * 83
+        d.box(48, y, 280, 72, "card")
+        d.box(48, y + 15, 5, 42, "tick", 2)
+        d.text(72, y + 31, name, "h2")
+        d.text(72, y + 55, what, "sub")
+        d.line(f"M328 {y + 36} C400 {y + 36} 390 300 454 300", arrow=i == 0)
     d.cat("cat-link.svg", 482, 136, 84)
     d.text(582, 172, "Link", "h2")
     d.text(582, 196, "makes the connection", "sub")
@@ -128,7 +128,7 @@ def threads():
                 "newest picture to the main thread; the main thread sends commands back. Helpers do everything slow.", 680)
     d.panel(28, 84, 350, 356, "Source, one at a time")
     y = [d.card(48, 132, 310, "Capture card", "V4L2, read by the capture thread itself", tick="tick"),
-         d.card(48, 206, 310, "VNC thread", "vnc-rs", tick="tick"),
+         d.card(48, 206, 310, "VNC or RDP thread", "vnc-rs or IronRDP", tick="tick"),
          d.card(48, 280, 310, "SPICE thread", "GLib; Incus comes in through a bridge", tick="tick"),
          d.card(48, 354, 310, "GameStream threads", "moonlight-common-c", tick="tick")]
     for i, cy in enumerate(y):
@@ -164,11 +164,11 @@ def threads():
 def picture():
     d = Drawing("picture", "The path of a picture",
                 "GameStream and NV12 or YUYV cards deliver separate brightness and colour, converted to RGB by a shader. "
-                "VNC, SPICE, Incus and other card formats arrive as RGBA. Both wait in a slot for one picture.", 620)
+                "VNC, SPICE, Incus, RDP and other card formats arrive as RGBA. Both wait in a slot for one picture.", 620)
     for x, name in ((40, "Comes in as"), (440, "Becomes"), (790, "On the graphics card")):
         d.text(x, 104, name.upper(), "lab")
     rows = [("GameStream", "H.264, HEVC or AV1", "FFmpeg", "decodes", 210), ("Card with NV12", "already in the right shape", "", "", 210),
-            ("Card with YUYV", "colour mixed in", "split apart", "", 210), ("VNC, SPICE, Incus", "full colour", "", "", 455),
+            ("Card with YUYV", "colour mixed in", "split apart", "", 210), ("VNC, SPICE, Incus, RDP", "full colour", "", "", 455),
             ("Card with anything else", "the slow way round", "swscale,", "on the processor", 455)]
     for i, (name, what, how, how2, target) in enumerate(rows):
         y = 124 + i * 80 + (45 if i > 2 else 0)
@@ -206,7 +206,7 @@ def picture():
 def control():
     d = Drawing("control", "The path of a key press",
                 "Your keys go from the window to an input sink and from there, depending on the source, through the CH9329 "
-                "worker, the VNC thread, the SPICE thread or moonlight-common-c to the other computer.", 610)
+                "worker, the VNC, SPICE or RDP thread or moonlight-common-c to the other computer.", 610)
     d.panel(28, 84, 250, 356, "You")
     d.text(48, 152, "Hold Right Ctrl", "h2")
     d.text(48, 176, "to take control", "sub")
@@ -221,7 +221,7 @@ def control():
     d.text(362, 390, "hold back your typing.", "sub")
     d.line("M278 262 H334", "inp")
     ways = [("Ch9329Sink", "worker, serial port, adapter", "a PC on a capture card"), ("RemoteSink", "VNC thread, sends characters", "a VNC server"),
-            ("RemoteSink", "SPICE thread, sends key positions", "a virtual machine"), ("GameStreamSink", "straight into moonlight-common-c", "a PC that runs Sunshine")]
+            ("RemoteSink", "SPICE or RDP thread, key positions", "a VM or a Windows PC"), ("GameStreamSink", "straight into moonlight-common-c", "a PC that runs Sunshine")]
     d.text(640, 104, "INPUT SINK", "lab")
     d.text(960, 104, "OTHER COMPUTER", "lab")
     for i, (sink, how, to) in enumerate(ways):
@@ -241,13 +241,13 @@ def control():
 
 
 def crates():
-    d = Drawing("crates", "The 13 crates",
-                "Five layers. cli_interface on top, then windowing, the four source clients, the shared parts, and "
+    d = Drawing("crates", "The 14 crates",
+                "Five layers. cli_interface on top, then windowing, the five source clients, the shared parts, and "
                 "pouncelot-types and pouncelot-config at the bottom. Each layer uses only the layers below it.", 640)
     layers = [("Program", "good", [("cli_interface", "starts and connects everything")]),
               ("Window", "good", [("windowing", "window, drawing, menus, settings, controls")]),
-              ("Sources", "blue", [("gamestream_client", "Sunshine"), ("vnc_client", "VNC"), ("spice_client", "SPICE"), ("incus_client", "Incus")]),
-              ("Shared parts", "card", [("core_pipeline", "cards, video, sound"), ("device_manager", "devices, files"), ("remote_input", "VNC, SPICE input"),
+              ("Sources", "blue", [("gamestream_client", "Sunshine"), ("vnc_client", "VNC"), ("spice_client", "SPICE"), ("incus_client", "Incus"), ("rdp_client", "RDP")]),
+              ("Shared parts", "card", [("core_pipeline", "cards, video, sound"), ("device_manager", "devices, files"), ("remote_input", "VNC, SPICE, RDP input"),
                                         ("input_forwarder", "CH9329 adapter"), ("moonlight_sys", "C library")]),
               ("Foundation", "card", [("pouncelot-config", "every setting"), ("pouncelot-types", "picture buffers")])]
     for i, (name, style, boxes) in enumerate(layers):

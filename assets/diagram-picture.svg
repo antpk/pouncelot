@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" role="img" aria-labelledby="t d">
 <title id="t">The path of a picture</title>
-<desc id="d">GameStream and NV12 or YUYV cards deliver separate brightness and colour, converted to RGB by a shader. VNC, SPICE, Incus and other card formats arrive as RGBA. Both wait in a slot for one picture.</desc>
+<desc id="d">GameStream and NV12 or YUYV cards deliver separate brightness and colour, converted to RGB by a shader. VNC, SPICE, Incus, RDP and other card formats arrive as RGBA. Both wait in a slot for one picture.</desc>
 <style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans",Helvetica,Arial,sans-serif;fill:#E2E8F0}
 .bg{fill:#0F172A}.panel{fill:#162032;stroke:#2B3A52}.card{fill:#1E293B;stroke:#334155}.tick{fill:#2DD4BF}.tick2{fill:#FBBF24}.tick3{fill:#38BDF8}
 .win{fill:#0B1220}.edge{fill:none;stroke:#2DD4BF;stroke-width:2}.bar{fill:#1E293B}.pill{fill:#0F172A;stroke:#FBBF24;stroke-width:1.5}
@@ -34,7 +34,7 @@
 <text x="292" y="333.0" class="sub" text-anchor="start">split apart</text>
 <rect x="40" y="409" width="240" height="58" rx="12" class="card"/>
 <rect x="40" y="421" width="5" height="34" rx="2" class="tick"/>
-<text x="58" y="434" class="h3" text-anchor="start">VNC, SPICE, Incus</text>
+<text x="58" y="434" class="h3" text-anchor="start">VNC, SPICE, Incus, RDP</text>
 <text x="58" y="454" class="sub" text-anchor="start">full colour</text>
 <path d="M280 438.0 C356.0 438.0 356.0 455 432 455" class="pic" marker-end="url(#pic)"/>
 <rect x="40" y="489" width="240" height="58" rx="12" class="slow"/>

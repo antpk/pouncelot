@@ -24,20 +24,30 @@ cp LICENSE "$folder/licenses/Pouncelot.txt"
 cp -r "$libs/share/licenses" "$folder/licenses/libraries"
 cp licenses/spice-gtk/NOTICE "$folder/licenses/spice-gtk.txt"
 cat > "$folder/README.txt" <<'TEXT'
-Pouncelot for Windows (test version)
+Pouncelot for Windows
+
+See and control your other computers in one window.
+For Windows 11. Windows 10 should work, but has not been tried.
 
 Unpack the whole folder, then start pouncelot.exe.
 
 Windows may say "Windows protected your PC", because this program is not
 signed: choose "More info", then "Run anyway".
 
-Works: VNC and GameStream (Sunshine) sources. SPICE and Incus virtual
-machines are not tested on a real Windows computer yet. For Incus, set up
-the Incus client on this computer first (incus remote add).
-Capture cards do not work on Windows yet.
+Sources: VNC, GameStream (Sunshine), SPICE, Incus and Windows Remote
+Desktop (RDP). Capture cards do not work on Windows yet.
+
+What a person has tried on Windows: VNC and GameStream pictures, and Incus
+virtual machines with sound in a Windows 11 virtual machine. Not tried:
+SPICE servers, RDP and GameStream sound.
+
+For Incus, set up the Incus client on this computer first
+(incus remote add). SPICE and RDP: connect only to machines you trust.
 
 Settings and the log (pouncelot.log) are in %LOCALAPPDATA%\Pouncelot
 To remove Pouncelot, delete this folder and that one.
+
+Help: https://github.com/antpk/pouncelot
 TEXT
 sed -i 's/$/\r/' "$folder/README.txt"
 

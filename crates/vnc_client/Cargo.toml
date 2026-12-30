@@ -1,6 +1,6 @@
 [package]
 name = "vnc_client"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "VNC driver (epic 9, story 9.2 ticket 5): one connection per driver thread, kept screen image, exposed as a VideoCaptureProvider"

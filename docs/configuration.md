@@ -26,6 +26,7 @@ cp assets/sample_config.yaml ~/.config/pouncelot/config.yaml
 | `config.yaml`, `state.yaml` | `~/.config/pouncelot/` | `%LOCALAPPDATA%\Pouncelot\` | `~/Library/Application Support/pouncelot/` |
 | `gamestream/`, `secrets.yaml` | `$XDG_CONFIG_HOME/pouncelot/` (default `~/.config/pouncelot/`) | `%LOCALAPPDATA%\Pouncelot\` | `~/Library/Application Support/pouncelot/` |
 | Cache | `$XDG_CACHE_HOME/pouncelot/` | `%LOCALAPPDATA%\Pouncelot\cache\` | `~/Library/Application Support/pouncelot/cache/` |
+| `pouncelot.log` | none, the log goes to the terminal | `%LOCALAPPDATA%\Pouncelot\` | `~/Library/Application Support/pouncelot/` |
 | Device locks | `$XDG_RUNTIME_DIR/project-x/claims` (or `/tmp/project-x-<uid>/claims`) | `%TEMP%\pouncelot\claims\` | `~/Library/Application Support/pouncelot/claims/` |
 
 On Windows and macOS, `POUNCELOT_HOME` (full path) moves all of these into one folder. It is ignored on Linux.
@@ -54,6 +55,7 @@ Common fields:
 | `enabled` | bool | `true` | `false` hides the source from `F2`, number keys and cycling while keeping its settings |
 | `kvm` | object | none | Input forwarding settings (omitted = view-only) |
 | `auto_control` | bool | `false` | **Take control when I pick this source** in the settings; see [Taking control on a pick](#taking-control-on-a-pick). Applies without a restart |
+| `audio_enabled` | bool | none (treated as `true`) | Sound on or off for this source (capture cards, SPICE, Incus and RDP; no effect on GameStream) |
 
 **Capture card (`by_id`, Linux only):**
 
@@ -66,9 +68,8 @@ Common fields:
 | `target_fps` | int | none | `1`–`240`; the rate the card is asked for (60 when not set). If set and higher than `pipeline.fps`, it lifts the frame-rate limit for this card |
 | `yuv_color_range` | enum | `full` | `full` or `limited` |
 | `yuv_color_matrix` | enum | `bt601` | `bt601` or `bt709` |
-| `brightness_offset` | float | none | Brightness correction, read from the first active source only |
-| `contrast` | float | none | Contrast correction (`0.0`–`4.0`), read from the first active source only |
-| `audio_enabled` | bool | none (treated as `true`) | Per-device sound toggle (capture cards, SPICE, Incus and RDP sources) |
+| `brightness_offset` | float | none | Brightness correction, read from the first source in the list only |
+| `contrast` | float | none | Contrast correction (`0.0`–`4.0`), read from the first source in the list only |
 | `audio_input_device` | string | none | ALSA device name (auto-detected if omitted) |
 | `controls` | object | none | Optional `brightness`, `contrast`, `saturation`, `hue` (integers) |
 
@@ -138,7 +139,7 @@ A source can be marked so that keyboard and mouse control starts by itself when 
 | `enabled` | bool | `false` | **Keyboard and mouse control** in the settings. Sources of a network kind that are added in the settings or on the welcome screen get `true`; capture cards do not |
 | `serial_port` | string | none | CH9329 serial path (CH9329 support is alpha, Linux capture cards only). Without it, `/dev/ttyUSB<number of the source, from 0>` is tried |
 | `baud_rate` | int | `9600` | `9600`, `19200`, `38400`, `57600`, `115200` |
-| `toggle_window` | float | `1.0` | `0.1`–`10.0` seconds (alias `toggle_window_sec`); used only by `triple_right_ctrl`, read from the first active source only |
+| `toggle_window` | float | `1.0` | `0.1`–`10.0` seconds (alias `toggle_window_sec`); used only by `triple_right_ctrl`, read from the first source in the list only |
 | `default_mode` | string | `"relative"` | `"relative"` or `"absolute"` |
 | `keyboard_release_delay_ms` | int | `1` | No effect any more; kept so that old files still load |
 
@@ -170,7 +171,7 @@ A source can be marked so that keyboard and mouse control starts by itself when 
 | `kvm_gesture` | enum | `hold_right_ctrl` | `hold_right_ctrl`, `hold_mouse_buttons`, `triple_right_ctrl` |
 | `kvm_hold_seconds` | float | `1.0` | `0.3`–`5.0` seconds for hold-to-control and hold `Esc`/`Q` to quit |
 | `kvm_lost_timeout_seconds` | float | `5.0` | `0.0`–`60.0` seconds to wait for a source that went missing. Control comes back only if the source returns in this time; `0` = no waiting, control goes off at once and does not come back |
-| `numeric_keys` | object | `enabled: true` | `mapping` defaults to `"0"`→`0` .. `"9"`→`9` |
+| `numeric_keys` | object | `enabled: true` | `mapping` defaults to `"0"`→`0` .. `"9"`→`9`; there is no source `0`, so that key selects nothing |
 | `cycling` | object | `enabled: true` | `next_key: "Tab"`, `prev_key: "Shift+Tab"` |
 | `edge_detection` | object | `enabled: true` | `sensitivity: 20`, `edges: [top, bottom, left, right]`, `trigger_action: "sidebar"`. Only `sensitivity` has an effect |
 | `pulse_confirmation` | object | `enabled: true` | `duration_ms: 300`, `color: "cyan"`. No effect yet |

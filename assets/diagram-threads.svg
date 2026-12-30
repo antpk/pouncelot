@@ -19,8 +19,8 @@
 <text x="66" y="177" class="sub" text-anchor="start">V4L2, read by the capture thread itself</text>
 <rect x="48" y="206" width="310" height="58" rx="12" class="card"/>
 <rect x="48" y="218" width="5" height="34" rx="2" class="tick"/>
-<text x="66" y="231" class="h3" text-anchor="start">VNC thread</text>
-<text x="66" y="251" class="sub" text-anchor="start">vnc-rs</text>
+<text x="66" y="231" class="h3" text-anchor="start">VNC or RDP thread</text>
+<text x="66" y="251" class="sub" text-anchor="start">vnc-rs or IronRDP</text>
 <rect x="48" y="280" width="310" height="58" rx="12" class="card"/>
 <rect x="48" y="292" width="5" height="34" rx="2" class="tick"/>
 <text x="66" y="305" class="h3" text-anchor="start">SPICE thread</text>
