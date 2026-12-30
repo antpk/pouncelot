@@ -140,6 +140,14 @@ Helium (`gemini-helium`), three lenses over `origin/main...HEAD`. A = adversaria
 | A12, E8-E11, E13-E15: odd YAML layouts, dead writer thread, missing fingerprint, save without lock | low, reject | each fails safe or cannot happen in everyday use (release builds abort on panic) |
 | V6: `window_event` wiring has no test | low, reject | winit events cannot be built; checked by reading |
 
+Qwen (medium), on the fixed branch including d85437c: control cannot start without a pick, nothing typed here reaches the other computer, and no part of the fix is wrong.
+
+| Finding | Verdict | Evidence and route |
+|---|---|---|
+| R1: a question status of the old source, already queued when a new pick is processed, ends the new wish | low, reject | control stays off (safe side); closing it needs a source tag on every status |
+
+After the review: 645274f, a test-only fix asked for by the planning thread. `loop_tests::the_limit_follows_the_active_source` failed once in CI on `main`: a late test thread can time two gaps of 196 ms instead of three, under the old 400 ms bound. The bound is 250 ms now; no fault in the limiter.
+
 ## Design Notes
 
 1. **Stored in `config.yaml`** as `auto_control: true` on the source, so settings page and list share one truth and renames carry it. The settings save rewrites the whole file and drops comments, so the list button does not use it: it edits only that line of the file on disk, under `config.yaml.lock`, then checks that the parsed result differs from the parsed old file in exactly this field, else writes nothing. It records the new fingerprint as "known" only if the old one was known, so an outside edit still reaches the watcher.
