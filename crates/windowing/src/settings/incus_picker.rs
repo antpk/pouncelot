@@ -46,6 +46,12 @@ pub enum PickerRow {
 
 /// The text of one row.
 pub fn vm_label(row: &PickerRow) -> String {
+    vm_label_with(row, &|index| format!("Already source {}", index + 1))
+}
+
+/// The text of one row, with the caller's wording for the suffix of a VM
+/// that is already a source. `added` receives the 0-based source index.
+pub fn vm_label_with(row: &PickerRow, added: &dyn Fn(usize) -> String) -> String {
     match row {
         PickerRow::Note { text } => text.clone(),
         PickerRow::Vm {
@@ -66,7 +72,7 @@ pub fn vm_label(row: &PickerRow) -> String {
                 VmState::Running | VmState::Other => {}
             }
             if let Some(index) = added_as {
-                label.push_str(&format!(" · Already source {}", index + 1));
+                label.push_str(&format!(" · {}", added(*index)));
             }
             label
         }
@@ -249,6 +255,28 @@ impl IncusPicker {
         self.message = None;
         self.rows.clear();
     }
+}
+
+/// A fake list for tests: one VM `app` (stopped) on the server `lab`.
+///
+/// The fake lives here so the `incus_client` types it builds stay in this
+/// allowlisted file; the welcome screen's tests hand it to
+/// [`IncusPicker::with_lister`] without naming `incus_client` themselves.
+#[cfg(test)]
+pub(crate) fn fake_listing() -> Listing {
+    let url = "https://example.invalid:8443".parse().expect("url");
+    Ok(vec![(
+        Remote {
+            name: "lab".to_string(),
+            project: "default".to_string(),
+            access: Access::Usable { url },
+        },
+        Some(Ok(vec![Vm {
+            name: "app".to_string(),
+            project: "default".to_string(),
+            state: VmState::Stopped,
+        }])),
+    )])
 }
 
 #[cfg(test)]

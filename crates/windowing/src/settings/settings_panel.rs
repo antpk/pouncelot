@@ -10,7 +10,8 @@
 //! pure pieces they need (settings-key matching, winit -> egui key mapping)
 //! live here so they can be unit-tested.
 
-use crate::incus_picker::{vm_label, IncusPicker, PickerRow};
+use crate::incus_list::{self, AddedSuffix, IncusListClick, paint_chooser_row};
+use crate::incus_picker::{IncusPicker, PickerRow};
 use egui::{Color32, CornerRadius, FontId, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use pouncelot_config::{AppConfig, FieldError, SourceKind};
 use winit::keyboard::KeyCode;
@@ -24,7 +25,7 @@ use crate::sources_list::{self, RemovedSource};
 /// Panel fill: black at ~235/255 opacity.
 const PANEL_FILL: Color32 = Color32::from_black_alpha(235);
 /// Selection / accent colour, shared with the F2/F3 list rows.
-const ACCENT: Color32 = Color32::from_rgb(0, 210, 220);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(0, 210, 220);
 /// Panel corner radius and row height at ui scale 1.
 const PANEL_CORNER_RADIUS: f32 = 12.0;
 const ROW_HEIGHT: f32 = 48.0;
@@ -1243,7 +1244,7 @@ enum AddChooserAction {
 const PRESENT_COLOR: Color32 = Color32::from_rgb(70, 200, 110);
 const ABSENT_COLOR: Color32 = Color32::from_gray(110);
 /// Height of one source row at ui scale 1.
-const SOURCE_ROW_HEIGHT: f32 = 40.0;
+pub(crate) const SOURCE_ROW_HEIGHT: f32 = 40.0;
 
 /// The address of a new network source, the same form for every kind.
 fn render_add_address(
@@ -1270,38 +1271,6 @@ fn render_add_address(
         ui.add(egui::DragValue::new(port).range(lowest_port..=65535).speed(1.0));
         ui.end_row();
     });
-}
-
-/// Draw one row of an add chooser list into its allocated rect.
-fn paint_chooser_row(
-    ui: &egui::Ui,
-    (rect, response): (egui::Rect, &egui::Response),
-    label: String,
-    (selectable, is_selected, dim): (bool, bool, bool),
-    s: f32,
-) {
-    let radius = 8.0 * s;
-    if response.hovered() && selectable {
-        ui.painter().rect_filled(rect, radius, Color32::from_white_alpha(14));
-    }
-    if is_selected {
-        ui.painter()
-            .rect_stroke(rect, radius, Stroke::new(2.0 * s, ACCENT), StrokeKind::Inside);
-    }
-    let color = if is_selected {
-        Color32::WHITE
-    } else if dim {
-        OVERLAY_TEXT_DIM
-    } else {
-        OVERLAY_TEXT
-    };
-    ui.painter().text(
-        Pos2::new(rect.left() + 16.0 * s, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(21.0 * s),
-        color,
-    );
 }
 
 // Sources section (epic 8, story "Sources list"). Kept in its own impl block
@@ -2144,64 +2113,24 @@ impl SettingsPanel {
             .as_ref()
             .is_some_and(|chooser| chooser.tab == AddChooserTab::Incus);
         if on_incus_tab {
-            if self.incus.is_loading() {
-                ui.label(
-                    egui::RichText::new("Asking the Incus servers…")
-                        .size(18.0 * s)
-                        .color(OVERLAY_TEXT_DIM),
-                );
-                // The reply arrives on a channel; repaint so it shows without input.
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-            }
-            if let Some(message) = self.incus.message() {
-                ui.label(egui::RichText::new(message).size(18.0 * s).color(OVERLAY_TEXT_DIM));
-            }
             let selected_vm = self
                 .sources
                 .adding
                 .as_ref()
                 .and_then(|chooser| chooser.selected_vm.as_ref());
-            let row_h = SOURCE_ROW_HEIGHT * s;
-            let mut vm_click = None;
-            egui::ScrollArea::vertical()
-                .id_salt("settings-add-vms")
-                .max_height(300.0 * s)
-                .show_rows(ui, row_h, self.incus.rows().len(), |ui, shown| {
-                    let row_w = ui.available_width();
-                    for row in &self.incus.rows()[shown] {
-                        let (rect, response) =
-                            ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
-                        let vm = match row {
-                            PickerRow::Vm { remote, project, instance, added_as: None, .. } => {
-                                Some((remote, project, instance))
-                            }
-                            _ => None,
-                        };
-                        let selectable = vm.is_some();
-                        let is_selected = vm.is_some_and(|(r, p, i)| {
-                            selected_vm.is_some_and(|sel| (&sel.0, &sel.1, &sel.2) == (r, p, i))
-                        });
-                        paint_chooser_row(
-                            ui,
-                            (rect, &response),
-                            vm_label(row),
-                            (selectable, is_selected, !selectable),
-                            s,
-                        );
-                        if let Some((r, p, i)) = vm.filter(|_| response.clicked()) {
-                            vm_click =
-                                Some(AddChooserAction::SelectVm(r.clone(), p.clone(), i.clone()));
-                        }
+            if let Some(click) = incus_list::show(
+                ui,
+                s,
+                &self.incus,
+                selected_vm,
+                AddedSuffix::SourceNumber,
+            ) {
+                action = Some(match click {
+                    IncusListClick::SelectVm(remote, project, instance) => {
+                        AddChooserAction::SelectVm(remote, project, instance)
                     }
+                    IncusListClick::Refresh => AddChooserAction::Refresh,
                 });
-            if vm_click.is_some() {
-                action = vm_click;
-            }
-            if ui
-                .button(egui::RichText::new("Refresh").size(18.0 * s))
-                .clicked()
-            {
-                action = Some(AddChooserAction::Refresh);
             }
         }
 

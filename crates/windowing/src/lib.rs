@@ -89,6 +89,8 @@ pub mod spice_editor;
 pub mod rdp_editor;
 #[path = "settings/certificate_check.rs"]
 pub mod certificate_check;
+#[path = "settings/incus_list.rs"]
+pub mod incus_list;
 #[path = "settings/incus_picker.rs"]
 pub mod incus_picker;
 #[path = "input/vnc_keysym.rs"]

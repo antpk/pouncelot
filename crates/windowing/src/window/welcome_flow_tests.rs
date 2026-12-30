@@ -40,6 +40,7 @@ fn welcome_save_bumps_the_modal_session() {
         kind: crate::welcome::WelcomeRemoteKind::GameStream,
         host: "192.168.1.20".to_string(),
         port: 47989,
+        incus: None,
     });
     wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
     assert!(wm.welcome.is_saving());
@@ -95,7 +96,7 @@ fn welcome_start_writes_first_config_and_requests_restart() {
     wm.set_app_config(base);
     wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
     wm.show_welcome();
-    wm.welcome.remotes.push(crate::welcome::WelcomeRemote { kind: crate::welcome::WelcomeRemoteKind::GameStream, host: "192.168.1.20".to_string(), port: 47989 });
+    wm.welcome.remotes.push(crate::welcome::WelcomeRemote { kind: crate::welcome::WelcomeRemoteKind::GameStream, host: "192.168.1.20".to_string(), port: 47989, incus: None });
     wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
     assert!(wm.welcome.is_saving());
     // Skip is ignored while the first config is being written.

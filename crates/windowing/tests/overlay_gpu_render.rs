@@ -1159,7 +1159,7 @@ fn welcome_screen_reaches_pixels() {
             name: "Elgato Cam Link 4K".to_string(),
         },
     ];
-    welcome.remotes = vec![windowing::welcome::WelcomeRemote { kind: windowing::welcome::WelcomeRemoteKind::GameStream, host: "192.168.1.20".to_string(), port: 47989 }];
+    welcome.remotes = vec![windowing::welcome::WelcomeRemote { kind: windowing::welcome::WelcomeRemoteKind::GameStream, host: "192.168.1.20".to_string(), port: 47989, incus: None }];
 
     let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
         let _ = welcome.render(ctx);
@@ -1320,6 +1320,7 @@ fn welcome_page_with_vnc() {
         kind: windowing::welcome::WelcomeRemoteKind::Vnc,
         host: "192.168.1.50".to_string(),
         port: 5900,
+        incus: None,
     }];
 
     let data = render_scene_with(&device, &queue, &overlay, None, W2, H2, &mut |ctx| {
