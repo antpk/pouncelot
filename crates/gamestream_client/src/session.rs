@@ -969,7 +969,11 @@ mod audio_config_tests {
     fn audio_callbacks_only_when_the_sound_is_wanted() {
         assert!(super::audio_callbacks(false).is_none());
         let callbacks = super::audio_callbacks(true).expect("callbacks");
+        // A missing one would be filled with a no-op, silently.
         assert!(callbacks.init.is_some());
+        assert!(callbacks.start.is_some());
+        assert!(callbacks.stop.is_some());
+        assert!(callbacks.cleanup.is_some());
         assert!(callbacks.decodeAndPlaySample.is_some());
     }
 

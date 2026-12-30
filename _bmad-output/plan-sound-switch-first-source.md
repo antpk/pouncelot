@@ -3,14 +3,14 @@ title: 'GameStream sound switch, and one rule for the first source'
 type: bugfix
 ticket: ''
 created: '2026-12-30'
-status: in-review
+status: done
 baseline_revision: '784933c978dcdefd75d843fae74808f3bad9d00a'
 route: full
 route_source: pinned
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment, qwen-review]
 review_loop_iteration: 0
 context: ['{project-root}/AGENTS.md']
 ---
@@ -70,6 +70,7 @@ context: ['{project-root}/AGENTS.md']
 ## Implementation Notes
 
 - The job message says to drive the build and report after review, so checkpoint 1 was not asked separately.
+- Checked on the final code: source-kinds script, clippy and all tests (2403 passed, 59 ignored), build without `audio`, the new tests 30 times, `check-windows`, `check-macos`. Not tried: a real Sunshine host, and whether anything is heard.
 
 ## Plan Change Log
 
@@ -101,6 +102,16 @@ Verdicts: high 0, medium 0, low 15, false 5, maybe-false 0.
 | 18 | intent | No test of a settings save with a muted GameStream source | low | reject | A save keeps the running sound value for every source kind; `audio_edits_restart` covers it |
 | 19 | intent | Tests do not watch picture or host | false | reject | Neither path is changed; a real host is out of reach here |
 | 20 | intent | `first_source` also takes the colour range | false | reject | It was read from the same first source before |
+
+### Pass 2: Qwen, on the patched branch
+
+No real bug. Verdicts: low 3.
+
+| # | Finding | Verdict | Route | Evidence |
+|---|---|---|---|---|
+| 21 | Sound tests are safe only single-threaded | low | patch | A comment says so |
+| 22 | Callback test checks two of five | low | patch | All five asserted |
+| 23 | Docs say Pouncelot drops the sound, moonlight's no-op callbacks do | low | reject | True enough for a reader: it happens inside Pouncelot |
 
 ## Design Notes
 

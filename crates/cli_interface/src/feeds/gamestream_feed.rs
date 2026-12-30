@@ -208,7 +208,8 @@ mod tests {
 
     /// The sound switch of a GameStream source. The host is the fake one on
     /// loopback: it answers the HTTP requests, the stream itself then fails
-    /// on the session's own thread, which is none of this's business.
+    /// on the session's own thread, which is none of this's business. These
+    /// start real sessions, one per process: run them single-threaded.
     mod sound {
         #[cfg(feature = "audio")]
         use std::time::Instant;
