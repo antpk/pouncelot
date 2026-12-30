@@ -151,4 +151,4 @@ No findings.
 
 B1-D were built after the first run above. Checks on the fixed branch: the `ci-local` commands (2375 passed, 0 failed, 59 ignored), `check-windows`, `check-macos`, `scripts/check-source-kinds.sh`, the build without `audio`, and the welcome and Incus tests 30 times in a row.
 
-`docs/images/welcome.png` still shows the old heading; a new picture was drawn and offered, not committed.
+`docs/images/welcome.png` was redrawn after rebasing onto the cat pictures; the `ci-local` commands passed on that combination (2393 passed, 0 failed, 59 ignored).
