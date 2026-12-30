@@ -2722,6 +2722,9 @@ impl WindowManager {
         self.update_kvm_connection_status();
         if new_rt.is_empty() {
             self.last_frame = None;
+            if let Some(ref mut overlay) = self.overlay {
+                overlay.set_picture_shown(false);
+            }
             // Task D: with no source there is no picture either.
             self.picture_live = false;
         }
@@ -3145,6 +3148,7 @@ impl WindowManager {
             }
             // A new picture arrived: the lost-picture dim is over.
             overlay.set_picture_stopped(false);
+            overlay.set_picture_shown(true);
         }
 
         // Use config-specified YUV color range — no auto-detection.

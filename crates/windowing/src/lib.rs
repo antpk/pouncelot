@@ -42,6 +42,8 @@ mod mac_gl;
 #[cfg(target_os = "macos")]
 #[path = "platform/mac_quit.rs"]
 mod mac_quit;
+#[path = "menus/cats.rs"]
+mod cats;
 #[path = "menus/overlay.rs"]
 pub mod overlay;
 #[path = "menus/network_status.rs"]

@@ -17,6 +17,7 @@ use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use log::debug;
 use pouncelot_config::KvmGesture;
 
+use crate::cats::Cat;
 use crate::frame_rate::FrameRateCounter;
 use crate::network_status::{NetworkFeedStatus, StatusTone};
 
@@ -299,6 +300,46 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
             StatusTone::NeedsUser => STATUS_ORANGE,
             StatusTone::Failed => STATUS_RED,
         },
+    }
+}
+
+/// Which cat a pill or panel shows for a status: Link while the feed is on
+/// its way to a picture, Emma when something went wrong. `None` for the
+/// states that ask the user for something, for a healthy stream, and for any
+/// driver message that carries a `request` (the centred panel speaks for
+/// itself).
+fn network_status_cat(status: &NetworkFeedStatus) -> Option<Cat> {
+    match status {
+        NetworkFeedStatus::Connecting
+        | NetworkFeedStatus::Reconnecting { .. }
+        | NetworkFeedStatus::VmStopped
+        | NetworkFeedStatus::VmPaused
+        | NetworkFeedStatus::ConsoleInUse
+        | NetworkFeedStatus::NoPicture => Some(Cat::Link),
+        NetworkFeedStatus::HostUnreachable
+        | NetworkFeedStatus::StreamFailed { .. }
+        | NetworkFeedStatus::ScreenBusy
+        | NetworkFeedStatus::ConsoleKeepsClosing
+        | NetworkFeedStatus::VmNotFound
+        | NetworkFeedStatus::IncusRefused => Some(Cat::Emma),
+        NetworkFeedStatus::Message { tone, request, .. } => {
+            if request.is_some() {
+                None
+            } else {
+                match tone {
+                    StatusTone::Waiting => Some(Cat::Link),
+                    StatusTone::Failed => Some(Cat::Emma),
+                    StatusTone::NeedsUser => None,
+                }
+            }
+        }
+        NetworkFeedStatus::NotPaired { .. }
+        | NetworkFeedStatus::PasswordNeeded
+        | NetworkFeedStatus::LoginRefused
+        | NetworkFeedStatus::PasswordLoginUnavailable { .. }
+        | NetworkFeedStatus::CertificateNotTrusted
+        | NetworkFeedStatus::EncryptionRequired
+        | NetworkFeedStatus::Streaming => None,
     }
 }
 
@@ -592,6 +633,8 @@ pub struct Overlay {
     /// and cleared by [`WindowManager::handle_frame`] when the next picture
     /// lands. No fade and no timer — the dim is a hard step.
     picture_stopped: bool,
+    /// See [`Overlay::set_picture_shown`].
+    picture_shown: bool,
     /// Transient centred notice (ticket 11): text, when it was shown and for
     /// how many milliseconds, e.g. "Opening <name>
     /// in a new window" after picking a feeds-list row's new-window button.
@@ -654,6 +697,7 @@ impl Default for Overlay {
             modal_open: false,
             capture_problem: None,
             picture_stopped: false,
+            picture_shown: false,
             notice: None,
             hold_progress: None,
             bar_pinned: false,
@@ -753,6 +797,16 @@ impl Overlay {
                 // the spinner keeps its phase across the countdown tick.
                 _ => {}
             }
+            self.state_generation += 1;
+        }
+    }
+
+    /// Whether the window shows a picture, live or frozen. While it shows
+    /// none, a status with a cat is a box in the middle; with a picture it
+    /// stays a small pill in the corner, so that nothing is covered.
+    pub fn set_picture_shown(&mut self, shown: bool) {
+        if self.picture_shown != shown {
+            self.picture_shown = shown;
             self.state_generation += 1;
         }
     }
@@ -999,6 +1053,12 @@ impl Overlay {
             self.picture_stopped = stopped;
             self.state_generation += 1;
         }
+    }
+
+    /// What [`Overlay::set_picture_shown`] was last told.
+    #[cfg(test)]
+    pub(crate) fn picture_is_shown(&self) -> bool {
+        self.picture_shown
     }
 
     /// Whether the picture on screen is dimmed as no longer live.
@@ -1268,6 +1328,13 @@ impl Overlay {
         // monitor's text is only held back when the problem is actually shown.
         let capture_problem_shown = self.capture_problem.is_some() && !self.no_sources;
         self.render_error_overlay(&p, viewport, !centre_taken && !capture_problem_shown);
+        // One place for the status at a time: the box, or the corner pill.
+        let boxed = self.boxed_status(centre_taken);
+        // The "Feed N" flash has the middle for its half second: the box
+        // comes after it, and the pill stays away meanwhile.
+        if let Some((status, cat)) = boxed.filter(|_| !self.has_feed_flash()) {
+            self.render_status_box(&p, viewport, status, cat);
+        }
         if self.no_sources && !centre_taken {
             self.render_no_sources(&p, viewport);
         } else if !centre_taken {
@@ -1295,8 +1362,10 @@ impl Overlay {
         self.render_pulse(&p, viewport);
         let hits = self.render_top_bar(&p, viewport);
         self.render_toggle_indicator(&p, viewport);
-        self.render_kvm_status_pill(&p, viewport);
-        self.render_network_status_pill(&p, viewport);
+        self.render_kvm_status_pill(&p, viewport, boxed.is_some());
+        if boxed.is_none() {
+            self.render_network_status_pill(&p, viewport);
+        }
         self.render_source_notice(&p, viewport);
         self.telemetry.render(&p);
 
@@ -1351,15 +1420,108 @@ impl Overlay {
             return;
         }
 
-        // Centred panel with the error text.
+        // Centred panel with the error text: Emma when disconnected, Link
+        // while reconnecting.
         let text = error.to_string();
         let s = ui_scale(viewport);
         let galley = layout_text(p.ctx(), &text, FontId::proportional(35.0 * s), COLOR_ERROR);
+        let cat = match error {
+            ErrorState::Disconnected => Some(Cat::Emma),
+            ErrorState::Reconnecting => Some(Cat::Link),
+            ErrorState::None => None,
+        };
+        self.paint_message_box(p, viewport, galley, COLOR_ERROR, cat, BoxExtras::default());
+    }
+
+    /// A panel in the middle of the window: the cat, if there is one and
+    /// room for it, above the spinner and text. The cat is small while a
+    /// picture is behind the panel. Without room the cat is left out and the
+    /// text stays.
+    fn paint_message_box(
+        &self,
+        p: &egui::Painter,
+        viewport: Rect,
+        galley: std::sync::Arc<egui::Galley>,
+        color: Color32,
+        cat: Option<Cat>,
+        extras: BoxExtras,
+    ) {
+        let s = ui_scale(viewport);
         let pad = 26.0 * s;
-        let center = viewport.center();
-        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
-        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
-        p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
+        let alpha = extras.alpha;
+        let spinner_side = 2.0 * (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s;
+        let spinner_room = if extras.spinner_since.is_some() { spinner_room(s) } else { 0.0 };
+        let row = Vec2::new(galley.size().x + spinner_room, galley.size().y);
+        let side = if self.picture_shown { CAT_SMALL } else { CAT_BIG } * s;
+        let gap = 12.0 * s;
+        let texture = cat.and_then(|cat| cat.texture(p.ctx())).filter(|_| {
+            side + gap + row.y + 2.0 * pad <= viewport.height() / 2.0
+                && row.x.max(side) + 2.0 * pad <= viewport.width()
+        });
+        let content = match texture {
+            Some(_) => Vec2::new(row.x.max(side), side + gap + row.y),
+            None => row,
+        };
+        let panel = Rect::from_center_size(viewport.center(), content + Vec2::splat(2.0 * pad));
+        p.rect(panel, OVERLAY_CORNER_RADIUS, with_alpha(OVERLAY_PANEL_FILL, alpha), Stroke::NONE, StrokeKind::Middle);
+        if let Some(texture) = texture {
+            let cat_center = Pos2::new(panel.center().x, panel.min.y + pad + side / 2.0);
+            p.image(
+                texture.id(),
+                Rect::from_center_size(cat_center, Vec2::splat(side)),
+                Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.0)),
+                with_alpha(Color32::WHITE, alpha),
+            );
+        }
+        let row_min = Pos2::new(panel.center().x - row.x / 2.0, panel.max.y - pad - row.y);
+        if let Some(since) = extras.spinner_since {
+            let center = row_min + Vec2::new(spinner_side / 2.0, row.y / 2.0);
+            paint_spinner(p, center, s, with_alpha(color, alpha), spinner_phase(since));
+        }
+        // A centred galley's own rect starts left of its draw position.
+        let galley_pos = row_min + Vec2::new(spinner_room, 0.0) - galley.rect.min.to_vec2();
+        p.galley(galley_pos, galley, with_alpha(color, alpha));
+    }
+
+    /// The status that gets the box in the middle, with its cat: only while
+    /// no picture is shown and nothing else owns the middle. An open panel
+    /// keeps the status in the corner, so that the box never shines through.
+    fn boxed_status(&self, centre_taken: bool) -> Option<(&NetworkFeedStatus, Cat)> {
+        if self.picture_shown
+            || centre_taken
+            || self.modal_open
+            || self.no_sources
+            || self.capture_problem.is_some()
+            || self.error_visible()
+        {
+            return None;
+        }
+        let status = self.visible_network_status()?;
+        Some((status, network_status_cat(status)?))
+    }
+
+    /// The box in the middle with the bigger cat, for a source that shows no
+    /// picture.
+    fn render_status_box(&self, p: &egui::Painter, viewport: Rect, status: &NetworkFeedStatus, cat: Cat) {
+        let now = Instant::now();
+        let alpha = pill_entrance_alpha(self.network_pill_since, now);
+        if alpha <= 0.0 {
+            return;
+        }
+        let s = ui_scale(viewport);
+        let color = network_status_color(status);
+        // Long reasons wrap, and the box stays within 85% of the window.
+        let spinner_room = if self.spinner_visible() { spinner_room(s) } else { 0.0 };
+        let wrap_width = (viewport.width() * 0.85 - 2.0 * 26.0 * s - spinner_room).max(0.0);
+        let font = FontId::proportional(35.0 * s);
+        let mut job = egui::text::LayoutJob::simple(status.display(), font, color, wrap_width);
+        job.halign = egui::Align::Center;
+        let galley = p.ctx().fonts_mut(|f| f.layout_job(job));
+        let extras = BoxExtras {
+            alpha,
+            spinner_since: self.spinner_visible().then(|| self.network_pill_since.unwrap_or(now)),
+        };
+        self.paint_message_box(p, viewport, galley, color, Some(cat), extras);
     }
 
     /// Centred panel telling the user how to add a source. Persistent (no
@@ -1396,14 +1558,9 @@ impl Overlay {
         let mut job = egui::text::LayoutJob::simple(text.to_string(), font, COLOR_ERROR, wrap_width);
         job.halign = egui::Align::Center;
         let galley = p.ctx().fonts_mut(|f| f.layout_job(job));
-        let center = viewport.center();
-        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
-        p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
-        // A centred galley's rect is centred around x = 0, so its draw position
-        // is not `center - size / 2`: the galley is already centred
-        // horizontally. Draw it at the horizontal centre, vertically centred.
-        let galley_pos = egui::pos2(center.x, center.y - galley.size().y / 2.0);
-        p.galley(galley_pos, galley, COLOR_ERROR);
+        // No cat while the source before still plays behind the line.
+        let cat = (!self.picture_shown || self.picture_stopped).then_some(Cat::Emma);
+        self.paint_message_box(p, viewport, galley, COLOR_ERROR, cat, BoxExtras::default());
     }
 
     /// The hint text for the centred password request (plan E1/E2), built
@@ -1797,7 +1954,7 @@ impl Overlay {
     /// or an "Err..." message from window.rs), so problems stay visible. Other
     /// statuses ("Connected", "See-only") are not problems — drawing them here
     /// would leave the pill on screen permanently on see-only targets.
-    fn render_kvm_status_pill(&self, p: &egui::Painter, viewport: Rect) {
+    fn render_kvm_status_pill(&self, p: &egui::Painter, viewport: Rect, status_is_boxed: bool) {
         if self.bar_visible() {
             return;
         }
@@ -1807,7 +1964,7 @@ impl Overlay {
         // Sit above the telemetry strip when it is visible, and above the
         // network status pill when it is showing (story 5.1).
         let mut bottom_offset = self.telemetry_offset(p.ctx(), viewport);
-        if let Some(net_status) = self.visible_network_status() {
+        if let Some(net_status) = self.visible_network_status().filter(|_| !status_is_boxed) {
             bottom_offset += pill_size(p.ctx(), viewport, &net_status.display(), NETWORK_PILL_TEXT_SIZE).y
                 + PILL_GAP * ui_scale(viewport);
         }
@@ -1838,6 +1995,7 @@ impl Overlay {
             self.spinner_visible(),
             entrance,
             self.network_pill_since.unwrap_or(now),
+            network_status_cat(status),
         );
     }
 
@@ -1966,6 +2124,10 @@ const PULSE_RADIUS: f32 = 13.0;
 
 /// Vertical gap between stacked bottom-left elements, at scale 1.0.
 const PILL_GAP: f32 = 6.0;
+/// The cat's side in a middle box, at UI scale 1: with no picture behind it,
+/// and with one.
+const CAT_BIG: f32 = 96.0;
+const CAT_SMALL: f32 = 48.0;
 /// Telemetry strip text size and vertical padding, at scale 1.0.
 const TELEMETRY_TEXT_SIZE: f32 = 19.0;
 const TELEMETRY_PAD_Y: f32 = 8.0;
@@ -2028,7 +2190,12 @@ fn paint_status_pill(
 /// fades in over `PILL_ENTRANCE_MS` (`entrance` 0..=1) while sliding up
 /// `PILL_SLIDE_PX` (at scale 1) into place. When `spinner` is set, the pill
 /// leaves room on the left for the activity spinner ([`paint_spinner`]),
-/// whose phase is derived from `pill_since` (one rotation per second).
+/// whose phase is derived from `pill_since` (one rotation per second). When
+/// `cat` is set and its picture loaded, the cat sits left of the spinner and
+/// text: a square of 0.75 of the pill height, inset 0.15 of the height, then
+/// 0.18 of the height before the spinner or text. The pill's height never changes
+/// (the KVM pill is stacked above it); only its width grows, and only when
+/// the wider pill still fits in the window.
 #[allow(clippy::too_many_arguments)]
 fn paint_network_pill(
     p: &egui::Painter,
@@ -2040,6 +2207,7 @@ fn paint_network_pill(
     spinner: bool,
     entrance: f32,
     pill_since: Instant,
+    cat: Option<Cat>,
 ) {
     let s = ui_scale(viewport);
     let font = FontId::proportional(text_size * s);
@@ -2050,7 +2218,16 @@ fn paint_network_pill(
     } else {
         0.0
     };
-    let size = galley.size() + pad * 2.0 + Vec2::new(spinner_room, 0.0);
+    // The cat replaces the left padding: inset + side + gap. It only grows
+    // the pill when the picture loaded AND the wider pill fits (the pill
+    // starts at the left margin, so it must not reach the right margin).
+    let height = galley.size().y + 2.0 * pad.y;
+    let cat_texture = cat.and_then(|cat| cat.texture(p.ctx()));
+    let cat_room = (0.15 + 0.75 + 0.18) * height;
+    let with_cat = cat_texture.is_some()
+        && cat_room + spinner_room + galley.size().x + pad.x <= viewport.width() - 2.0 * OVERLAY_MARGIN;
+    let left = if with_cat { cat_room } else { pad.x };
+    let size = Vec2::new(galley.size().x + left + pad.x + spinner_room, height);
     let bottom = viewport.max.y - OVERLAY_MARGIN - bottom_offset;
     // Entrance slide: start `PILL_SLIDE_PX` (scaled) below the final spot.
     let slide = (1.0 - entrance) * PILL_SLIDE_PX * s;
@@ -2059,13 +2236,48 @@ fn paint_network_pill(
         size,
     );
     p.rect(pill, size.y / 2.0, with_alpha(OVERLAY_PANEL_FILL, entrance), Stroke::NONE, StrokeKind::Middle);
-    p.galley(pill.min + pad + Vec2::new(spinner_room, 0.0), galley, with_alpha(color, entrance));
+    if let Some(texture) = cat_texture.filter(|_| with_cat) {
+        let side = 0.75 * size.y;
+        let cat_rect = Rect::from_min_size(
+            pill.min + Vec2::new(0.15 * size.y, (size.y - side) / 2.0),
+            Vec2::splat(side),
+        );
+        p.image(
+            texture.id(),
+            cat_rect,
+            Rect::from_min_size(Pos2::ZERO, Vec2::ONE),
+            with_alpha(Color32::WHITE, entrance),
+        );
+    }
+    p.galley(pill.min + Vec2::new(left + spinner_room, pad.y), galley, with_alpha(color, entrance));
     if spinner {
-        let center = Pos2::new(pill.min.x + pad.x + (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s, pill.center().y);
-        let phase = (pill_since.elapsed().as_millis() as f32 % SPINNER_PERIOD_MS as f32)
-            / SPINNER_PERIOD_MS as f32
-            * std::f32::consts::TAU;
-        paint_spinner(p, center, s, color, phase);
+        // After the cat when it is drawn, else at the left padding.
+        let center = Pos2::new(pill.min.x + left + (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s, pill.center().y);
+        paint_spinner(p, center, s, with_alpha(color, entrance), spinner_phase(pill_since));
+    }
+}
+
+/// What the spinner takes left of the text in a middle box.
+fn spinner_room(scale: f32) -> f32 {
+    2.0 * (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS + PILL_GAP) * scale
+}
+
+/// Where the spinner that started at `since` is now, in radians.
+fn spinner_phase(since: Instant) -> f32 {
+    (since.elapsed().as_millis() as f32 % SPINNER_PERIOD_MS as f32) / SPINNER_PERIOD_MS as f32 * std::f32::consts::TAU
+}
+
+/// What a message box has beside its cat and text.
+struct BoxExtras {
+    /// Entrance fade, 0..=1.
+    alpha: f32,
+    /// When the spinner left of the text started; `None` draws none.
+    spinner_since: Option<Instant>,
+}
+
+impl Default for BoxExtras {
+    fn default() -> Self {
+        Self { alpha: 1.0, spinner_since: None }
     }
 }
 
@@ -2356,7 +2568,11 @@ mod tests {
             .expect("problem line drawn");
         let cx = drawn.1.x + drawn.2.x / 2.0;
         let cy = drawn.1.y + drawn.2.y / 2.0;
-        assert!((cx - 960.0).abs() < 2.0 && (cy - 540.0).abs() < 2.0, "({cx}, {cy})");
+        // The cat (96 + 12 = 108 scaled px at s = 1) sits above the text, and
+        // the cat + gap + text block is centred, so the text centre is
+        // (cat_side + cat_gap) / 2 below the viewport centre.
+        let expected_cy = 540.0 + (96.0 + 12.0) / 2.0;
+        assert!((cx - 960.0).abs() < 2.0 && (cy - expected_cy).abs() < 2.0, "({cx}, {cy})");
         // Setting the same value again does not bump the generation.
         let generation = overlay.state_generation;
         overlay.set_capture_problem(Some(problem.clone()));
@@ -2987,6 +3203,7 @@ mod tests {
         overlay.set_show_frame_rate(true, now);
         overlay.record_frames(60);
         overlay.tick_frame_rate(now + Duration::from_secs(1));
+        overlay.set_picture_shown(true); // the pills: a picture is behind
         let status = NetworkFeedStatus::Reconnecting { attempt: 2, retry_in_secs: 2 };
         let net_text = status.display();
         overlay.set_network_status(Some(status));
@@ -3303,6 +3520,7 @@ mod tests {
     #[test]
     fn kvm_and_network_pills_stack_without_overlap() {
         let mut overlay = Overlay::default();
+        overlay.set_picture_shown(true); // the pills: a picture is behind
         overlay.set_kvm_connection_status("Disconnected".to_string());
         overlay.set_network_status(Some(NetworkFeedStatus::HostUnreachable));
         let texts = rendered_texts(&overlay);
@@ -3871,3 +4089,7 @@ mod tests {
         assert!(source_notice_text(&overlay).is_none(), "does not come back after control");
     }
 }
+
+#[cfg(test)]
+#[path = "cat_overlay_tests.rs"]
+mod cat_tests;

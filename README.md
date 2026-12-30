@@ -153,7 +153,7 @@ These steps are for Linux. [Building and developing](docs/building.md) covers na
 | **Woodsy** | **Link** | **Emma** |
 | Says hello, and pounces from one machine to the next. Always dressed for work. | Makes the connection. Will sit on the cable until it works. | Turns up when something goes wrong. Was nowhere near it. |
 
-All three are real cats. Woodsy is already in the app; Link and Emma are waiting for their turn.
+All three are real cats, and all three are in the app.
 
 ## How it was built
 
