@@ -6677,6 +6677,68 @@ fn a_password_request_cancels_the_wish() {
     repick_starts_control(&mut wm, now);
 }
 
+// ---- Review fixes: what else ends a wish ----
+
+#[test]
+fn every_question_that_needs_the_user_cancels_the_wish() {
+    let questions = [
+        NetworkFeedStatus::NotPaired { host: "h".to_string() },
+        NetworkFeedStatus::LoginRefused,
+        NetworkFeedStatus::PasswordLoginUnavailable { apple: false },
+        NetworkFeedStatus::CertificateNotTrusted,
+        NetworkFeedStatus::EncryptionRequired,
+        NetworkFeedStatus::Message {
+            text: "t".to_string(),
+            tone: crate::network_status::StatusTone::Waiting,
+            request: Some("do this".to_string()),
+        },
+    ];
+    for status in questions {
+        let (mut wm, _sink, _now) = armed_with_picture(1);
+        wm.set_network_status(Some(status.clone()));
+        assert!(wm.auto_wish.is_none(), "{status:?} must cancel");
+    }
+    // A state the capture thread gets past by itself keeps the wish.
+    let (mut wm, _sink, _now) = armed_with_picture(1);
+    wm.set_network_status(Some(NetworkFeedStatus::Connecting));
+    assert!(wm.auto_wish.is_some());
+}
+
+#[test]
+fn a_capture_problem_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.set_capture_problem(Some("no such device".to_string()));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a card that comes back later is not a pick");
+    assert!(wm.auto_wish.is_none());
+}
+
+#[test]
+fn a_plain_switch_to_the_source_on_screen_ends_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.switch_feed(wm.active_feed + 1);
+    wm.poll_auto_control(now);
+    assert!(wm.auto_wish.is_none() && !wm.kvm_active());
+}
+
+#[test]
+fn a_config_change_from_outside_ends_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    let mut saved = wm.running_config.clone();
+    saved.devices[1].auto_control = false;
+    wm.apply_saved_config(&saved);
+    wm.poll_auto_control(now);
+    assert!(wm.auto_wish.is_none() && !wm.kvm_active());
+}
+
+#[test]
+fn a_rejected_restart_of_the_source_on_screen_ends_the_wish() {
+    let (mut wm, _sink, _now) = armed_with_picture(1);
+    let (seq, epoch, active) = (wm.switch_seq, wm.capture_epoch, wm.active_feed);
+    wm.on_switch_rejected(active, seq, epoch);
+    assert!(wm.auto_wish.is_none());
+}
+
 // ============================================================
 // Task F: the auto-control toggle is saved to config.yaml by one
 // writer thread; the event loop never does the disk I/O.
@@ -7074,7 +7136,14 @@ fn focus_loss_between_press_and_release_leaves_no_button_held() {
     let outside = point_outside(wm.list_menu.panel_rect().unwrap());
     // Focus loss mid-click ends every held state, the swallow flag aside:
     // the used-up press's release is still swallowed when it arrives.
-    wm.set_focused(false);
+    wm.hold_gesture.on_mouse_button(
+        winit::event::MouseButton::Right,
+        true,
+        None,
+        true,
+        Instant::now(),
+    );
+    assert!(wm.hold_gesture.right_button_down(), "the setup holds a button");
     assert!(wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(outside)));
     wm.set_focused(false);
     assert!(!wm.hold_gesture.right_button_down(), "no button held");

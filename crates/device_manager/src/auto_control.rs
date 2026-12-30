@@ -89,7 +89,10 @@ pub fn set_auto_control(
 
     let edited = edit_auto_control(&text, source_name, on)?;
     if edited == text {
-        // Already in the wanted state: write nothing.
+        // Already in the wanted state: write nothing. But a value written in
+        // a form the editor does not find (a quoted key, say) must not be
+        // reported as saved.
+        verify_edit(&text, &edited, source_name, on)?;
         return Ok(AutoControlSaved {
             before: before.clone(),
             after: before,
@@ -405,6 +408,37 @@ window:
 
         let cfg = load_config(path.to_str().expect("utf8")).expect("load");
         assert!(cfg.devices[1].auto_control);
+    }
+
+    #[test]
+    fn turning_off_a_value_written_another_way_fails_instead_of_doing_nothing() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for line in ["\"auto_control\": true", "auto_control : true"] {
+            let text = format!("devices:\n  - name: \"A\"\n    by_id: \"/dev/v4l/by-id/a\"\n    {line}\n");
+            let path = write(dir.path(), "config.yaml", &text);
+            assert!(set_auto_control(&path, "A", false).is_err(), "{line}");
+            assert_eq!(read(&path), text, "the file is left alone");
+        }
+    }
+
+    #[test]
+    fn handles_the_key_on_the_dash_line_and_a_bare_dash() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = write(
+            dir.path(),
+            "config.yaml",
+            "devices:\n  - auto_control: false # keep\n    name: \"A\"\n    by_id: \"/dev/v4l/by-id/a\"\n",
+        );
+        set_auto_control(&path, "A", true).expect("dash line");
+        assert!(read(&path).contains("  - auto_control: true # keep\n"));
+
+        let path = write(
+            dir.path(),
+            "config.yaml",
+            "devices:\n  -\n    name: \"A\"\n    by_id: \"/dev/v4l/by-id/a\"\n",
+        );
+        set_auto_control(&path, "A", true).expect("bare dash");
+        assert!(read(&path).ends_with("\n    auto_control: true\n"));
     }
 
     #[test]

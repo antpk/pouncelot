@@ -1349,6 +1349,9 @@ pub(crate) fn spawn_capture_thread(
                         let mut chosen: Option<usize> = None;
                         if let Some((epoch, devices, active)) = apply {
                             chose = true;
+                            // A new list: a switch still waiting named an
+                            // index of the old one.
+                            pending_switch = None;
                             current_epoch = epoch;
                             app_config.devices = devices;
                             app_overrides.retain(|name, _| app_config.devices.iter().any(|d| &d.name == name));
@@ -1455,6 +1458,10 @@ pub(crate) fn spawn_capture_thread(
                             #[cfg(feature = "audio")]
                             &audio_pipeline,
                         );
+                        // The switch that asked for this source failed: its
+                        // number must not land on a source that comes back
+                        // by itself later (T12b).
+                        pending_switch = None;
                         need_start = true;
                         continue 'run;
                     }
@@ -2516,6 +2523,35 @@ mod tests {
         let result = handle.join();
         assert!(result.is_ok(), "Capture thread should exit cleanly on shutdown");
 
+        env::remove_var("POUNCELOT_MOCK");
+    }
+
+    /// The number of a switch also lands on the frames when the switch comes
+    /// right after a new source list (plan T12b task C).
+    #[test]
+    fn test_switch_number_survives_an_apply_beside_it() {
+        env::set_var("POUNCELOT_MOCK", "1");
+
+        let devices = vec![
+            device_manager::ConfigDevice::with_defaults("Mock A", "/dev/v4l/by-id/mock-a"),
+            device_manager::ConfigDevice::with_defaults("Mock B", "/dev/v4l/by-id/mock-b"),
+        ];
+        let (handle, cmd_tx, frame_rx, shutdown) = spawn_mock_capture_thread(devices.clone(), 0);
+
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::ApplySources {
+                epoch: 1,
+                devices,
+                active: Some(0),
+            })
+            .unwrap();
+        cmd_tx
+            .send(windowing::live_apply::CaptureCommand::Switch { feed: 1, seq: 15 })
+            .unwrap();
+        recv_until_switch_seq(&frame_rx, 15);
+
+        shutdown.store(true, Ordering::Relaxed);
+        assert!(handle.join().is_ok());
         env::remove_var("POUNCELOT_MOCK");
     }
 

@@ -632,6 +632,9 @@ impl WindowManager {
     /// reason.
     pub fn apply_saved_config(&mut self, saved: &pouncelot_config::AppConfig) -> crate::live_apply::ApplyReport {
         use crate::live_apply::LiveChange;
+        // A config change ends a pending auto-control wish (T12b): it may
+        // have switched the setting off.
+        self.cancel_auto_wish();
         let plan = crate::live_apply::plan(&self.running_config, saved);
         let merged = crate::live_apply::merge_live(&self.running_config, saved);
         let mut input_applied = false;
@@ -2380,9 +2383,10 @@ impl WindowManager {
         // cannot tell whether the source is connected itself) answers
         // `source_connected`. The existing code below is kept as it is.
         self.network_streaming = status.as_ref().map(|s| *s == NetworkFeedStatus::Streaming);
-        // Task D2: a host asking for a password cancels the wish at once —
-        // control must not start after the password is typed.
-        if status == Some(NetworkFeedStatus::PasswordNeeded) {
+        // Task D2: a source that asks the user for something (a password,
+        // pairing, a certificate, a setting) cancels the wish at once —
+        // control must not start after the question is answered.
+        if status.as_ref().is_some_and(auto_control::needs_the_user) {
             self.cancel_auto_wish();
         }
         // E09-REQ-13 (story 9.3): a VNC or SPICE feed reporting Streaming
@@ -2430,6 +2434,11 @@ impl WindowManager {
     /// video area; `None` clears it. Stored on the overlay only — no I/O on
     /// the event-loop path.
     pub fn set_capture_problem(&mut self, problem: Option<String>) {
+        // A source that failed may come back by itself (a card plugged in
+        // again): that is no pick, so the wish ends here (T12b).
+        if problem.is_some() {
+            self.cancel_auto_wish();
+        }
         if let Some(ref mut overlay) = self.overlay {
             overlay.set_capture_problem(problem);
         }
@@ -2854,6 +2863,9 @@ impl WindowManager {
     pub fn switch_feed(&mut self, feed: usize) {
         // `feed` is a user-facing feed number (1-based). Convert to device index (0-based).
         let device_index = if feed >= 1 && feed <= self.device_count { feed - 1 } else { return };
+        // A plain switch (cycling, stdin) is not a pick and ends a pending
+        // one; `pick_feed` arms its own wish after this call (T12b).
+        self.cancel_auto_wish();
         if device_index != self.active_feed {
             self.change_feed_state(device_index);
             // Flash feed ID in overlay (display as 1-based number) — only for
@@ -3017,6 +3029,8 @@ impl WindowManager {
             );
             return false;
         }
+        // The latest switch failed: nothing was picked that could be shown.
+        self.cancel_auto_wish();
         if active >= self.device_count || active == self.active_feed {
             debug!(
                 "Switch rejected, but the window is already on feed {} (device index {})",

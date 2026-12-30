@@ -1,5 +1,6 @@
 use super::{BarPress, WindowCommand, WindowManager};
 use crate::kvm_gesture::KvmState;
+use crate::network_status::NetworkFeedStatus;
 use log::{debug, warn};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,21 @@ pub(crate) struct AutoWish {
     /// Whether the picked source is a local device, captured at arm time so
     /// the poll does not rebuild the source list (and allocate) every tick.
     pub(crate) local_device: bool,
+}
+
+/// Whether a source's status asks the user to do something before it can
+/// connect. Such a question ends the auto-control wish.
+pub(crate) fn needs_the_user(status: &NetworkFeedStatus) -> bool {
+    matches!(
+        status,
+        NetworkFeedStatus::NotPaired { .. }
+            | NetworkFeedStatus::LoginRefused
+            | NetworkFeedStatus::PasswordLoginUnavailable { .. }
+            | NetworkFeedStatus::PasswordNeeded
+            | NetworkFeedStatus::CertificateNotTrusted
+            | NetworkFeedStatus::EncryptionRequired
+            | NetworkFeedStatus::Message { request: Some(_), .. }
+    )
 }
 
 /// Whether a key event cancels the auto-control wish (task D2): a real key
