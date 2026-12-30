@@ -85,7 +85,7 @@ While control (KVM) is active, keys go to the remote machine instead of Pouncelo
 
 | Control | Action |
 |---|---|
-| Hold `Right Ctrl` (default) | Start/stop controlling the active source (`input.kvm_gesture`: `hold_right_ctrl`, `hold_mouse_buttons`, or `triple_right_ctrl`). Hold time is `input.kvm_hold_seconds` (default `1.0` s). |
+| Hold `Right Ctrl` (default) | Start/stop controlling the active source (`input.kvm_gesture`: `hold_right_ctrl`, `hold_mouse_buttons`, or `triple_right_ctrl`). Hold time is `input.kvm_hold_seconds` (default `1.0` s). Right Ctrl counts only when no other key is already held. |
 | Hold `Esc` or `Q`, then let go | Quit after the countdown (`input.kvm_hold_seconds`). A tap only shows the hint — or leaves full screen (`Esc`). |
 | `F` | Toggle full screen (`input.fullscreen_key`). Double-clicking an empty part of the top bar also toggles it. |
 | `F2` | Toggle the feeds list (also lets you open a source in a new window). A click outside the list closes it. |
