@@ -3,7 +3,7 @@
 
 ## Pouncelot
 
-Pouncelot (called Project X until December 2026): watch and control computers from Linux, Windows and macOS. Capture cards (V4L2, Linux only), VNC, GameStream, SPICE and Incus sources → FFmpeg decode → wgpu render in a decorationless winit window with an egui overlay. Keyboard and mouse go back through the network source or a CH9329 serial HID bridge (`input_forwarder`). Rust 2021 Cargo workspace; toolchain pinned by the `Dockerfile` image, no `rust-toolchain.toml`. Planning is BMad Method v7 in `_bmad-output/`. The workspace crates are in `crates/`.
+Pouncelot (called Project X until December 2026): watch and control computers from Linux, Windows and macOS. Capture cards (V4L2, Linux only), VNC, GameStream, SPICE, Incus and RDP sources → FFmpeg decode where a source needs it → wgpu render in a decorationless winit window with an egui overlay. Keyboard and mouse go back through the network source or a CH9329 serial HID bridge (`input_forwarder`). Rust 2021 Cargo workspace; toolchain pinned by the `Dockerfile` image, no `rust-toolchain.toml`. Planning is BMad Method v7 in `_bmad-output/`. The workspace crates are in `crates/`.
 
 ## Policy
 

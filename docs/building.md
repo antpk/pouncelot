@@ -15,11 +15,11 @@ make submodules
 | Target | What you need |
 |---|---|
 | **Linux (container)** | Podman. The `Dockerfile` uses Ubuntu 22.04 with Rust 1.101 and builds FFmpeg 9.1, `dav1d` 1.6.0 and `spice-gtk` 0.43 from source. |
-| **Linux (native)** | Rust (`rustup`), **system FFmpeg 9.x** (`libavcodec.so.63`), plus the C/system dev libraries listed in the `Dockerfile` (GLib, GStreamer, `spice-gtk`, Wayland/X11, ALSA, udev, OpenSSL, etc.). Native builds write to `target/host/`. |
+| **Linux (native)** | Rust (`rustup`), `cmake`, `clang`, `pkg-config`, **system FFmpeg 9.x** (`libavcodec.so.63`), plus the C/system dev libraries listed in the `Dockerfile` (GLib, GStreamer, `spice-gtk`, Wayland/X11, ALSA, udev, OpenSSL, etc.). Native builds write to `target/host/`. |
 | **Windows from Linux** | `git`, `curl`, `tar`, `pkg-config`, `clang`, `lld`, `llvm`, `cmake`, `nasm`, `perl`, `python3`, `zstd`, and `rustup target add x86_64-pc-windows-gnullvm`. First run downloads about 250 MB of MSYS2 libraries into `~/.cache/pouncelot-dev/windows-libs` (override with `WINDOWS_LIBS_DIR`). |
 | **macOS (on a Mac)** | Apple's command line tools and Rust (`rustup`). `scripts/build-macos-app.sh` builds static C libraries (FFmpeg without AV1, GLib, SPICE) inside `~/pouncelot-dev` (override with `POUNCELOT_DEV`). |
 | **macOS check from Linux** | `rustup target add x86_64-apple-darwin aarch64-apple-darwin`. Only checks the four crates without C libraries (`pouncelot-config`, `remote_input`, `input_forwarder`, `device_manager`). |
-| **AppImage packaging** | `wget` and `7z` for `scripts/install-appimage-tools.sh`, which downloads `linuxdeploy` and `appimagetool` into `tools/`. Also `make`, `cargo`, `python3` and `objdump` (binutils) on the computer itself. |
+| **AppImage packaging** | `wget` and `7z` for `scripts/install-appimage-tools.sh`, which downloads `linuxdeploy` and `appimagetool` into `tools/`. Also `make`, `cargo`, `python3`, `objdump` (binutils) and Podman with the image of `make build` on the computer itself. |
 
 ## Makefile Targets
 
@@ -31,7 +31,7 @@ make submodules
 | `make test` | Runs all tests in the container (single-threaded, with Xvfb) |
 | `make test-windowing` | Runs only the `windowing` crate tests in the container (with Xvfb) |
 | `make dev-test ARGS="name"` | Runs tests in the container with `--device /dev/video0` |
-| `make ci-local` | Runs `cargo clippy --locked --all-targets --all-features` and all tests in the container (same target as GitHub CI) |
+| `make ci-local` | Runs `scripts/check-source-kinds.sh`, then `cargo clippy --locked --all-targets --all-features` and all tests in the container (same target as GitHub CI) |
 | `make native-check` | Runs `cargo check --all` on the host (`target/host/`) |
 | `make native-test` | Runs `cargo test --all -- --test-threads=1` on the host (`target/host/`) |
 | `make native-build` | Runs `cargo build --all` on the host (`target/host/`) |
@@ -65,14 +65,14 @@ make ci-local           # Same clippy + test run as GitHub CI
 Native Linux builds use `make native-check`, `make native-test`, `make native-build` and `make native-release` (output in `target/host/`). Tests must run single-threaded because windowing state is shared.
 
 Helper scripts for other systems over SSH:
-- `scripts/test-windows.sh user@host` — builds Windows tests on Linux, copies them over SSH and runs them.
+- `scripts/test-windows.sh user@host` — builds Windows tests on Linux, copies them over SSH and runs them (also needs `jq` and `ssh`).
 - `scripts/test-macos.sh user@host` — copies the tree to a Mac (`~/pouncelot-dev/src`), builds and runs all tests there.
 
 ### Cargo Features
 
 | Feature | Default | Description |
 |---|---|---|
-| `audio` | yes | Enables `cpal` audio capture/playback (`core_pipeline`, `gamestream_client`, `cli_interface`) |
+| `audio` | yes | Sound: `cpal` capture and playback, and Opus decoding for GameStream (`core_pipeline`, `gamestream_client`, `cli_interface`) |
 | `benchmark` | yes | Enables the `--benchmark` CLI flag |
 | `ci-test` | no | Hardware-dependent V4L2 tests in `core_pipeline` |
 
