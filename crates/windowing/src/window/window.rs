@@ -783,6 +783,12 @@ impl WindowManager {
         *self.config_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
     }
 
+    /// The program version, shown in the Advanced section of the settings
+    /// panel. The panel holds it, so closing and reopening keeps it.
+    pub fn set_version(&mut self, version: String) {
+        self.settings_panel.set_version(version);
+    }
+
     /// Fingerprint of the config file as this window last saw it (startup
     /// load, own save, or applied external change).
     fn current_snapshot(&self) -> Option<device_manager::ConfigFingerprint> {

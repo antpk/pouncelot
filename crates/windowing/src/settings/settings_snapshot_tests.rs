@@ -220,6 +220,20 @@ fn auto_control_switch() {
     picture_with(&gpu, "auto-control-narrow", &narrow, &mut panel);
 }
 
+/// The Advanced page with the program version set: the version is the last
+/// row of the grid, drawn wide and in a narrow window.
+#[test]
+fn advanced_version() {
+    let Some(gpu) = gpu() else { return };
+    let mut panel = opened_abc();
+    panel.select_section(Section::Advanced);
+    panel.set_config_path(Some(std::path::PathBuf::from("/tmp/pouncelot/config.yaml")));
+    panel.set_version("0.0.0-test".to_string());
+    picture(&gpu, "advanced-version", &mut panel);
+    let narrow = Shot { size: [768, 1024], ..Default::default() };
+    picture_with(&gpu, "advanced-version-narrow", &narrow, &mut panel);
+}
+
 /// Answers a save with what it was told, or never.
 #[derive(Debug)]
 struct Answer(fn() -> Result<(), SecretError>);

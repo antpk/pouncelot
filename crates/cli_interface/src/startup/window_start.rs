@@ -120,6 +120,8 @@ pub(crate) fn create(config: &AppConfig, seed: SettingsSeed, choice: &FeedChoice
     // Seed for the in-app settings panel's working copy.
     wm.set_app_config(seed.full_config);
     wm.set_config_path(seed.config_path, Some(seed.config_snapshot));
+    // The Advanced settings page names the version this copy runs.
+    wm.set_version(env!("CARGO_PKG_VERSION").to_string());
     if seed.first_run {
         wm.show_welcome();
     }

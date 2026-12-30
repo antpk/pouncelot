@@ -144,7 +144,15 @@ fn main() {
     appimage_env::apply();
 
     log_setup::start();
-    info!("Pouncelot — GPU-Accelerated Frame Pipeline");
+    // The first line names the version and the system, in plain ASCII: a long
+    // dash once showed up broken in the Windows log.
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    info!("Pouncelot {} ({})", env!("CARGO_PKG_VERSION"), os);
 
     let args: Vec<String> = std::env::args().collect();
 
