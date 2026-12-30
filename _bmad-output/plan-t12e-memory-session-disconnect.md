@@ -3,12 +3,12 @@ title: 'T12e: memory, handles and processor after a Windows session disconnect'
 type: bugfix
 ticket: ''
 created: '2026-12-30'
-status: built
+status: done
 baseline_revision: '6ee7099'
 route: full
 route_source: auto
 risk: 'medium'
-review: none
+review: thorough
 review_source: pinned
 lenses_ran: [adversarial, edge-case-hunter, verification-gap]
 review_loop_iteration: 0
@@ -71,6 +71,22 @@ This fits C1 and C7 better than C2, C3 and C5. It does not prove them. In the wg
 
 **Wanted by the owner:** closing works at once; coming back leaves no old drawing work.
 
+## After the fix (2026-12-30, in the same VM, test builds with temporary logging, not committed)
+
+The owner closed RDP, connected again and closed the window by hand.
+
+| State | Memory, handles | Processor | Skipped at the limit |
+|---|---|---|---|
+| connected, source on | 324 MB, 804 | busy drawing the picture | 0 |
+| connected, source off | 315 MB, about 760 | 0.2 s in 12 s (before: about 2.8 s a second) | 0 |
+| disconnected, source off, over 5 min | 315 MB, 722-755, level | almost none | 0 |
+| second copy that redraws without pause, disconnected, about 100 s | 309 MB, 692-701, level | about 3.5 cores | 100, each with 2 unfinished |
+| before the fix, disconnected, source off, 75 s | 917 MB, 19,735, growing | | |
+
+The window said the virtual machine is stopped. It closed right away; the log shows the shutdown complete in the same second.
+
+**Limit of the proof for (a):** with (b) the normal copy drew almost nothing, so its level numbers prove (b), not the limit. The limit was seen to act only in the second copy, and there the pressure was much lower than before the fix: about 1 skipped draw a second, against 16 more unfinished drawings a second then. That copy was also started after RDP was already closed. The case of fast unfinished growth with the limit in place was not reproduced. The sampling of the first copy stopped at 10:21, before the window was closed.
+
 ## Code Map
 
 - `crates/windowing/src/window/window.rs` -- `render()` (upload, acquire, egui input, submit, present); `about_to_wait` asks for a redraw again every 15 ms while `frame_dirty` (`present_owed`)
@@ -93,7 +109,7 @@ Approved by the hub thread, which gave the order; each is its own commit.
 
 ## Design Notes
 
-Limit 2: one being drawn and one queued, matching `desired_maximum_frame_latency: 1`; a renderer that keeps up never reaches it, so no delay is added. The completion callbacks run during `device.poll`, on the window thread. A skipped draw is retried by the existing `present_owed` path.
+Limit 2: one being drawn and one queued, matching `desired_maximum_frame_latency: 1`; a renderer that keeps up never reaches it, so no delay is added. The completion callbacks run during `Instance::poll_all`, on the window thread. A skipped draw is retried by the existing `present_owed` path.
 
 ## Verification
 
@@ -144,7 +160,7 @@ Verification run for (b)+(c): `make native-check` clean (only the pre-existing `
 
 Status: built
 
-Tasks (b) and (c) of T12e implemented on top of task (a) (commit `252008d`), left uncommitted per the dispatch order ("Commit nothing, stash nothing, push nothing").
+Tasks (b) and (c) of T12e implemented on top of task (a) (commit `252008d`).
 
 **Summary of implemented change:** (b) the window no longer feeds egui the same `PointerMoved` on every draw — a new `PointerForward` type forwards the pointer position only when it changed (in points), forgets it for a new egui context or when a queued button/far-away move took egui's pointer elsewhere; this stops the endless redraw loop proved in the measurement. (c) the Incus opener logs one `log::info!` line when it starts waiting and each time the waiting reason changes, naming the VM and the reason in plain words, nothing else.
 
