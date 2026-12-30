@@ -81,6 +81,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection. **Done; tried by the owner on 2026-12-29** (6.3) |
 | T14 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
 | T15 | `feat/start-vm` | "Start VM" button (owner, 2026-12-30), after 0.2.0 | When an Incus VM is stopped, a button beside "VM is stopped" starts it, only on a click and never by itself; no stop button; if the Incus account may not start VMs, Pouncelot says so. It is the first time Pouncelot changes something on a server, so it has its own tests |
+| T15b | not started | "Resume VM" button (owner, 2026-12-30), after T15 | When an Incus VM is paused, a button beside "VM is paused" resumes it, only on a click and never by itself; one request per click; if it does not work, a clear message says why. Only for "VM is paused". The rules of T15 hold |
 
 **0.2.0 was released on 2026-12-30.** T15 is the first change after it.
 
