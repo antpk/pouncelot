@@ -103,9 +103,18 @@ fn network_states() {
 #[test]
 fn cat_pages() {
     let Some(gpu) = gpu() else { return };
-    let states: [(&str, fn(&mut Overlay)); 4] = [
+    let states: [(&str, fn(&mut Overlay)); 6] = [
         ("connecting", |o| o.set_network_status(Some(Status::Connecting))),
         ("hostunreachable", |o| o.set_network_status(Some(Status::HostUnreachable))),
+        // With the last picture behind, the message stays in the corner.
+        ("connecting-over-picture", |o| {
+            o.set_picture_shown(true);
+            o.set_network_status(Some(Status::Connecting));
+        }),
+        ("hostunreachable-over-picture", |o| {
+            o.set_picture_shown(true);
+            o.set_network_status(Some(Status::HostUnreachable));
+        }),
         ("error-disconnected", |o| o.set_error_state(ErrorState::Disconnected)),
         ("capture-problem", |o| {
             o.set_capture_problem(Some(
@@ -117,7 +126,7 @@ fn cat_pages() {
         for (size, suffix) in [([1280u32, 720], "wide"), ([640, 720], "narrow")] {
             let mut overlay = overlay();
             set(&mut overlay);
-            // Past the pill's fading in (a no-op for the other two states).
+            // Past the pill's fading in (a no-op for the last two states).
             overlay.backdate_network_animations(Duration::from_secs(10));
             let shot = Shot { size, ..Default::default() };
             let whole =

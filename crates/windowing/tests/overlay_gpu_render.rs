@@ -426,6 +426,7 @@ fn not_live_network_feed_dims_the_picture() {
     let live_px = centre(&render_scene(&device, &queue, &live, None, W2, H2));
 
     let mut switching = Overlay::default();
+    switching.set_picture_shown(true); // the last picture stays behind the pill
     switching.set_network_status(Some(NetworkFeedStatus::Connecting));
     // The dim fades in over 250 ms; render the settled fade so the centre
     // pixel is measured at full dim (and the spinner has completed its
@@ -469,6 +470,7 @@ fn lost_capture_card_dims_the_picture() {
     let live_px = edge(&render_scene(&device, &queue, &live, None, W2, H2));
 
     let mut stopped = Overlay::default();
+    stopped.set_picture_shown(true); // the card's last picture, frozen
     stopped.set_picture_stopped(true);
     stopped.set_capture_problem(Some("Cam Link 4K is not connected — plug it in, then choose it again".to_string()));
     let data = render_scene(&device, &queue, &stopped, None, W2, H2);
@@ -1214,6 +1216,7 @@ fn settings_panel_over_a_failed_feed() {
     overlay.set_feed("Gaming PC (VNC)", Some("HEVC"));
     overlay.update_osd_info("Gaming PC (VNC)", 1920, 1080, true);
     overlay.set_bar_pinned(true);
+    overlay.set_modal_open(true); // as the window says while the panel is up
     overlay.set_network_status(Some(NetworkFeedStatus::StreamFailed {
         reason: "the host's screen size is not supported".to_string(),
     }));

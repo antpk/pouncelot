@@ -4770,6 +4770,20 @@ fn picture_stopped_is_cleared_by_the_next_picture() {
     );
 }
 
+/// The status box in the middle is only for a window without a picture; a
+/// lost one stays on screen, dimmed.
+#[test]
+fn the_overlay_learns_that_a_picture_is_shown() {
+    let mut wm = wm_with_devices(1);
+    wm.overlay = Some(crate::overlay::Overlay::default());
+    let shown = |wm: &WindowManager| wm.overlay.as_ref().expect("overlay").picture_is_shown();
+    assert!(!shown(&wm), "nothing has arrived yet");
+    wm.handle_frame(crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new(), switch_seq: 0 });
+    assert!(shown(&wm));
+    wm.picture_stopped();
+    assert!(shown(&wm), "the last picture stays on screen");
+}
+
 // --- dragging the window by the bar ---
 
 const EMPTY: egui::Pos2 = egui::pos2(300.0, 30.0);

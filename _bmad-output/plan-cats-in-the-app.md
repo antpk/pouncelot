@@ -27,6 +27,8 @@ context: ['AGENTS.md', '_bmad-output/plan-t12e-memory-session-disconnect.md']
 
 **Always:** A cat stays inside the message's box and never covers picture area outside it. No cat on a page with a live picture. Left out when there is no room. Still pictures, no extra redraws. A picture that cannot be read leaves the message without a cat and writes one log line. Textures survive a new egui context. Pictures are built into the program. UI scale 1 to 2. No he or she for the cats. The owner sees pictures before a merge.
 
+**Owner's change of 2026-12-30, after the first pictures:** while there is no picture to watch, "Connecting…" and connection errors are a box in the middle with a bigger cat. While the last picture is still shown, the message stays small in the corner. Only one of the two shows at a time, without jumping on retry or on the first picture. The box blocks no click, bar, menu or panel. The spinner stays with "Connecting…". Small windows lose the cat first, never the text.
+
 **Never:** Animation, a new heavy package, a cat on a state that asks the user for something, a change to the welcome page's look, a change to CH9329 code.
 
 ## I/O & Edge-Case Matrix
@@ -37,8 +39,13 @@ context: ['AGENTS.md', '_bmad-output/plan-t12e-memory-session-disconnect.md']
 | Failed | HostUnreachable, StreamFailed, ScreenBusy, ConsoleKeepsClosing, VmNotFound, IncusRefused, Message Failed, ErrorState::Disconnected, capture problem | Emma |
 | Asks the user | NotPaired, PasswordNeeded, LoginRefused, PasswordLoginUnavailable, CertificateNotTrusted, EncryptionRequired, Message NeedsUser, no sources | no cat |
 | Old source still plays | capture problem with a live picture | no cat |
+| No picture yet, or gone | a status with a cat | box in the middle, cat 96 × UI scale |
+| A picture is shown | a status with a cat | corner pill with its small cat |
+| Settings or welcome open | a status with a cat | corner pill |
+| Something else in the middle | countdown, notice, capture problem, error panel, no sources | corner pill |
+| Picture behind a middle panel | lost card | cat 48 × UI scale |
 | Narrow window | pill with cat wider than the window | no cat, pill as before |
-| Short window | centred panel with cat higher than half the window | no cat, panel as before |
+| Short window | centred panel with cat higher than half the window | no cat, the text stays |
 | Broken picture | PNG cannot be decoded | message without cat, one `warn!` |
 
 </frozen-after-approval>
@@ -58,12 +65,13 @@ All paths are under `crates/windowing/`.
 
 **Execution:**
 - [x] `assets/cat-link.png`, `assets/cat-emma.png` -- 192 px, made once with `rsvg-convert`.
-- [ ] `src/menus/cats.rs` (declare in `lib.rs`), `src/window/welcome.rs` -- one shared helper: decode embedded PNG, texture made once per egui context (kept in the context's own data), failure logged once.
-- [ ] `src/menus/overlay.rs` -- Link/Emma in the network pill, left of spinner and text; pill height unchanged.
-- [ ] `src/menus/overlay.rs` -- cat above the text inside the error and capture-problem panels.
-- [ ] `tests/overlay_states_render.rs` -- pages with a cat, wide and narrow.
-- [ ] `src/menus/overlay.rs`, `src/window/window.rs` -- overlay learns whether the picture is live; no cat on the capture-problem panel then.
-- [ ] `src/menus/overlay.rs` tests -- matrix rows; a page with a cat settles (no repaint asked, no texture sent again).
+- [x] `src/menus/cats.rs` (declare in `lib.rs`), `src/window/welcome.rs` -- one shared helper: decode embedded PNG, texture made once per egui context (kept in the context's own data), failure logged once.
+- [x] `src/menus/overlay.rs` -- Link/Emma in the network pill, left of spinner and text; pill height unchanged.
+- [x] `src/menus/overlay.rs` -- cat above the text inside the error and capture-problem panels.
+- [x] `tests/overlay_states_render.rs` -- pages with a cat, wide and narrow.
+- [x] `src/menus/overlay.rs`, `src/window/window.rs` -- overlay learns whether the picture is live; no cat on the capture-problem panel then.
+- [x] `src/menus/overlay.rs` tests -- matrix rows; a page with a cat settles (no repaint asked, no texture sent again).
+- [x] `src/menus/overlay.rs`, `src/window/window.rs` -- the box in the middle while there is no picture (owner's change).
 - [x] `README.md` -- replace the "waiting for their turn" sentence.
 
 **Acceptance Criteria:**
@@ -74,11 +82,15 @@ All paths are under `crates/windowing/`.
 
 ## Plan Change Log
 
+- 2026-12-30: the owner saw the first pictures and chose bigger cats: a box in the middle while there is no picture. Frozen block amended with their words. KEEP: the state-to-cat table, the one texture helper, the pill with its unchanged height.
+
 ## Review Triage Log
 
 ## Design Notes
 
-A cat inside the box meets "never outside the box" without knowing what is behind. In the pill its side is 0.75 of the pill height, so nothing stacked above moves. In a centred panel it sits above the text (side 96 × UI scale), so line breaks stay as they are.
+A cat inside the message's own box never covers more than the message does. In the pill its side is 0.75 of the pill height, so nothing stacked above moves. In a middle panel it sits above the text, so line breaks stay as they are. "A picture is shown" means the window holds a frame: it stays through reconnects and failures, so the message does not jump between the two places.
+
+The error panel, the capture-problem line and the status box share `paint_message_box`.
 
 ## Verification
 
