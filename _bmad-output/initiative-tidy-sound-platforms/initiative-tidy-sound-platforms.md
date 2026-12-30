@@ -80,10 +80,10 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T12e | `fix/memory-session-disconnect` | 6.10 | On Windows, a disconnected session does not make memory grow; Pouncelot closes at once; an unchanged window is not drawn again and again. **Done 2026-12-30** (6.10) |
 | T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection. **Done; tried by the owner on 2026-12-29** (6.3) |
 | T14 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
-| T15 | `feat/start-vm` | "Start VM" button (owner, 2026-12-30), after 0.2.0 | When an Incus VM is stopped, a button beside "VM is stopped" starts it, only on a click and never by itself; no stop button; if the Incus account may not start VMs, Pouncelot says so. It is the first time Pouncelot changes something on a server, so it has its own tests |
-| T15b | not started | "Resume VM" button (owner, 2026-12-30), after T15 | When an Incus VM is paused, a button beside "VM is paused" resumes it, only on a click and never by itself; one request per click; if it does not work, a clear message says why. Only for "VM is paused". The rules of T15 hold |
+| T15 | `feat/start-vm` | "Start VM" button (owner, 2026-12-30), after 0.2.0 | When an Incus VM is stopped, a button beside "VM is stopped" starts it, only on a click and never by itself; no stop button; if the Incus account may not start VMs, Pouncelot says so. It is the first time Pouncelot changes something on a server, so it has its own tests. **Done; merged 2026-12-30 and tried by the owner on a Linux and a Windows 11 virtual machine** (`plan-t15-start-vm.md`) |
+| T15b | `feat/resume-vm` | "Resume VM" button (owner, 2026-12-30), after T15 | When an Incus VM is paused, a button beside "VM is paused" resumes it, only on a click and never by itself; one request per click; if it does not work, a clear message says why. Only for "VM is paused". The rules of T15 hold |
 
-**0.2.0 was released on 2026-12-30.** T15 is the first change after it.
+**0.2.0 was released on 2026-12-30.** T15 is the first change after it, merged the same day.
 
 No thread yet: 6.4 (last, needs a card on a real PC); 3.9.
 
