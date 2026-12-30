@@ -326,12 +326,12 @@ mod tests {
     #[test]
     fn test_wants_version() {
         let s = |v: &str| vec![v.to_string()];
-        assert!(wants_version(&s("pouncelot")) == false);
+        assert!(!wants_version(&s("pouncelot")));
         assert!(wants_version(&["pouncelot".into(), "--version".into()]));
         assert!(wants_version(&["pouncelot".into(), "-V".into()]));
         // Flags that merely contain "version" or start with "-V" must not trigger it.
-        assert!(wants_version(&s("--versionx")) == false);
-        assert!(wants_version(&s("-Vx")) == false);
+        assert!(!wants_version(&s("--versionx")));
+        assert!(!wants_version(&s("-Vx")));
         // The printed text is built from the package version, never a fixed number.
         assert_eq!(version_line(), format!("pouncelot {}", env!("CARGO_PKG_VERSION")));
     }
