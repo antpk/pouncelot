@@ -3,14 +3,14 @@ title: 'Welcome screen offers Incus virtual machines'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: in-progress
+status: in-review
 baseline_revision: '1ac5e34'
 route: full
 route_source: auto
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap]
 review_loop_iteration: 0
 followup_review_recommended: false
 context: []
@@ -62,12 +62,12 @@ context: []
 **Execution:**
 - [x] A1 `settings/incus_list.rs` (new), `settings_panel.rs`, `lib.rs` -- move the VM list drawing (loading line, message, rows, Refresh, `paint_chooser_row`) into one function used by the panel; no visible change.
 - [x] A2 `welcome.rs`, `welcome_flow.rs` -- model: `Incus` kind, `WelcomeRemote.incus: Option<SpiceIncusConfig>`, picker field, poll and redraw, add/remove with re-marking, `build_config` via `new_incus_source`, port memory; unit tests.
-- [ ] B1 `welcome.rs` -- draw the Incus kind with the shared list and an Add button; heading "Remote machines".
-- [ ] B2 `welcome.rs` -- frame fits small windows: size limited to the viewport, body scrolls, rows and footer wrap.
-- [ ] C1 `welcome_incus_tests.rs` (new) -- text size and words for filled, empty, error, loading; small window.
-- [ ] C2 `settings_panel.rs` tests -- welcome and settings write the same device (ids aside).
-- [ ] C3 `settings_snapshot_tests.rs` -- welcome pictures: Incus filled, empty, error, small window.
-- [ ] D `README.md`, `docs/configuration.md` -- name Incus on the welcome screen; new `welcome.png` offered.
+- [x] B1 `welcome.rs` -- draw the Incus kind with the shared list and an Add button; heading "Remote machines".
+- [x] B2 `welcome.rs` -- frame fits small windows: size limited to the viewport, body scrolls, rows and footer wrap.
+- [x] C1 `welcome_incus_tests.rs` (new) -- text size and words for filled, empty, error, loading; small window.
+- [x] C2 `settings_panel.rs` tests -- welcome and settings write the same device (ids aside).
+- [x] C3 `settings_snapshot_tests.rs` -- welcome pictures: Incus filled, empty, error, small window.
+- [x] D `README.md`, `docs/configuration.md` -- name Incus on the welcome screen; new `welcome.png` offered.
 
 **Acceptance Criteria:**
 - WHEN the welcome screen opens and Incus was not chosen, the system shall not call the lister.
@@ -108,6 +108,30 @@ Model rows are covered and ran green: choose Incus asks the list once (`choosing
 ## Plan Change Log
 
 ## Review Triage Log
+
+### Pass 1 (Gemini Helium: blind-hunter, edge-case-hunter, verification-gap)
+
+Verdicts: high 0, medium 0, low 13, false 4, maybe-false 0.
+
+| # | Lens | Finding | Verdict | Route | Evidence / action |
+|---|------|---------|---------|-------|-------------------|
+| 1 | blind, edge | Reopening with Incus chosen shows an empty list | false | reject | `show_welcome` is called only at start-up, never after a close |
+| 2 | blind, edge | One scroll id for settings and welcome | false | reject | the id is derived from the parent `Ui`, which differs |
+| 3 | blind | Module comment says the welcome screen comes "later" | low | patch | comment corrected |
+| 4 | blind | Long VM names are not elided | low | reject | the row painter is unchanged; the scroll area clips it |
+| 5 | blind | Highlighted VM kept across Refresh | false | reject | Add is enabled only while that VM is listed and not added, as in the settings |
+| 6 | blind | `WelcomeRemote` allows kind and `incus` to disagree | low | reject | the two add functions are the only writers |
+| 7 | blind | `poll` returns only the Incus arrival | low | reject | documented; one caller |
+| 8 | blind, edge | Very low window inverts the body rect | low | patch | `footer_h.min(size.y)` |
+| 9 | blind | Nested scroll areas | low | reject | the small-window test scrolls to the list |
+| 10 | blind | Refresh enabled while loading | low | reject | as in the settings; a second request does nothing |
+| 11 | blind | Small-window test passes without the list in view | low | patch | asserts the VM row |
+| 12 | edge | Blank remote or instance name would be dropped on save | low | reject | Incus does not allow blank names; needs a guard |
+| 13 | gap | Late reply after closing untested | low | patch | test added |
+| 14 | gap | Redraw when the list arrives untested | low | patch | test added |
+| 15 | gap | Refresh button untested | low | patch | test added |
+| 16 | gap, blind | Project name in the added row untested | low | patch | test added |
+| 17 | gap | Settings wording "Already source N" untested when drawn | low | patch | test added |
 
 ## Design Notes
 

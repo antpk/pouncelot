@@ -1,5 +1,5 @@
-//! The Incus VM list of the add chooser (settings panel and, later, the
-//! welcome screen), drawn from one [`IncusPicker`] without touching it.
+//! The Incus VM list of the settings' add chooser and of the welcome screen,
+//! drawn from an [`IncusPicker`] without touching it.
 //!
 //! [`show`] draws the loading line, the message, the rows and the Refresh
 //! button and reports what was clicked; the caller decides what a click

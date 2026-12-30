@@ -535,7 +535,8 @@ impl WelcomeScreen {
                         );
                         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                         // Body on top, footer pinned to the bottom edge.
-                        let footer_h = if size.x < NARROW_FOOTER_W { 96.0 } else { 64.0 };
+                        let footer_h: f32 = if size.x < NARROW_FOOTER_W { 96.0 } else { 64.0 };
+                        let footer_h = footer_h.min(size.y);
                         let body_rect = egui::Rect::from_min_max(
                             rect.min,
                             egui::pos2(rect.max.x, rect.max.y - footer_h),

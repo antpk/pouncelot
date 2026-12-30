@@ -7,6 +7,7 @@ use crate::incus_picker::{
     fake_listing_unreachable,
 };
 use crate::settings_sections::MIN_TEXT_SIZE;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,10 @@ impl Page {
 
     fn click(&mut self, text: &str) {
         let pos = self.find(text).unwrap_or_else(|| panic!("no {text:?}")).center();
+        self.click_at(pos);
+    }
+
+    fn click_at(&mut self, pos: egui::Pos2) {
         let button = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -212,5 +217,68 @@ fn a_small_window_keeps_the_buttons_and_scrolls_to_the_list() {
             },
         ]);
     }
-    assert!(page.find(ROW).is_some() || page.find("Add").is_some(), "{:?}", page.texts());
+    assert!(page.find(ROW).is_some(), "{:?}", page.texts());
+}
+
+#[test]
+fn refresh_asks_the_servers_again() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let mut page = Page::listed(IncusPicker::with_lister(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        fake_listing()
+    })));
+    // The first "Refresh" on the page belongs to the capture cards.
+    let pos = page
+        .texts()
+        .into_iter()
+        .filter(|(t, _, _)| t == "Refresh")
+        .map(|(_, rect, _)| rect.center())
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("the list's Refresh");
+    page.click_at(pos);
+    let end = Instant::now() + Duration::from_secs(5);
+    while calls.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < end, "Refresh did not ask again");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_list_that_arrives_after_closing_is_dropped() {
+    let (release, gate) = mpsc::channel::<()>();
+    let (done, finished) = mpsc::channel::<()>();
+    let gate = Mutex::new((gate, done));
+    let picker = IncusPicker::with_lister(Arc::new(move || {
+        if let Ok(gate) = gate.lock() {
+            let _ = gate.0.recv_timeout(Duration::from_secs(10));
+            let _ = gate.1.send(());
+        }
+        fake_listing()
+    }));
+    let mut page = Page::new(picker, Vec2::new(1920.0, 1080.0));
+    page.screen.set_remote_kind(WelcomeRemoteKind::Incus);
+    page.screen.close();
+    release.send(()).expect("release");
+    finished.recv_timeout(Duration::from_secs(5)).expect("the worker");
+    // The reply is sent just after the lister returns.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!page.screen.poll());
+    assert!(page.screen.incus_picker.rows().is_empty());
+    assert!(!page.screen.incus_picker.is_loading());
+}
+
+#[test]
+fn the_row_of_a_vm_names_a_project_that_is_not_the_default() {
+    let remote = WelcomeRemote {
+        kind: WelcomeRemoteKind::Incus,
+        host: "app".to_string(),
+        port: 0,
+        incus: Some(pouncelot_config::SpiceIncusConfig {
+            remote: "lab".to_string(),
+            project: "staging".to_string(),
+            instance: "app".to_string(),
+        }),
+    };
+    assert_eq!(remote_row_text(&remote), "Incus VM app (staging) on lab");
 }

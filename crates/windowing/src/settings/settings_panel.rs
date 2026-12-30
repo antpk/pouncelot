@@ -3310,6 +3310,18 @@ mod tests {
         assert_eq!(first_run, settings);
     }
 
+    /// The settings count the sources, unlike the welcome screen.
+    #[test]
+    fn chooser_says_which_source_an_added_vm_is() {
+        let mut panel = opened_abc();
+        incus_tab(&mut panel);
+        let copy = crate::source_editor::new_incus_source("lab", "default", "app", &[]);
+        panel.working.devices.push(copy.expect("source"));
+        panel.incus.mark_added(&panel.working.devices);
+        let texts = painted(&mut panel);
+        assert!(texts.iter().any(|(t, _)| t.ends_with("Already source 4")), "{texts:?}");
+    }
+
     #[test]
     fn chooser_makes_no_copy_of_an_added_vm() {
         let mut panel = opened_abc();
