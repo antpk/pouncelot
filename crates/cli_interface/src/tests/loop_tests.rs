@@ -17,6 +17,7 @@ use pouncelot_types::PoolBuffer;
 use device_manager::{AppConfig, ConfigDevice};
 use pouncelot_config::{GameStreamConfig, VncConfig};
 use windowing::live_apply::CaptureCommand;
+use windowing::VmAction;
 use windowing::NetworkFeedStatus::{
     self, Connecting, LoginRefused, NotPaired, PasswordNeeded, Reconnecting, ScreenBusy, Streaming,
     VmStopped,
@@ -216,8 +217,8 @@ impl SourceDriver for Fake {
         self.call("password");
     }
 
-    fn start_vm(&mut self, vm: &str) {
-        self.call(&format!("start {vm}"));
+    fn change_vm(&mut self, vm: &str, action: VmAction) {
+        self.call(&format!("change {action:?} {vm}"));
     }
 
     fn stop(&mut self) {
@@ -372,26 +373,26 @@ fn save_password(running: &TestLoop) {
     running.commands.send(command).expect("the loop runs");
 }
 
-/// A "Start VM" click goes to the running source, once, and after a switch
+/// A "Start VM" or "Resume VM" click goes to the running source, once, and after a switch
 /// to the new one, which decides by the VM's name.
 #[test]
-fn a_start_goes_once_to_the_current_source() {
+fn a_vm_click_goes_once_to_the_current_source() {
     let running = start(vec![desk(), game()], |_| {});
     wait_shown(&running, &[Connecting]);
     settle();
-    let ask = |vm: &str| {
-        let command = CaptureCommand::StartVm { vm: vm.to_string() };
+    let ask = |vm: &str, action: VmAction| {
+        let command = CaptureCommand::ChangeVm { vm: vm.to_string(), action };
         running.commands.send(command).expect("the loop runs");
     };
-    assert!(script().calls.iter().all(|call| !call.contains(" start ")));
-    ask("r/p/vm");
-    wait_calls(&running, "desk start r/p/vm", 1);
+    assert!(script().calls.iter().all(|call| !call.contains(" change ")));
+    ask("r/p/vm", VmAction::Start);
+    wait_calls(&running, "desk change Start r/p/vm", 1);
     // Sent right behind the switch: the two keep their order.
     switch(&running, 1);
-    ask("r/p/late");
-    wait_calls(&running, "game start r/p/late", 1);
+    ask("r/p/late", VmAction::Resume);
+    wait_calls(&running, "game change Resume r/p/late", 1);
     settle();
-    assert_eq!(script().calls.iter().filter(|call| call.contains(" start ")).count(), 2);
+    assert_eq!(script().calls.iter().filter(|call| call.contains(" change ")).count(), 2);
     running.stop();
 }
 

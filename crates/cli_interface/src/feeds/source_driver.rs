@@ -21,7 +21,7 @@ use device_manager::AppConfig;
 use pouncelot_config::ConfigDevice;
 use remote_input::{InputRegistry, InputSlot};
 use std::sync::Arc;
-use windowing::NetworkFeedStatus;
+use windowing::{NetworkFeedStatus, VmAction};
 
 use crate::driver_feed::DriverFeedAction;
 
@@ -129,9 +129,10 @@ pub(crate) trait SourceDriver {
     /// session may be failing with the old one right now.
     fn password_saved(&mut self) {}
 
-    /// The user asked to start the VM "remote/project/instance". Only a
-    /// session that waits for that very VM to be started does anything.
-    fn start_vm(&mut self, _vm: &str) {}
+    /// The user asked to start or resume the VM "remote/project/instance".
+    /// Only a session that offers that action for that very VM does
+    /// anything.
+    fn change_vm(&mut self, _vm: &str, _action: VmAction) {}
 
     /// Ends the session before another source is opened. Only needed where
     /// two sessions cannot exist side by side.

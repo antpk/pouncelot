@@ -65,13 +65,14 @@ pub enum NetworkFeedStatus {
     NoPicture,
     /// The VM is stopped. The capture thread asks again.
     VmStopped,
-    /// The VM is stopped and can be started from here: the overlay shows
-    /// the "Start VM" button. `vm` is "remote/project/instance", so that a
-    /// click starts the machine the message is about and no other.
-    /// `problem` says why the last start did not work.
-    VmStartable { vm: String, problem: Option<StartProblem> },
-    /// A start the user asked for is running.
-    VmStarting,
+    /// The VM is stopped or paused and can be started or resumed from here:
+    /// the overlay shows the button for `action`. `vm` is
+    /// "remote/project/instance", so that a click acts on the machine the
+    /// message is about and no other. `problem` says why the last try of
+    /// this action did not work.
+    VmActionable { vm: String, action: VmAction, problem: Option<ActionProblem> },
+    /// A start or resume the user asked for is running.
+    VmActing(VmAction),
     /// The VM is paused. The capture thread asks again.
     VmPaused,
     /// Another viewer holds the console. The capture thread asks again.
@@ -101,10 +102,29 @@ pub enum NetworkFeedStatus {
     },
 }
 
-/// Why a start of a VM the user asked for did not work.
+/// What the button beside a VM's status does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmAction {
+    /// Start a stopped VM.
+    Start,
+    /// Let a paused VM go on.
+    Resume,
+}
+
+impl VmAction {
+    /// The text on the button.
+    pub(crate) fn button_label(self) -> &'static str {
+        match self {
+            Self::Start => "Start VM",
+            Self::Resume => "Resume VM",
+        }
+    }
+}
+
+/// Why a start or resume of a VM the user asked for did not work.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StartProblem {
-    /// This login may not start VMs.
+pub enum ActionProblem {
+    /// This login may not start or resume VMs.
     NotAllowed,
     /// The server has no such VM.
     NotFound,
@@ -112,23 +132,27 @@ pub enum StartProblem {
     Failed(String),
     /// The server gave no answer.
     ServerGone,
-    /// The start was not over within the time limit.
+    /// It was not over within the time limit.
     TimedOut,
 }
 
-impl StartProblem {
+impl ActionProblem {
     /// Whether trying again can help, so that the button comes back.
     pub fn may_try_again(&self) -> bool {
         !matches!(self, Self::NotAllowed | Self::NotFound)
     }
 
-    fn display(&self) -> String {
+    fn display(&self, action: VmAction) -> String {
+        let (verb, doing, done) = match action {
+            VmAction::Start => ("start", "starting", "started"),
+            VmAction::Resume => ("resume", "resuming", "resumed"),
+        };
         match self {
-            Self::NotAllowed => "This Incus login may not start VMs".to_string(),
-            Self::NotFound => "Could not start: VM not found".to_string(),
-            Self::Failed(reason) => format!("Could not start the VM: {reason}"),
-            Self::ServerGone => "The server did not answer while the VM was starting".to_string(),
-            Self::TimedOut => "The VM has not started yet".to_string(),
+            Self::NotAllowed => format!("This Incus login may not {verb} VMs"),
+            Self::NotFound => format!("Could not {verb}: VM not found"),
+            Self::Failed(reason) => format!("Could not {verb} the VM: {reason}"),
+            Self::ServerGone => format!("The server did not answer while the VM was {doing}"),
+            Self::TimedOut => format!("The VM has not {done} yet"),
         }
     }
 }
@@ -148,12 +172,13 @@ pub enum StatusTone {
 }
 
 impl NetworkFeedStatus {
-    /// The VM a "Start VM" button would start, when one is offered.
-    pub fn startable_vm(&self) -> Option<&str> {
+    /// The VM and the action of the button, when one is offered.
+    pub fn offered_action(&self) -> Option<(&str, VmAction)> {
         match self {
-            Self::VmStartable { vm, problem } => {
-                problem.as_ref().is_none_or(StartProblem::may_try_again).then_some(vm.as_str())
-            }
+            Self::VmActionable { vm, action, problem } => problem
+                .as_ref()
+                .is_none_or(ActionProblem::may_try_again)
+                .then_some((vm.as_str(), *action)),
             _ => None,
         }
     }
@@ -187,12 +212,17 @@ impl NetworkFeedStatus {
                 "Connection keeps closing — another viewer may be using this screen".to_string()
             }
             Self::NoPicture => "Connected — the machine is not showing a picture".to_string(),
-            Self::VmStopped | Self::VmStartable { problem: None, .. } => {
+            Self::VmStopped
+            | Self::VmActionable { action: VmAction::Start, problem: None, .. } => {
                 "VM is stopped".to_string()
             }
-            Self::VmStartable { problem: Some(problem), .. } => problem.display(),
-            Self::VmStarting => "Starting…".to_string(),
-            Self::VmPaused => "VM is paused".to_string(),
+            Self::VmPaused
+            | Self::VmActionable { action: VmAction::Resume, problem: None, .. } => {
+                "VM is paused".to_string()
+            }
+            Self::VmActionable { action, problem: Some(problem), .. } => problem.display(*action),
+            Self::VmActing(VmAction::Start) => "Starting…".to_string(),
+            Self::VmActing(VmAction::Resume) => "Resuming…".to_string(),
             Self::ConsoleInUse => "Console is in use by another viewer".to_string(),
             Self::ConsoleKeepsClosing => "Console keeps closing".to_string(),
             Self::VmNotFound => "VM not found".to_string(),
@@ -295,24 +325,38 @@ mod tests {
 
 
     #[test]
-    fn the_start_states_say_what_happened_and_what_can_be_done() {
-        let offered = |problem| NetworkFeedStatus::VmStartable {
+    fn start_and_resume_say_their_own_words() {
+        use VmAction::{Resume, Start};
+        assert_eq!(Start.button_label(), "Start VM");
+        assert_eq!(Resume.button_label(), "Resume VM");
+        let offered = |action, problem| NetworkFeedStatus::VmActionable {
             vm: "r/p/vm".to_string(),
+            action,
             problem,
         };
-        assert_eq!(offered(None).display(), NetworkFeedStatus::VmStopped.display());
-        assert_eq!(NetworkFeedStatus::VmStarting.display(), "Starting…");
-        assert_eq!(NetworkFeedStatus::VmStarting.startable_vm(), None);
-        for (problem, text, again) in [
-            (StartProblem::NotAllowed, "This Incus login may not start VMs", false),
-            (StartProblem::NotFound, "Could not start: VM not found", false),
-            (StartProblem::Failed("no memory".to_string()), "Could not start the VM: no memory", true),
-            (StartProblem::ServerGone, "The server did not answer while the VM was starting", true),
-            (StartProblem::TimedOut, "The VM has not started yet", true),
+        assert_eq!(offered(Start, None).display(), "VM is stopped");
+        assert_eq!(offered(Resume, None).display(), "VM is paused");
+        assert_eq!(offered(Resume, None).offered_action(), Some(("r/p/vm", Resume)));
+        for (action, text) in [(Start, "Starting…"), (Resume, "Resuming…")] {
+            assert_eq!(NetworkFeedStatus::VmActing(action).display(), text);
+            assert_eq!(NetworkFeedStatus::VmActing(action).offered_action(), None);
+        }
+        let failed = || ActionProblem::Failed("no memory".to_string());
+        for (action, problem, text, again) in [
+            (Start, ActionProblem::NotAllowed, "This Incus login may not start VMs", false),
+            (Start, ActionProblem::NotFound, "Could not start: VM not found", false),
+            (Start, failed(), "Could not start the VM: no memory", true),
+            (Start, ActionProblem::ServerGone, "The server did not answer while the VM was starting", true),
+            (Start, ActionProblem::TimedOut, "The VM has not started yet", true),
+            (Resume, ActionProblem::NotAllowed, "This Incus login may not resume VMs", false),
+            (Resume, ActionProblem::NotFound, "Could not resume: VM not found", false),
+            (Resume, failed(), "Could not resume the VM: no memory", true),
+            (Resume, ActionProblem::ServerGone, "The server did not answer while the VM was resuming", true),
+            (Resume, ActionProblem::TimedOut, "The VM has not resumed yet", true),
         ] {
-            let status = offered(Some(problem));
+            let status = offered(action, Some(problem));
             assert_eq!(status.display(), text);
-            assert_eq!(status.startable_vm(), again.then_some("r/p/vm"), "{text}");
+            assert_eq!(status.offered_action(), again.then_some(("r/p/vm", action)), "{text}");
         }
     }
 }

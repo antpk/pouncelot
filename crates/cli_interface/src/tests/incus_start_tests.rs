@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use core_pipeline::CaptureOutcome;
 use remote_input::InputRegistry;
-use windowing::NetworkFeedStatus;
+use windowing::{NetworkFeedStatus, VmAction};
 
 use crate::driver_feed::DriverFeedAction;
 use crate::source_driver::OpenContext;
@@ -63,7 +63,8 @@ fn a_stopped_vm_is_waited_for_and_asked_about_again() {
     let mut settled = false;
     let deadline = Instant::now() + DEADLINE;
     while console_requests(&fake) < 2
-        || shown.as_ref().and_then(NetworkFeedStatus::startable_vm) != Some("fake/default/vm1")
+        || shown.as_ref().and_then(NetworkFeedStatus::offered_action)
+            != Some(("fake/default/vm1", VmAction::Start))
     {
         assert!(matches!(
             core_pipeline::capture_and_split_planes(&mut feed.capture),
@@ -251,11 +252,11 @@ fn a_stopped_vm_is_started_by_one_ask() {
     let fake = FakeIncus::start();
     fake.set_vms(vec![vm("vm1", 102), vm("vm2", 102)]);
     let mut feed = start(&fake);
-    let offered = wait_status(&mut feed, |status| status.startable_vm().is_some());
-    assert_eq!(offered.startable_vm(), Some("fake/default/vm1"));
+    let offered = wait_status(&mut feed, |status| status.offered_action().is_some());
+    assert_eq!(offered.offered_action(), Some(("fake/default/vm1", VmAction::Start)));
     assert!(fake.puts().is_empty(), "started unasked");
-    feed.driver.start_vm("fake/default/vm2");
-    feed.driver.start_vm("fake/default/vm1");
+    feed.driver.change_vm("fake/default/vm2", VmAction::Start);
+    feed.driver.change_vm("fake/default/vm1", VmAction::Start);
     let asked = console_requests(&fake);
     let began = Instant::now();
     while console_requests(&fake) == asked {
@@ -275,14 +276,14 @@ fn a_login_that_may_not_start_says_so_and_offers_nothing() {
     fake.set_vms(vec![vm("vm1", 102)]);
     fake.set_start(fake_incus::StartMode::Refuse(403, "Certificate is restricted".into()));
     let mut feed = start(&fake);
-    wait_status(&mut feed, |status| status.startable_vm().is_some());
-    feed.driver.start_vm("fake/default/vm1");
+    wait_status(&mut feed, |status| status.offered_action().is_some());
+    feed.driver.change_vm("fake/default/vm1", VmAction::Start);
     let said = wait_status(&mut feed, |status| {
-        matches!(status, NetworkFeedStatus::VmStartable { problem: Some(_), .. })
+        matches!(status, NetworkFeedStatus::VmActionable { problem: Some(_), .. })
     });
     assert_eq!(said.display(), "This Incus login may not start VMs");
-    assert_eq!(said.startable_vm(), None);
-    feed.driver.start_vm("fake/default/vm1");
+    assert_eq!(said.offered_action(), None);
+    feed.driver.change_vm("fake/default/vm1", VmAction::Start);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(fake.puts().len(), 1);
 }
@@ -295,8 +296,8 @@ fn a_source_that_is_left_takes_no_answer_with_it() {
     fake.set_vms(vec![vm("vm1", 102)]);
     fake.set_start(fake_incus::StartMode::Pending);
     let mut feed = start(&fake);
-    wait_status(&mut feed, |status| status.startable_vm().is_some());
-    feed.driver.start_vm("fake/default/vm1");
+    wait_status(&mut feed, |status| status.offered_action().is_some());
+    feed.driver.change_vm("fake/default/vm1", VmAction::Start);
     let began = Instant::now();
     while fake.puts().is_empty() {
         assert!(began.elapsed() < DEADLINE, "never sent");
@@ -305,4 +306,81 @@ fn a_source_that_is_left_takes_no_answer_with_it() {
     let left = Instant::now();
     drop(feed);
     assert!(left.elapsed() < Duration::from_millis(500), "the capture thread would wait");
+}
+
+#[test]
+fn a_paused_vm_is_resumed_by_one_ask() {
+    let fake = FakeIncus::start();
+    fake.set_vms(vec![vm("vm1", 110), vm("vm2", 110)]);
+    let mut feed = start(&fake);
+    let offered = wait_status(&mut feed, |status| status.offered_action().is_some());
+    assert_eq!(offered.offered_action(), Some(("fake/default/vm1", VmAction::Resume)));
+    assert_eq!(offered.display(), "VM is paused");
+    assert!(fake.puts().is_empty(), "resumed unasked");
+    // Another VM, and the button that is not there.
+    feed.driver.change_vm("fake/default/vm2", VmAction::Resume);
+    feed.driver.change_vm("fake/default/vm1", VmAction::Start);
+    let asked = console_requests(&fake);
+    feed.driver.change_vm("fake/default/vm1", VmAction::Resume);
+    feed.driver.change_vm("fake/default/vm1", VmAction::Resume);
+    let began = Instant::now();
+    while fake.puts().is_empty() || console_requests(&fake) == asked {
+        let _ = core_pipeline::capture_and_split_planes(&mut feed.capture);
+        assert!(began.elapsed() < DEADLINE, "the console was not asked for");
+        std::thread::sleep(POLL);
+    }
+    assert_eq!(
+        fake.puts(),
+        [("/1.0/instances/vm1/state?project=default".to_string(), r#"{"action":"unfreeze"}"#.to_string())]
+    );
+}
+
+/// The VM changed elsewhere and the source has not seen it yet: the click
+/// sends nothing and the new state shows.
+#[test]
+fn a_click_on_an_outdated_button_sends_nothing() {
+    for (before, action, now, shown) in [
+        (110, VmAction::Resume, 102, "VM is stopped"),
+        (102, VmAction::Start, 110, "VM is paused"),
+        // Running already: the console opens and no status is left to show.
+        (110, VmAction::Resume, 103, ""),
+        (102, VmAction::Start, 103, ""),
+    ] {
+        let fake = FakeIncus::start();
+        fake.set_vms(vec![vm("vm1", before)]);
+        let mut feed = start(&fake);
+        wait_status(&mut feed, |status| status.offered_action().is_some());
+        fake.set_vms(vec![vm("vm1", now)]);
+        let asked = console_requests(&fake);
+        feed.driver.change_vm("fake/default/vm1", action);
+        if shown.is_empty() {
+            let began = Instant::now();
+            while console_requests(&fake) == asked {
+                let _ = core_pipeline::capture_and_split_planes(&mut feed.capture);
+                assert!(began.elapsed() < DEADLINE, "the console was not asked for");
+                std::thread::sleep(POLL);
+            }
+        } else {
+            wait_status(&mut feed, |status| status.display() == shown);
+        }
+        assert!(fake.puts().is_empty(), "{before} {action:?}");
+    }
+}
+
+#[test]
+fn a_login_that_may_not_resume_says_so_and_offers_nothing() {
+    let fake = FakeIncus::start();
+    fake.set_vms(vec![vm("vm1", 110)]);
+    fake.set_start(fake_incus::StartMode::Refuse(403, "Certificate is restricted".into()));
+    let mut feed = start(&fake);
+    wait_status(&mut feed, |status| status.offered_action().is_some());
+    feed.driver.change_vm("fake/default/vm1", VmAction::Resume);
+    let said = wait_status(&mut feed, |status| {
+        matches!(status, NetworkFeedStatus::VmActionable { problem: Some(_), .. })
+    });
+    assert_eq!(said.display(), "This Incus login may not resume VMs");
+    assert_eq!(said.offered_action(), None);
+    feed.driver.change_vm("fake/default/vm1", VmAction::Resume);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(fake.puts().len(), 1);
 }

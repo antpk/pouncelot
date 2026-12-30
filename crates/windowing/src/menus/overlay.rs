@@ -19,7 +19,7 @@ use pouncelot_config::KvmGesture;
 
 use crate::cats::Cat;
 use crate::frame_rate::FrameRateCounter;
-use crate::network_status::{NetworkFeedStatus, StatusTone};
+use crate::network_status::{NetworkFeedStatus, StatusTone, VmAction};
 
 /// Error state for the overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -266,8 +266,8 @@ fn paint_caret(p: &egui::Painter, center: Pos2, size: f32, color: Color32) {
 // source has none of — nothing was refused, the credential is missing —
 // so it shares the NotPaired orange); STATUS_RED is the hard-failure
 // colour (story 10: the SPICE park states S5/S6, S10, S11 join them).
-/// Fill of the "Start VM" button.
-const START_BUTTON_FILL: Color32 = Color32::from_rgb(38, 92, 170);
+/// Fill of the "Start VM" or "Resume VM" button.
+const VM_BUTTON_FILL: Color32 = Color32::from_rgb(38, 92, 170);
 const STATUS_BLUE: Color32 = Color32::from_rgb(120, 180, 255);
 const STATUS_ORANGE: Color32 = Color32::from_rgb(255, 140, 60);
 const STATUS_RED: Color32 = Color32::from_rgb(255, 90, 90);
@@ -279,11 +279,11 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
         NetworkFeedStatus::Connecting
         | NetworkFeedStatus::NoPicture
         | NetworkFeedStatus::VmStopped
-        | NetworkFeedStatus::VmStartable { problem: None, .. }
-        | NetworkFeedStatus::VmStarting
+        | NetworkFeedStatus::VmActionable { problem: None, .. }
+        | NetworkFeedStatus::VmActing(_)
         | NetworkFeedStatus::VmPaused
         | NetworkFeedStatus::ConsoleInUse => STATUS_BLUE,
-        NetworkFeedStatus::VmStartable { problem: Some(_), .. } => STATUS_RED,
+        NetworkFeedStatus::VmActionable { problem: Some(_), .. } => STATUS_RED,
         NetworkFeedStatus::Reconnecting { .. } => Color32::from_rgb(255, 190, 80),
         NetworkFeedStatus::NotPaired { .. } | NetworkFeedStatus::PasswordNeeded => {
             STATUS_ORANGE
@@ -318,12 +318,12 @@ fn network_status_cat(status: &NetworkFeedStatus) -> Option<Cat> {
         NetworkFeedStatus::Connecting
         | NetworkFeedStatus::Reconnecting { .. }
         | NetworkFeedStatus::VmStopped
-        | NetworkFeedStatus::VmStartable { problem: None, .. }
-        | NetworkFeedStatus::VmStarting
+        | NetworkFeedStatus::VmActionable { problem: None, .. }
+        | NetworkFeedStatus::VmActing(_)
         | NetworkFeedStatus::VmPaused
         | NetworkFeedStatus::ConsoleInUse
         | NetworkFeedStatus::NoPicture => Some(Cat::Link),
-        NetworkFeedStatus::VmStartable { problem: Some(_), .. } => Some(Cat::Emma),
+        NetworkFeedStatus::VmActionable { problem: Some(_), .. } => Some(Cat::Emma),
         NetworkFeedStatus::HostUnreachable
         | NetworkFeedStatus::StreamFailed { .. }
         | NetworkFeedStatus::ScreenBusy
@@ -400,9 +400,9 @@ pub struct BarHits {
     pub fullscreen: Option<Rect>,
     /// "Quit" at the far right: closes the app.
     pub quit: Option<Rect>,
-    /// "Start VM" beside a stopped VM's status: not on the bar, and drawn
+    /// "Start VM" or "Resume VM" beside the VM's status: not on the bar, and drawn
     /// whether the bar is or not.
-    pub start_vm: Option<Rect>,
+    pub vm_button: Option<Rect>,
 }
 
 impl BarHits {
@@ -673,11 +673,11 @@ pub struct Overlay {
     /// not-live → not-live changes, so the spinner keeps rotating smoothly
     /// across a fresh reconnect countdown.
     network_pill_since: Option<Instant>,
-    /// Since when the status offers the start of this VM; `None` while it
+    /// Since when the status offers this action on this VM; `None` while it
     /// offers none. The button takes no click or key before
-    /// [`START_ARM_DELAY`] has passed.
-    start_offered: Option<(String, Instant)>,
-    /// True while the source is controlled: no "Start VM" button then.
+    /// [`VM_BUTTON_ARM_DELAY`] has passed.
+    vm_offer: Option<(String, VmAction, Instant)>,
+    /// True while the source is controlled: no button for the VM then.
     control_active: bool,
 }
 
@@ -723,7 +723,7 @@ impl Default for Overlay {
             network_status: None,
             dim_fade: None,
             network_pill_since: None,
-            start_offered: None,
+            vm_offer: None,
             control_active: false,
         }
     }
@@ -795,10 +795,10 @@ impl Overlay {
 
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
         if self.network_status != status {
-            let offered = status.as_ref().and_then(NetworkFeedStatus::startable_vm);
-            // The same VM still offered keeps its time.
-            if self.start_offered.as_ref().map(|(vm, _)| vm.as_str()) != offered {
-                self.start_offered = offered.map(|vm| (vm.to_owned(), Instant::now()));
+            let offered = status.as_ref().and_then(NetworkFeedStatus::offered_action);
+            // The same VM still offered the same action keeps its time.
+            if self.vm_offer.as_ref().map(|(vm, action, _)| (vm.as_str(), *action)) != offered {
+                self.vm_offer = offered.map(|(vm, action)| (vm.to_owned(), action, Instant::now()));
             }
             let was_visible = self.visible_network_status().is_some();
             self.network_status = status;
@@ -848,7 +848,7 @@ impl Overlay {
         if let Some(since) = &mut self.network_pill_since {
             *since = since.checked_sub(d).unwrap_or_else(Instant::now);
         }
-        if let Some((_, since)) = &mut self.start_offered {
+        if let Some((_, _, since)) = &mut self.vm_offer {
             *since = since.checked_sub(d).unwrap_or_else(Instant::now);
         }
     }
@@ -976,32 +976,38 @@ impl Overlay {
         if self.control_active != active {
             self.control_active = active;
             if !active {
-                self.rearm_start_button();
+                self.rearm_vm_button();
             }
             self.state_generation += 1;
         }
     }
 
     /// A button that comes back into view has only just appeared.
-    fn rearm_start_button(&mut self) {
-        if let Some((_, since)) = &mut self.start_offered {
+    fn rearm_vm_button(&mut self) {
+        if let Some((_, _, since)) = &mut self.vm_offer {
             *since = Instant::now();
         }
     }
 
-    /// Whether the "Start VM" button belongs on screen.
-    fn start_button_shown(&self) -> bool {
+    /// Whether the "Start VM" or "Resume VM" button belongs on screen.
+    fn vm_button_shown(&self) -> bool {
         // The bar is pinned exactly while a list is open.
-        self.start_offered.is_some() && !self.control_active && !self.modal_open && !self.bar_pinned
+        self.vm_offer.is_some() && !self.control_active && !self.modal_open && !self.bar_pinned
     }
 
-    /// The VM a click or key on the "Start VM" button starts: the one the
+    /// The VM and action of a click or key on the button: the one the
     /// status is about, once the button has been there long enough to be
     /// meant.
-    pub fn start_vm_armed(&self, now: Instant) -> Option<&str> {
-        let (vm, since) = self.start_offered.as_ref()?;
-        (now.saturating_duration_since(*since) >= START_ARM_DELAY && self.start_button_shown())
-            .then_some(vm.as_str())
+    pub fn vm_button_armed(&self, now: Instant) -> Option<(&str, VmAction)> {
+        let (vm, action, since) = self.vm_offer.as_ref()?;
+        (now.saturating_duration_since(*since) >= VM_BUTTON_ARM_DELAY && self.vm_button_shown())
+            .then_some((vm.as_str(), *action))
+    }
+
+    /// The action of the button, when one belongs on screen.
+    fn shown_vm_action(&self) -> Option<VmAction> {
+        let (_, action, _) = self.vm_offer.as_ref()?;
+        self.vm_button_shown().then_some(*action)
     }
 
     /// Ask for the notice that says what the source allows, after a switch or
@@ -1075,7 +1081,7 @@ impl Overlay {
         if self.modal_open != modal_open {
             self.modal_open = modal_open;
             if !modal_open {
-                self.rearm_start_button();
+                self.rearm_vm_button();
             }
             self.state_generation += 1;
         }
@@ -1177,7 +1183,7 @@ impl Overlay {
             self.bar_pinned = pinned;
             self.state_generation += 1;
             if !pinned {
-                self.rearm_start_button();
+                self.rearm_vm_button();
                 self.show_osd();
             }
         }
@@ -1359,7 +1365,7 @@ impl Overlay {
                     s,
                     NetworkFeedStatus::Connecting
                         | NetworkFeedStatus::Reconnecting { .. }
-                        | NetworkFeedStatus::VmStarting
+                        | NetworkFeedStatus::VmActing(_)
                 )
             })
             .unwrap_or(false)
@@ -1396,11 +1402,11 @@ impl Overlay {
         self.render_error_overlay(&p, viewport, !centre_taken && !capture_problem_shown);
         // One place for the status at a time: the box, or the corner pill.
         let boxed = self.boxed_status(centre_taken);
-        let mut start_vm = None;
+        let mut vm_button = None;
         // The "Feed N" flash has the middle for its half second: the box
         // comes after it, and the pill stays away meanwhile.
         if let Some((status, cat)) = boxed.filter(|_| !self.has_feed_flash()) {
-            start_vm = self.render_status_box(&p, viewport, status, cat);
+            vm_button = self.render_status_box(&p, viewport, status, cat);
         }
         if self.no_sources && !centre_taken {
             self.render_no_sources(&p, viewport);
@@ -1434,11 +1440,11 @@ impl Overlay {
         let mut pill_height = None;
         if boxed.is_none() {
             let (button, height) = self.render_network_status_pill(&p, viewport);
-            start_vm = button;
+            vm_button = button;
             pill_height = height;
         }
         self.render_kvm_status_pill(&p, viewport, boxed.is_some(), pill_height);
-        hits.start_vm = start_vm;
+        hits.vm_button = vm_button;
         self.render_source_notice(&p, viewport);
         self.telemetry.render(&p);
 
@@ -1608,8 +1614,8 @@ impl Overlay {
             alpha,
             spinner_since: self.spinner_visible().then(|| self.network_pill_since.unwrap_or(now)),
             button: self
-                .start_button_shown()
-                .then(|| StartButton::new(p.ctx(), viewport, START_BOX_TEXT_SIZE)),
+                .shown_vm_action()
+                .map(|action| VmButton::new(p.ctx(), viewport, action, VM_BUTTON_BOX_TEXT_SIZE)),
         };
         self.paint_message_box(p, viewport, galley, color, Some(cat), extras)
     }
@@ -2088,10 +2094,10 @@ impl Overlay {
         }
         let offset = self.telemetry_offset(p.ctx(), viewport);
         let button = self
-            .start_button_shown()
-            .then(|| StartButton::new(p.ctx(), viewport, START_PILL_TEXT_SIZE));
-        // Only a failed start's reason is long enough to need wrapping.
-        let wrap_width = if matches!(status, NetworkFeedStatus::VmStartable { .. }) {
+            .shown_vm_action()
+            .map(|action| VmButton::new(p.ctx(), viewport, action, VM_BUTTON_PILL_TEXT_SIZE));
+        // Only a failed start's or resume's reason is long enough to need wrapping.
+        let wrap_width = if matches!(status, NetworkFeedStatus::VmActionable { .. }) {
             viewport.width() - 2.0 * (OVERLAY_MARGIN + pill_padding(viewport, NETWORK_PILL_TEXT_SIZE).x)
         } else {
             f32::INFINITY
@@ -2110,7 +2116,7 @@ impl Overlay {
             wrap_width,
         );
         let Some(button) = button else {
-            let height = matches!(status, NetworkFeedStatus::VmStartable { .. }).then(|| pill.height());
+            let height = matches!(status, NetworkFeedStatus::VmActionable { .. }).then(|| pill.height());
             return (None, height);
         };
         let gap = PILL_GAP * ui_scale(viewport);
@@ -2392,20 +2398,20 @@ fn paint_network_pill(
     pill
 }
 
-/// How long a "Start VM" button is on screen before it takes a click or key,
+/// How long a "Start VM" or "Resume VM" button is on screen before it takes a click or key,
 /// so that a click meant for what was there before starts nothing.
-const START_ARM_DELAY: Duration = Duration::from_millis(500);
+const VM_BUTTON_ARM_DELAY: Duration = Duration::from_millis(500);
 
-/// The key that presses "Start VM", as written on the button.
-const START_KEY_HINT: &str = "Ctrl+Enter";
+/// The key that presses the button, as written on the button.
+const VM_BUTTON_KEY_HINT: &str = "Ctrl+Enter";
 
-/// Text sizes of the "Start VM" button, at scale 1.0: in the middle box and
+/// Text sizes of the "Start VM" or "Resume VM" button, at scale 1.0: in the middle box and
 /// beside the corner pill.
-const START_BOX_TEXT_SIZE: f32 = 30.0;
-const START_PILL_TEXT_SIZE: f32 = 24.0;
+const VM_BUTTON_BOX_TEXT_SIZE: f32 = 30.0;
+const VM_BUTTON_PILL_TEXT_SIZE: f32 = 24.0;
 
-/// The "Start VM" button, laid out: its label and its key hint.
-struct StartButton {
+/// The "Start VM" or "Resume VM" button, laid out: its label and its key hint.
+struct VmButton {
     label: std::sync::Arc<egui::Galley>,
     hint: std::sync::Arc<egui::Galley>,
     pad: Vec2,
@@ -2413,13 +2419,13 @@ struct StartButton {
     size: Vec2,
 }
 
-impl StartButton {
-    fn new(ctx: &egui::Context, viewport: Rect, text_size: f32) -> Self {
+impl VmButton {
+    fn new(ctx: &egui::Context, viewport: Rect, action: VmAction, text_size: f32) -> Self {
         let s = ui_scale(viewport);
-        let label = layout_text(ctx, "Start VM", FontId::proportional(text_size * s), Color32::WHITE);
+        let label = layout_text(ctx, action.button_label(), FontId::proportional(text_size * s), Color32::WHITE);
         let hint = layout_text(
             ctx,
-            START_KEY_HINT,
+            VM_BUTTON_KEY_HINT,
             FontId::proportional(PILL_TEXT_SIZE * s),
             Color32::from_white_alpha(190),
         );
@@ -2438,7 +2444,7 @@ impl StartButton {
         p.rect(
             rect,
             OVERLAY_CORNER_RADIUS,
-            with_alpha(START_BUTTON_FILL, alpha),
+            with_alpha(VM_BUTTON_FILL, alpha),
             Stroke::new(1.0, with_alpha(STATUS_BLUE, alpha)),
             StrokeKind::Inside,
         );
@@ -2468,7 +2474,7 @@ struct BoxExtras {
     /// When the spinner left of the text started; `None` draws none.
     spinner_since: Option<Instant>,
     /// The button under the text.
-    button: Option<StartButton>,
+    button: Option<VmButton>,
 }
 
 impl Default for BoxExtras {
