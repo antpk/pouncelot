@@ -67,7 +67,7 @@ The downloads are not signed, so Windows and macOS warn the first time:
 
 SPICE and Incus virtual machines have sound too; it has been heard once, from a Windows VM. Sound over RDP has been heard from a Windows 11 computer. For that sound, Pouncelot also announces Windows' device redirection channel, with nothing shared on it.
 
-So far, capture cards work only on Linux, SPICE is not tested on a real Windows computer, and Incus on Windows has only been tried in a Windows 11 VM.
+macOS was tried by hand on an Intel Mac; the download for Apple processors has only been built and tested automatically. So far, capture cards work only on Linux, SPICE is not tested on a real Windows computer, and Incus on Windows has only been tried in a Windows 11 VM.
 
 If something goes wrong, `pouncelot.log` helps. Each start replaces it, so copy it before you open Pouncelot again. It is in `%LOCALAPPDATA%\Pouncelot` on Windows and in `~/Library/Application Support/pouncelot` on macOS.
 
@@ -99,7 +99,7 @@ While control (KVM) is active, keys go to the remote machine instead of Pouncelo
 
 **Take control on a pick:** mark a source with the keyboard-and-mouse button in the feeds list, with `C`, or with **Take control when I pick this source** in its settings. Picking it then starts control as soon as its picture is there. [Details](docs/configuration.md#taking-control-on-a-pick).
 
-**Top bar buttons:** active feed name (`F2`), **Apps** (`F3`, GameStream only), **Settings** (`F12`), **Control** (with gesture hint; only on controllable sources), **Full screen** (`F`), and **Quit**.
+**Top bar buttons:** active feed name (`F2`), **Control** (with gesture hint; only on controllable sources), **Apps** (`F3`, GameStream only), **Settings** (`F12`), **Full screen** (`F`), and **Quit**.
 
 **Frame rate:** switch on **Show frame rate** under **Settings > Display** to see at the bottom left how many new pictures per second the active source sends. 0 is normal while its picture stands still.
 
