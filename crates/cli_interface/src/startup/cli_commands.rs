@@ -5,6 +5,7 @@ use device_manager::app_paths;
 #[cfg(feature = "benchmark")]
 use log::error;
 use log::{info, warn};
+use std::io::Write;
 use std::path::Path;
 
 /// Run the commands that answer in the terminal; each of them ends the
@@ -12,6 +13,9 @@ use std::path::Path;
 pub(crate) fn run_early_commands(args: &[String]) {
     // Early CLI flag check: --help / -h (before any device or window init)
     handle_help_if_requested(args);
+
+    // Early CLI flag check: --version / -V (before any device or window init)
+    handle_version_if_requested(args);
 
     // Early CLI subcommand: pair (before any config loading or device init)
     if args.get(1).map(String::as_str) == Some("pair") {
@@ -143,6 +147,27 @@ fn wants_help(args: &[String]) -> bool {
     args.iter().any(|a| a == "--help" || a == "-h")
 }
 
+/// Returns true when the command line asks for the version.
+fn wants_version(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "--version" || a == "-V")
+}
+
+/// The text `--version` prints: the program name and its version, plain
+/// ASCII, built from the package version — never a fixed number.
+fn version_line() -> String {
+    format!("pouncelot {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Print the program version and exit. Runs before any device or window
+/// initialization, like `--help`.
+fn handle_version_if_requested(args: &[String]) {
+    if wants_version(args) {
+        // A closed pipe is not worth a panic (release builds abort on one).
+        let _ = writeln!(std::io::stdout(), "{}", version_line());
+        std::process::exit(0);
+    }
+}
+
 /// The `--source <name|number>` value (ticket 11): the source this copy
 /// should open, set by another copy's feeds list. `None` when the flag is
 /// absent or has no value after it.
@@ -182,6 +207,7 @@ fn handle_help_if_requested(args: &[String]) {
              \x20 --fps <N>             Benchmark target frames per second (default: 30)\n\
              \x20 --duration <N>        Benchmark duration in seconds (default: 5.0)\n\
              \x20 -h, --help            Print this help and exit\n\
+             \x20 -V, --version         Print the program version and exit\n\
              \n\
              Commands:\n\
              \x20 pair <host[:port]>    Pair with a Sunshine host and exit\n\
@@ -295,6 +321,19 @@ mod tests {
         // Flags that merely contain "help" must not trigger usage output.
         assert!(wants_help(&s("--list-devices")) == false);
         assert!(wants_help(&s("-hacked")) == false);
+    }
+
+    #[test]
+    fn test_wants_version() {
+        let s = |v: &str| vec![v.to_string()];
+        assert!(!wants_version(&s("pouncelot")));
+        assert!(wants_version(&["pouncelot".into(), "--version".into()]));
+        assert!(wants_version(&["pouncelot".into(), "-V".into()]));
+        // Flags that merely contain "version" or start with "-V" must not trigger it.
+        assert!(!wants_version(&["pouncelot".into(), "--versionx".into()]));
+        assert!(!wants_version(&["pouncelot".into(), "-Vx".into()]));
+        // The printed text is built from the package version, never a fixed number.
+        assert_eq!(version_line(), format!("pouncelot {}", env!("CARGO_PKG_VERSION")));
     }
 
     // Ticket 11: `--source <name|number>` parsing for a spawned copy.

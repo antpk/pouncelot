@@ -847,12 +847,14 @@ pub fn render_audio(ui: &mut egui::Ui, s: f32, config: &mut AppConfig, all_error
 // ============================================================
 
 /// Pipeline and monitor tuning; `config_path` is shown read-only when the
-/// panel knows where the config lives.
+/// panel knows where the config lives, and `version` as the last row when
+/// the program tells the panel its version.
 pub fn render_advanced(
     ui: &mut egui::Ui,
     s: f32,
     config: &mut AppConfig,
     config_path: Option<&std::path::Path>,
+    version: Option<&str>,
     all_errors: &[FieldError],
 ) -> bool {
     let errors = section_errors(all_errors, &["pipeline", "monitor"]);
@@ -876,6 +878,13 @@ pub fn render_advanced(
                 ui.label(text(s, "Config file"));
                 ui.label(
                     RichText::new(path.display().to_string()).size(19.0 * s).color(OVERLAY_TEXT_DIM),
+                );
+                ui.end_row();
+            }
+            if let Some(version) = version {
+                ui.label(text(s, "Version"));
+                ui.label(
+                    RichText::new(version.to_string()).size(19.0 * s).color(OVERLAY_TEXT_DIM),
                 );
                 ui.end_row();
             }
@@ -1088,7 +1097,7 @@ mod tests {
         assert!(!run_ui(|ui| render_display(ui, 1.0, &mut config, &mut buf, &[])));
         assert!(!run_ui(|ui| render_input(ui, 1.0, &mut config, &mut state, &[])));
         assert!(!run_ui(|ui| render_audio(ui, 1.0, &mut config, &[])));
-        assert!(!run_ui(|ui| render_advanced(ui, 1.0, &mut config, Some(std::path::Path::new("/x/config.yaml")), &[])));
+        assert!(!run_ui(|ui| render_advanced(ui, 1.0, &mut config, Some(std::path::Path::new("/x/config.yaml")), None, &[])));
         assert_eq!(serde_yaml_ng::to_string(&config).unwrap_or_default(), before);
     }
 
