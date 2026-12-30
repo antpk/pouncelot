@@ -1890,7 +1890,9 @@ impl Reopener {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
-            drop(dead);
+            if let Some(dead) = dead {
+                dead.pause();
+            }
             self.waiting = true;
             return loss.wait;
         }
@@ -1925,6 +1927,7 @@ impl Reopener {
             .clear();
         let request = playback_request(&self.shared, true, now);
         let open = &self.open;
+        let began = Instant::now();
         match open(&request) {
             Ok(opened) => {
                 let mut stream = self
@@ -1942,6 +1945,7 @@ impl Reopener {
                         .active
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+                    opened.pause();
                     drop(opened);
                     return OUTPUT_LOOK;
                 }
@@ -1955,7 +1959,7 @@ impl Reopener {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clear();
                 self.waiting = false;
-                if self.pause.opened(now) {
+                if self.pause.opened(now + began.elapsed()) {
                     info!("[audio-playback] the sound output is back");
                 }
                 OUTPUT_LOOK
@@ -2234,6 +2238,13 @@ fn open_output(
         }
     )?;
 
+    // What piled up while the device was looked for and opened is old: the
+    // callback starts reading at `play`.
+    request
+        .ring_buffer
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
     stream.play().map_err(AudioError::PlayStreamError)?;
 
     // A retry logs at debug (T12c rows P7/P8); the first open as before.
@@ -2265,6 +2276,9 @@ fn select_output_device(
     output_device_name: Option<&str>,
     retry: bool,
 ) -> Result<cpal::Device, AudioError> {
+    // Asked first also when a name is set: on Windows this is what sets COM
+    // up on the calling thread, and listing the devices does not.
+    let default = host.default_output_device();
     if let Some(device_name) = output_device_name {
         if let Ok(device) = find_output_device_by_name(host, device_name) {
             return Ok(device);
@@ -2283,8 +2297,7 @@ fn select_output_device(
         }
     }
 
-    host.default_output_device()
-        .ok_or(AudioError::NoPlaybackDevice)
+    default.ok_or(AudioError::NoPlaybackDevice)
 }
 
 /// Audio Pipeline Manager (Story 10.2)
@@ -3742,7 +3755,7 @@ mod tests {
                 Err(AudioError::NoPlaybackDevice)
             },
         ));
-        let (fake, dropped, _pauses) = FakeStream::new();
+        let (fake, dropped, pauses) = FakeStream::new();
         *playback.shared.stream.lock().expect("stream lock") = Some(Box::new(fake));
         *playback.shared.active.lock().expect("active lock") = true;
         mark_output_lost(&playback);
@@ -3756,6 +3769,7 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "the dead stream must be dropped"
         );
+        assert_eq!(pauses.load(Ordering::SeqCst), 1, "paused before the drop, like stop()");
         assert_eq!(
             opens.load(Ordering::SeqCst),
             0,
@@ -4180,7 +4194,7 @@ mod tests {
     fn stop_during_a_reopen_wait_is_short_and_drops_the_late_stream() {
         let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<usize>();
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_seen = Arc::clone(&calls);
         // The channel endpoints are not `Sync`, so the opener (which must
@@ -4207,10 +4221,14 @@ mod tests {
                 // The stream a late try returns signals when it is
                 // dropped, so the test can see it was dropped, not
                 // installed.
-                let mut fake = FakeStream::new().0;
+                let (mut fake, _dropped, pauses) = FakeStream::new();
+                let late_pauses = Arc::clone(&pauses);
                 let on_drop_tx = Arc::clone(&dropped_tx);
                 fake.on_drop = Some(Arc::new(move || {
-                    let _ = on_drop_tx.lock().expect("dropped lock").send(());
+                    let _ = on_drop_tx
+                        .lock()
+                        .expect("dropped lock")
+                        .send(late_pauses.load(Ordering::SeqCst));
                 }));
                 Ok(Box::new(fake))
             },
@@ -4238,9 +4256,14 @@ mod tests {
         // Release the blocked opener: its stream must be dropped, not
         // installed, and the watch thread must end.
         release_tx.send(()).expect("release the opener");
-        dropped_rx
+        let pauses_before_drop = dropped_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the late stream must be dropped");
+        assert_eq!(pauses_before_drop, 1, "paused before the drop, like stop()");
+        assert!(
+            playback.shared.stream.lock().expect("stream lock").is_none(),
+            "the late stream must not be installed"
+        );
         assert!(
             !playback.is_active(),
             "the player must stay inactive after stop"
