@@ -3,7 +3,7 @@ title: 'Link and Emma in the app'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: in-review
+status: built
 baseline_revision: '727f2a4a96fc216948ad72e4cfede78009de656b'
 route: full
 route_source: auto
