@@ -65,7 +65,7 @@ The downloads are not signed, so Windows and macOS warn the first time:
 - **Windows:** choose **More info**, then **Run anyway**.
 - **macOS:** open Pouncelot once and close the warning. Then go to **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**. macOS also asks whether Pouncelot may find devices on the local network: allow it, or your other computers cannot be reached.
 
-SPICE and Incus virtual machines have sound too; it has been heard once, from a Windows VM. Sound over RDP has been heard from a Windows 11 computer. For that sound, Pouncelot also announces Windows' device redirection channel, with nothing shared on it.
+SPICE and Incus virtual machines have sound too; it has been heard once, from a Windows VM. Sound over RDP has been heard from a Windows 11 virtual machine. For that sound, Pouncelot also announces Windows' device redirection channel, with nothing shared on it.
 
 macOS was tried by hand on an Intel Mac; the download for Apple processors has only been built and tested automatically. So far, capture cards work only on Linux, SPICE is not tested on a real Windows computer, and Incus on Windows has only been tried in a Windows 11 VM.
 
