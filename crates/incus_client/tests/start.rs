@@ -212,3 +212,23 @@ fn a_state_that_cannot_be_read_sends_nothing() {
         assert!(changes(&fake).is_empty(), "{status}");
     }
 }
+
+/// Reading whether a machine is paused changes nothing, and an answer that
+/// cannot be used is an error, not "running".
+#[test]
+fn whether_a_vm_is_paused_is_only_read() {
+    let paused = |fake: &FakeIncus, name: &str| {
+        incus_client::api::vm_is_paused(fake.dir.path(), &remote(fake), "work", name)
+    };
+    for (code, expected) in [(103, false), (102, false), (109, false), (110, true)] {
+        let fake = fake_with(code, StartMode::Succeed);
+        assert_eq!(paused(&fake, "desk"), Ok(expected), "{code}");
+        assert!(changes(&fake).is_empty(), "{code}");
+    }
+    let fake = fake_with(110, StartMode::Succeed);
+    assert_eq!(paused(&fake, "gone"), Err(ChangeError::NotFound));
+    fake.set_reply(Some((403, r#"{"type":"error","error":"no","error_code":403}"#.to_owned())));
+    assert_eq!(paused(&fake, "desk"), Err(ChangeError::Refused));
+    fake.set_reply(Some((200, "{}".to_owned())));
+    assert!(paused(&fake, "desk").is_err());
+}

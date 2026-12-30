@@ -142,6 +142,7 @@ impl SourceDriver for GameStreamDriver {
     fn ended(&mut self, _now: Instant) -> SessionEnd {
         self.stop();
         SessionEnd {
+            at_once: false,
             parks: false,
             status: None,
             reason: "GameStream session ended (host disconnected?)".to_string(),

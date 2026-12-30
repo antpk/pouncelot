@@ -344,6 +344,26 @@ impl Server {
         self.change_state_within(project, instance, action, CHANGE_LIMIT).await
     }
 
+    /// The machine's `status_code`, by one read.
+    async fn status_code(&self, project: &str, instance: &str) -> Result<u64, ChangeError> {
+        let segments = ["1.0", "instances", instance];
+        let query = [("project", project)];
+        let (status, body) =
+            self.request(reqwest::Method::GET, &segments, &query, None, &[]).await?;
+        // A read has no "done already" answer: an error is an error.
+        let answer = change_answer(status, &body)?.ok_or(ApiError::Protocol)?;
+        answer
+            .get("metadata")
+            .and_then(|metadata| metadata.get("status_code"))
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| ApiError::Protocol.into())
+    }
+
+    /// Whether the machine is paused; reads and changes nothing.
+    pub async fn is_paused(&self, project: &str, instance: &str) -> Result<bool, ChangeError> {
+        Ok(self.status_code(project, instance).await? == 110)
+    }
+
     /// [`Server::change_state`] with another time limit; hidden, for tests
     /// only.
     #[doc(hidden)]
@@ -355,19 +375,9 @@ impl Server {
         limit: Duration,
     ) -> Result<Changed, ChangeError> {
         let deadline = tokio::time::Instant::now() + limit;
-        let segments = ["1.0", "instances", instance];
-        let query = [("project", project)];
-        let request = self.request(reqwest::Method::GET, &segments, &query, None, &[]);
-        let (status, body) = tokio::time::timeout_at(deadline, request)
+        let code = tokio::time::timeout_at(deadline, self.status_code(project, instance))
             .await
             .map_err(|_| ChangeError::TimedOut)??;
-        // A read has no "done already" answer: an error is an error.
-        let answer = change_answer(status, &body)?.ok_or(ApiError::Protocol)?;
-        let code = answer
-            .get("metadata")
-            .and_then(|metadata| metadata.get("status_code"))
-            .and_then(serde_json::Value::as_u64)
-            .ok_or(ApiError::Protocol)?;
         if !action.wanted_in(code) {
             return Ok(Changed::NotSent);
         }
@@ -766,6 +776,21 @@ pub fn change_vm(
         .build()
         .map_err(|_| ChangeError::ServerGone)?;
     runtime.block_on(server.change_state(project, instance, action))
+}
+
+/// [`Server::is_paused`] for a caller without a runtime.
+pub fn vm_is_paused(
+    dir: &Path,
+    remote: &Remote,
+    project: &str,
+    instance: &str,
+) -> Result<bool, ChangeError> {
+    let server = Server::new(dir, remote)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| ChangeError::ServerGone)?;
+    runtime.block_on(server.is_paused(project, instance))
 }
 
 /// Maps a transport failure to the fixed error: a certificate problem

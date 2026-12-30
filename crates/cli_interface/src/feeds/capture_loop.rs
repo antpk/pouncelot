@@ -1001,18 +1001,31 @@ fn end_session(
         end.reason,
         if end.parks { "not retrying" } else { "reconnecting" }
     );
-    let fps = driver.fps(&OpenContext {
+    let ctx = OpenContext {
         config: app_config,
         index: current.feed,
         input: input_registry,
         app: None,
-    });
+    };
+    let fps = driver.fps(&ctx);
     current.session_gone(shared.idle_capture(fps));
     if end.status.is_some() {
         publish_network_status(window, end.status);
     }
     current.parked = end.parks;
     current.errors = 0;
+    if end.at_once {
+        // A failure leaves the session gone, and the usual retries run.
+        if let Some(driver) = current.source.driver.as_mut() {
+            match open_session(driver.as_mut(), &ctx, shared) {
+                Ok((capture, streams)) => current.session_opened(capture, streams),
+                Err(action) => {
+                    publish_network_status(window, Some(action.status().clone()));
+                    current.parked = action.parks();
+                }
+            }
+        }
+    }
 }
 
 /// Tells the window that a switch failed and which feed still runs, so that it

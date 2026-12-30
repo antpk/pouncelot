@@ -91,6 +91,9 @@ pub(crate) struct SessionEnd {
     pub(crate) status: Option<NetworkFeedStatus>,
     /// For the log.
     pub(crate) reason: String,
+    /// Open the next session now, without a countdown: it is the one that
+    /// waits.
+    pub(crate) at_once: bool,
 }
 
 impl SessionEnd {
@@ -99,6 +102,7 @@ impl SessionEnd {
             parks: action.parks(),
             status: Some(action.status().clone()),
             reason: reason.unwrap_or_else(|| "connection lost".to_string()),
+            at_once: false,
         }
     }
 }

@@ -112,6 +112,8 @@ An `incus` source uses the servers, certificate and key of the Incus client on t
 
 **Starting a stopped VM, resuming a paused one.** While the VM of an `incus` source is stopped, the message has a **Start VM** button, and while it is paused a **Resume VM** button (or press Ctrl+Enter while the button is on screen). These are the only changes Pouncelot makes on a server: one request to start or resume that VM, and only when you ask. It never does either by itself, and it cannot stop or pause a VM. Before sending, it reads the VM's state again: if the VM was stopped, resumed or started somewhere else meanwhile, nothing is sent and the new state shows. Your Incus login needs the right to change the VM's state: a client certificate that manages the server, or one restricted to the VM's project, has it; where rights are given one by one, it is `can_update_state`, part of the `operator` role. If the server says no, Pouncelot says that this login may not start (or resume) VMs.
 
+A VM that is paused while you watch it leaves its picture standing. While the picture of an `incus` source does not change, Pouncelot therefore reads the VM's state from the server every few seconds; this changes nothing there. When the VM is paused, **VM is paused** and the button show over the last picture. Control ends as it does when a connection is lost, and keys and mouse buttons are released in the VM once it runs again. If the state cannot be read, nothing shows.
+
 **`rdp`:** (passwords are never stored in YAML; save them in **Settings > Sources**)
 
 | Field | Type | Default | Allowed values / notes |
