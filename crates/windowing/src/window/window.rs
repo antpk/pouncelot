@@ -26,6 +26,7 @@ use crate::clipboard::{system_backend_factory, ClipboardWorker};
 use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager, ParsedKey};
+use crate::window::pointer_forward::PointerForward;
 use crate::input_sink::{key_text, InputSink, KeyText, SinkError};
 use crate::kvm_gesture::{sanitize_hold_seconds, CtrlGestureDetector, Held, HoldGesture, KvmState, LetGo, QuitKey};
 use crate::kvm_manager::KvmManager;
@@ -3257,6 +3258,12 @@ struct WindowAppHandler {
     wm: WindowManager,
     /// egui context for processing keyboard events (Tab cycling, number keys).
     egui_ctx: egui::Context,
+    /// The pointer position (points) last forwarded to `egui_ctx` as
+    /// `PointerMoved`. Forwarding the same position on every draw made egui
+    /// ask for another draw at once, for ever (T12e, item b); see
+    /// [`pointer_forward::PointerForward`]. Forgotten when `egui_ctx` is made
+    /// anew, and when a queued event moved egui's pointer elsewhere.
+    pointer_forward: PointerForward,
     /// egui-wgpu renderer for painting the egui overlay output. Created lazily
     /// on the first frame (needs the actual surface format) and recreated only
     /// if the surface format changes (compositor switch).
@@ -3312,6 +3319,7 @@ impl WindowAppHandler {
         Self {
             wm,
             egui_ctx,
+            pointer_forward: PointerForward::default(),
             egui_renderer: None,
             egui_renderer_format: None,
             egui_start: Instant::now(),
@@ -3615,6 +3623,9 @@ impl WindowAppHandler {
                 ));
                 self.egui_renderer_format = Some(surface_format);
                 self.egui_ctx = crate::egui_look::new_context();
+                // The new context holds no pointer yet: the next position
+                // must go to it however close it is to the old one.
+                self.pointer_forward.reset();
             }
 
             {
@@ -3632,14 +3643,23 @@ impl WindowAppHandler {
                 raw_input.time = Some(self.egui_start.elapsed().as_secs_f64());
                 // Forward mouse position from winit (physical pixels) → egui
                 // (logical points). egui's MouseMoved is a RELATIVE delta, so
-                // feed the absolute position via PointerMoved instead.
+                // feed the absolute position via PointerMoved instead — but
+                // only when it changed: egui keeps the last pointer position
+                // by itself, and an event on every draw made it ask for
+                // another draw at once, for ever (T12e, item b).
                 if let Some((mx, my)) = self.wm.last_mouse_pos {
-                    raw_input.events.push(egui::Event::PointerMoved(egui::pos2(mx / ppp, my / ppp)));
+                    self.pointer_forward
+                        .forward(egui::pos2(mx / ppp, my / ppp), &mut raw_input.events);
                 }
                 // Pointer buttons (and list scrolling) queued since the last
                 // frame are delivered to egui here; the Vec's capacity is
-                // reused — no steady-state allocation.
+                // reused — no steady-state allocation. A queued button or
+                // move carries its own position, so egui's pointer can differ
+                // from the one last forwarded: forget it, and the real
+                // position goes out on the next draw.
                 if !self.wm.pending_egui_events.is_empty() {
+                    self.pointer_forward
+                        .note_queued(&self.wm.pending_egui_events);
                     raw_input.events.append(&mut self.wm.pending_egui_events);
                 }
                 let active_edges = self.wm.input_manager.active_edges();
@@ -5757,6 +5777,9 @@ mod clipboard_flow;
 
 #[path = "welcome_flow.rs"]
 mod welcome_flow;
+
+#[path = "pointer_forward.rs"]
+pub(crate) mod pointer_forward;
 
 #[cfg(test)]
 #[path = "window_tests.rs"]
