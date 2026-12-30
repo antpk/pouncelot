@@ -3,7 +3,7 @@ title: 'Welcome screen offers Incus virtual machines'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: in-review
+status: built
 baseline_revision: '1ac5e34'
 route: full
 route_source: auto
@@ -99,7 +99,7 @@ context: []
 
 Model rows are covered and ran green: choose Incus asks the list once (`choosing_incus_asks_the_list_once`); add/refuse/mark (`add_incus_vm_adds_once_and_refuses_the_rest`); remove re-marks (`remove_remote_marks_the_incus_vm_pickable_again`); save-and-start never waits on the list (`save_and_start_never_depends_on_the_incus_list`); port unchanged across Incus (`choosing_incus_leaves_the_port_for_the_next_kind`). The "No Incus servers…" / unreachable messages are pre-existing `IncusPicker` behaviour already tested there. The rows that are pure drawing — "Asking the Incus servers…" and no host/port box (B1), the added row's label and Remove (B1), and the small-window fit (B2) — are deferred with B/C by the invocation, so they are not yet covered by a welcome test.
 
-### Verification (container `pouncelot-build-t8`, single test thread, Xvfb)
+### Verification (container, single test thread, Xvfb)
 
 - `cargo test -p windowing` (all six binaries): 1086 passed, 0 failed — lib 1042, integration_input 7, integration_state 4, integration_window 7, overlay_states_render 3, overlay_gpu_render 23.
 - `cargo clippy --locked --all-targets --all-features`: no errors (warnings are the existing backlog). `scripts/check-source-kinds.sh`: exit 0.
@@ -133,33 +133,22 @@ Verdicts: high 0, medium 0, low 13, false 4, maybe-false 0.
 | 16 | gap, blind | Project name in the added row untested | low | patch | test added |
 | 17 | gap | Settings wording "Already source N" untested when drawn | low | patch | test added |
 
+### Pass 2 (Qwen, on the fixed branch)
+
+No findings.
+
 ## Design Notes
 
 "Already source N" counts settings rows, which the welcome screen does not show, so there the suffix is "Already added". The welcome screen keeps scale 1.0; larger UI scales come from the system's scale factor, so the fix for them is the fitting, scrolling frame.
 
 ## Verification
 
-**Commands:** (container, image `pouncelot-build-t8`, tests single-threaded)
+**Commands:** (container, the project build image, tests single-threaded)
 - the `ci-local`, `check-windows`, `check-macos` commands; `scripts/check-source-kinds.sh`; a build without `audio`
 - new tests 30 times in a row
 
-## Auto Run Result
+## Result
 
-Status: built
+B1-D were built after the first run above. Checks on the fixed branch: the `ci-local` commands (2375 passed, 0 failed, 59 ignored), `check-windows`, `check-macos`, `scripts/check-source-kinds.sh`, the build without `audio`, and the welcome and Incus tests 30 times in a row.
 
-**Summary:** A1 and A2 only (B, C, D deferred). The add chooser's Incus VM list now lives in one shared drawing function, and the welcome screen carries the Incus model -- an `Incus` kind, one `IncusPicker`, add/remove with re-marking, `build_config` via `new_incus_source`, and port memory -- without drawing it yet.
-
-**Files changed:**
-- `crates/windowing/src/settings/incus_list.rs` (new) -- `show`, `paint_chooser_row`, `IncusListClick`, `AddedSuffix`.
-- `crates/windowing/src/settings/settings_panel.rs` -- Incus block calls `incus_list::show`; `ACCENT`/`SOURCE_ROW_HEIGHT` now `pub(crate)`.
-- `crates/windowing/src/settings/incus_picker.rs` -- added `vm_label_with` and the `#[cfg(test)]` `fake_listing` helper.
-- `crates/windowing/src/lib.rs` -- declares `incus_list` with `#[path]`.
-- `crates/windowing/src/window/welcome.rs` -- Incus kind, `WelcomeRemote.incus`, picker field, poll/redraw, add/remove with re-marking, `build_config`, port memory, six unit tests.
-- `crates/windowing/src/window/welcome_flow.rs` -- `poll_welcome` requests a redraw when the Incus list arrives.
-- `crates/windowing/src/window/welcome_flow_tests.rs`, `crates/windowing/tests/overlay_gpu_render.rs`, `crates/windowing/tests/overlay_states_render.rs` -- `WelcomeRemote` literals gained `incus: None`.
-
-**Review:** none, no lenses launched.
-
-**Verification:** container `pouncelot-build-t8`, single test thread, Xvfb. `cargo test -p windowing` (six binaries): 1086 passed, 0 failed (lib 1042, integration_input 7, integration_state 4, integration_window 7, overlay_states_render 3, overlay_gpu_render 23). `cargo clippy --locked --all-targets --all-features`: no errors. `scripts/check-source-kinds.sh`: exit 0. New Incus tests run 30 times in a row: 30/30 green.
-
-**Residual risks:** the welcome screen does not yet draw the Incus kind (B1), fit the frame (B2), or add the welcome picture/text and settings-parity tests (C1-C3), so the pure-drawing matrix rows are not yet covered by a welcome test. `port_range_for(Incus)` spans the full range only so the existing host/port row still compiles until B1 removes it. `check-windows`/`check-macos` use the `pouncelot-build` image, which this run was told not to touch; the changes are platform-neutral pure Rust in `windowing`, so they were not run here.
+`docs/images/welcome.png` still shows the old heading; a new picture was drawn and offered, not committed.
