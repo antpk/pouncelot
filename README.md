@@ -73,7 +73,7 @@ If something goes wrong, `pouncelot.log` helps. Its first line names the version
 
 ## First steps
 
-1. Start Pouncelot. The welcome screen lets you tick the capture cards it found and add other computers (Sunshine, VNC, SPICE or Windows).
+1. Start Pouncelot. The welcome screen lets you tick the capture cards it found and add other computers (Sunshine, VNC, SPICE or Windows) and Incus virtual machines.
 2. Choose **Save and start**.
 3. Press `F12`, or click **Settings** in the top bar, to add or change sources later.
 

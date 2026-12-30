@@ -83,8 +83,11 @@ impl WindowManager {
             return false;
         }
         let was_loading = self.welcome.is_loading();
-        self.welcome.poll();
+        // The Incus VM list arrives on its own channel; a reply needs a
+        // repaint just like a card-discovery reply does.
+        let incus_arrived = self.welcome.poll();
         let mut redraw = was_loading && !self.welcome.is_loading();
+        redraw |= incus_arrived;
         if let Some(rx) = &self.welcome_save_rx {
             let outcome = match rx.try_recv() {
                 Ok(outcome) => Some(outcome),

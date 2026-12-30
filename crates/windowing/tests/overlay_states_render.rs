@@ -142,7 +142,7 @@ fn cat_pages() {
 #[test]
 fn welcome_states() {
     let Some(gpu) = gpu() else { return };
-    let remote = |kind, port| WelcomeRemote { kind, host: "office.example".to_string(), port };
+    let remote = |kind, port| WelcomeRemote { kind, host: "office.example".to_string(), port, incus: None };
     let states: [(&str, Option<WelcomeRemote>, bool); 4] = [
         ("empty", None, false),
         ("spice", Some(remote(WelcomeRemoteKind::Spice, 5900)), false),

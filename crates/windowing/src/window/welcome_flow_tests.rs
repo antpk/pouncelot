@@ -40,6 +40,7 @@ fn welcome_save_bumps_the_modal_session() {
         kind: crate::welcome::WelcomeRemoteKind::GameStream,
         host: "192.168.1.20".to_string(),
         port: 47989,
+        incus: None,
     });
     wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
     assert!(wm.welcome.is_saving());
@@ -95,7 +96,7 @@ fn welcome_start_writes_first_config_and_requests_restart() {
     wm.set_app_config(base);
     wm.set_config_path(path.clone(), Some(device_manager::fingerprint(&path)));
     wm.show_welcome();
-    wm.welcome.remotes.push(crate::welcome::WelcomeRemote { kind: crate::welcome::WelcomeRemoteKind::GameStream, host: "192.168.1.20".to_string(), port: 47989 });
+    wm.welcome.remotes.push(crate::welcome::WelcomeRemote { kind: crate::welcome::WelcomeRemoteKind::GameStream, host: "192.168.1.20".to_string(), port: 47989, incus: None });
     wm.apply_welcome_action(crate::welcome::WelcomeAction::Start);
     assert!(wm.welcome.is_saving());
     // Skip is ignored while the first config is being written.
@@ -117,3 +118,22 @@ fn welcome_start_writes_first_config_and_requests_restart() {
     assert!(crate::config_save::restart_requested());
 }
 
+
+#[test]
+fn the_incus_list_arriving_asks_for_a_redraw() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    wm.show_welcome();
+    // Only the Incus list is on its way.
+    wm.welcome.refresh_without_cards();
+    wm.welcome.incus_picker = crate::incus_picker::IncusPicker::with_lister(std::sync::Arc::new(
+        crate::incus_picker::fake_listing,
+    ));
+    wm.welcome.set_remote_kind(crate::welcome::WelcomeRemoteKind::Incus);
+    let redrawn = (0..500).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        wm.poll_welcome()
+    });
+    assert!(redrawn, "the list arrived without a redraw");
+    assert!(!wm.poll_welcome(), "once");
+}

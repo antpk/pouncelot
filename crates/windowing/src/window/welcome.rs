@@ -6,7 +6,9 @@
 //! worker thread via [`crate::source_editor::PickerCache`] — never on the
 //! winit render thread.
 
-use crate::source_editor::{new_rdp_source, new_remote_source, new_spice_source, new_vnc_source, PickerCache};
+use crate::incus_list::{self, AddedSuffix, IncusListClick};
+use crate::incus_picker::{IncusPicker, PickerRow};
+use crate::source_editor::{new_incus_source, new_rdp_source, new_remote_source, new_spice_source, new_vnc_source, PickerCache};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Order, RichText, Sense, Vec2};
 use pouncelot_config::{AppConfig, ConfigDevice};
 
@@ -17,13 +19,15 @@ const DEFAULT_VNC_PORT: u16 = 5900;
 /// Default SPICE port, used until the user edits it (story 10, task 3d).
 const DEFAULT_SPICE_PORT: u16 = 5900;
 
-/// The kinds offered in the add-remote row, in display order.
-fn remote_kinds() -> [WelcomeRemoteKind; 4] {
+/// The kinds offered in the add-remote row, in display order. Incus comes
+/// last: it is picked from the VM list, not from the host/port row.
+fn remote_kinds() -> [WelcomeRemoteKind; 5] {
     [
         WelcomeRemoteKind::GameStream,
         WelcomeRemoteKind::Vnc,
         WelcomeRemoteKind::Spice,
         WelcomeRemoteKind::Rdp,
+        WelcomeRemoteKind::Incus,
     ]
 }
 
@@ -34,27 +38,43 @@ fn remote_kind_label(kind: WelcomeRemoteKind) -> &'static str {
         WelcomeRemoteKind::Vnc => "VNC",
         WelcomeRemoteKind::Spice => "SPICE",
         WelcomeRemoteKind::Rdp => "Windows (RDP)",
+        WelcomeRemoteKind::Incus => "Incus VM",
     }
 }
 
-/// The default port for a kind.
-fn default_port_for(kind: WelcomeRemoteKind) -> u16 {
+/// The default port for a kind. Incus has no port of its own.
+fn default_port_for(kind: WelcomeRemoteKind) -> Option<u16> {
     match kind {
-        WelcomeRemoteKind::GameStream => DEFAULT_GAMESTREAM_PORT,
-        WelcomeRemoteKind::Vnc => DEFAULT_VNC_PORT,
-        WelcomeRemoteKind::Spice => DEFAULT_SPICE_PORT,
-        WelcomeRemoteKind::Rdp => crate::rdp_editor::DEFAULT_RDP_PORT,
+        WelcomeRemoteKind::GameStream => Some(DEFAULT_GAMESTREAM_PORT),
+        WelcomeRemoteKind::Vnc => Some(DEFAULT_VNC_PORT),
+        WelcomeRemoteKind::Spice => Some(DEFAULT_SPICE_PORT),
+        WelcomeRemoteKind::Rdp => Some(crate::rdp_editor::DEFAULT_RDP_PORT),
+        WelcomeRemoteKind::Incus => None,
+    }
+}
+
+/// The line of an added remote.
+fn remote_row_text(remote: &WelcomeRemote) -> String {
+    let label = remote_kind_label(remote.kind);
+    match &remote.incus {
+        Some(incus) if incus.project == "default" => {
+            format!("{label} {} on {}", incus.instance, incus.remote)
+        }
+        Some(incus) => format!("{label} {} ({}) on {}", incus.instance, incus.project, incus.remote),
+        None => format!("{label} {}:{}", remote.host, remote.port),
     }
 }
 
 /// The inclusive port range for a kind. GameStream/Sunshine refuses ports
-/// below 6; VNC and SPICE accept any real port (1-65535).
+/// below 6; VNC and SPICE accept any real port (1-65535). Incus shows no
+/// port box.
 fn port_range_for(kind: WelcomeRemoteKind) -> (u16, u16) {
     match kind {
         WelcomeRemoteKind::GameStream => (6, 65535),
         WelcomeRemoteKind::Vnc => (1, 65535),
         WelcomeRemoteKind::Spice => (1, 65535),
         WelcomeRemoteKind::Rdp => (1, 65535),
+        WelcomeRemoteKind::Incus => (1, 65535),
     }
 }
 
@@ -67,9 +87,18 @@ const ICON_PNG: &[u8] = include_bytes!("../../../../assets/pouncelot-128.png");
 /// The host box of the row that adds a remote machine.
 const HOST_FIELD: &str = "welcome-host-field";
 
-/// Fixed frame size in points (the panel does not rescale with the window).
+/// Frame size in points (the panel does not rescale with the window, it
+/// only shrinks to fit a window that is smaller).
 const FRAME_W: f32 = 900.0;
 const FRAME_H: f32 = 540.0;
+/// Space between the frame's content and its edge, and around the frame.
+const FRAME_PADDING: i8 = 20;
+const FRAME_MARGIN: f32 = 8.0;
+/// Below this width the footer's hint gets a line of its own.
+const NARROW_FOOTER_W: f32 = 760.0;
+/// Height of the Incus VM list, small enough that the Add button below it
+/// stays in view.
+const VM_LIST_HEIGHT: f32 = 160.0;
 const FRAME_CORNER_RADIUS: u8 = 12;
 const FRAME_FILL: Color32 = Color32::from_black_alpha(240);
 const BACKDROP: Color32 = Color32::from_black_alpha(160);
@@ -105,6 +134,8 @@ pub enum WelcomeRemoteKind {
     /// SPICE (story 10, task 3d, row F4).
     Spice,
     Rdp,
+    /// A virtual machine on an Incus server, picked from the VM list.
+    Incus,
 }
 
 /// One manually added remote PC.
@@ -115,6 +146,9 @@ pub struct WelcomeRemote {
     pub host: String,
     /// Port for this kind.
     pub port: u16,
+    /// The Incus VM identity (remote, project, instance) for
+    /// [`WelcomeRemoteKind::Incus`]; `None` for every other kind.
+    pub incus: Option<pouncelot_config::SpiceIncusConfig>,
 }
 
 /// What the user asked the footer buttons to do.
@@ -135,14 +169,24 @@ pub struct WelcomeScreen {
     /// combo popups draw above the screen.
     raise_pending: bool,
     picker: PickerCache,
+    /// The Incus VM list, asked when the user picks the Incus kind. Own
+    /// one list for the whole screen; the lister only runs once a kind is
+    /// chosen, so a fake lister can be put in before that in tests.
+    pub(crate) incus_picker: IncusPicker,
     /// Card rows in picker order.
     pub rows: Vec<WelcomeRow>,
-    /// Remotes added through the host/port row.
+    /// Remotes added through the host/port row and the VM list.
     pub remotes: Vec<WelcomeRemote>,
     host_buf: String,
     port_buf: u16,
     /// The kind selected in the add-remote row (plan 2).
     remote_kind: WelcomeRemoteKind,
+    /// The VM highlighted in the Incus list: remote, project, instance.
+    selected_vm: Option<(String, String, String)>,
+    /// The kind the port buffer last followed. Incus has no port, so the
+    /// buffer keeps belonging to the kind it had before Incus was picked;
+    /// VNC -> Incus -> RDP then gives the same port as VNC -> RDP.
+    port_owner: WelcomeRemoteKind,
     status: Option<Result<(), String>>,
     saving: bool,
     /// K3: raised whenever the card rows change (a discovery sync adds,
@@ -158,11 +202,14 @@ impl Default for WelcomeScreen {
             open: false,
             raise_pending: false,
             picker: PickerCache::default(),
+            incus_picker: IncusPicker::default(),
             rows: Vec::new(),
             remotes: Vec::new(),
             host_buf: String::new(),
             port_buf: DEFAULT_GAMESTREAM_PORT,
             remote_kind: WelcomeRemoteKind::default(),
+            selected_vm: None,
+            port_owner: WelcomeRemoteKind::default(),
             status: None,
             saving: false,
             rows_generation: 0,
@@ -183,14 +230,22 @@ impl WelcomeScreen {
         self.open
     }
 
-    /// Hide the screen.
+    /// Hide the screen. A list still in flight is dropped with it.
     pub fn close(&mut self) {
         self.open = false;
+        self.incus_picker.close();
     }
 
     /// Restart device discovery (the "Refresh" button).
     pub fn refresh(&mut self) {
         self.picker.refresh(Vec::new());
+    }
+
+    /// Forget a card discovery in flight, so that a test picture does not
+    /// show this computer's devices.
+    #[cfg(test)]
+    pub(crate) fn refresh_without_cards(&mut self) {
+        self.picker = PickerCache::default();
     }
 
     /// K3: the card-rows counter for the clipboard paste token.
@@ -203,12 +258,33 @@ impl WelcomeScreen {
         self.picker.loading
     }
 
-    /// Apply a pending discovery reply, if one arrived.
-    pub fn poll(&mut self) {
+    /// Apply a pending discovery reply, if one arrived. Returns true when
+    /// the Incus VM list arrived this call, so the caller can repaint.
+    pub fn poll(&mut self) -> bool {
         if self.picker.poll() {
             let cards = self.picker.cards.clone();
             self.sync_rows(&cards);
         }
+        // The list reply marks the VMs that are already remotes; the
+        // devices come from the remotes themselves, never from a config.
+        let incus_devices = self.incus_devices();
+        self.incus_picker.poll(&incus_devices)
+    }
+
+    /// The Incus remotes as config devices, for `IncusPicker::mark_added`.
+    fn incus_devices(&self) -> Vec<ConfigDevice> {
+        self.remotes
+            .iter()
+            .filter_map(|remote| {
+                let incus = remote.incus.as_ref()?;
+                let mut device = ConfigDevice::with_defaults(&remote.host, "");
+                device
+                    .spice
+                    .get_or_insert_with(pouncelot_config::SpiceConfig::default)
+                    .incus = Some(incus.clone());
+                Some(device)
+            })
+            .collect()
     }
 
     /// Rebuild rows in card order. A row whose by-id already existed keeps
@@ -250,8 +326,13 @@ impl WelcomeScreen {
     }
 
     /// Turn the host buffer into a remote entry. Returns false (and keeps
-    /// the buffer) when the trimmed host is empty.
+    /// the buffer) when the trimmed host is empty, or when the selected kind
+    /// is Incus: an Incus remote names a VM on a server and comes from the
+    /// VM list ([`Self::add_incus_vm`]), never from the host/port row.
     pub fn add_remote(&mut self) -> bool {
+        if self.remote_kind == WelcomeRemoteKind::Incus {
+            return false;
+        }
         let host = self.host_buf.trim();
         if host.is_empty() || pouncelot_config::host_check::host_problem(host).is_some() {
             return false;
@@ -260,6 +341,7 @@ impl WelcomeScreen {
             kind: self.remote_kind,
             host: host.to_string(),
             port: self.port_buf,
+            incus: None,
         });
         self.host_buf.clear();
         // K3: a new row — a paste in flight belongs to the rows it asked in.
@@ -267,10 +349,47 @@ impl WelcomeScreen {
         true
     }
 
+    /// Add the listed VM as an Incus remote. Refused (false, nothing added)
+    /// when the VM is not in the current list or is already a remote; the
+    /// list marks it as added either way.
+    pub fn add_incus_vm(&mut self, remote: &str, project: &str, instance: &str) -> bool {
+        if !self.vm_addable(remote, project, instance) {
+            return false;
+        }
+        self.remotes.push(WelcomeRemote {
+            kind: WelcomeRemoteKind::Incus,
+            // The instance name reads best in the row; Incus has no port.
+            host: instance.to_string(),
+            port: 0,
+            incus: Some(pouncelot_config::SpiceIncusConfig {
+                remote: remote.to_string(),
+                project: project.to_string(),
+                instance: instance.to_string(),
+            }),
+        });
+        // The list row shows the VM as added from now on.
+        let devices = self.incus_devices();
+        self.incus_picker.mark_added(&devices);
+        // K3: a new row — a paste in flight belongs to the rows it asked in.
+        self.rows_generation = self.rows_generation.wrapping_add(1);
+        true
+    }
+
+    /// The VM is in the current list and is not a remote yet.
+    fn vm_addable(&self, remote: &str, project: &str, instance: &str) -> bool {
+        self.incus_picker.rows().iter().any(|row| {
+            matches!(row, PickerRow::Vm { remote: r, project: p, instance: i, added_as: None, .. }
+                if r == remote && p == project && i == instance)
+        })
+    }
+
     /// Drop the remote at `index`; out-of-range indices are a no-op.
     pub fn remove_remote(&mut self, index: usize) {
         if index < self.remotes.len() {
             self.remotes.remove(index);
+            // The VM is pickable again once its remote is gone.
+            let devices = self.incus_devices();
+            self.incus_picker.mark_added(&devices);
             // K3: a row went away — the rows under it shifted up.
             self.rows_generation = self.rows_generation.wrapping_add(1);
         }
@@ -279,15 +398,29 @@ impl WelcomeScreen {
     /// Change the kind selected in the add-remote row (plan C2). A port
     /// still at the old kind's default follows to the new kind's default;
     /// an edited port is kept but clamped into the new kind's range.
+    /// Incus has no port: picking it leaves the buffer alone (and still
+    /// belonging to the kind before it), and asks the Incus list — but only
+    /// when there is no list and no message yet, the rule the settings add
+    /// chooser uses.
     pub fn set_remote_kind(&mut self, kind: WelcomeRemoteKind) {
         if self.remote_kind == kind {
             return;
         }
-        if self.port_buf == default_port_for(self.remote_kind) {
-            self.port_buf = default_port_for(kind);
+        if kind == WelcomeRemoteKind::Incus {
+            self.remote_kind = kind;
+            if self.incus_picker.rows().is_empty() && self.incus_picker.message().is_none() {
+                self.incus_picker.refresh();
+            }
+            return;
+        }
+        if default_port_for(self.port_owner) == Some(self.port_buf) {
+            if let Some(default) = default_port_for(kind) {
+                self.port_buf = default;
+            }
         }
         let (min, max) = port_range_for(kind);
         self.port_buf = self.port_buf.clamp(min, max);
+        self.port_owner = kind;
         self.remote_kind = kind;
     }
 
@@ -322,6 +455,12 @@ impl WelcomeScreen {
                 WelcomeRemoteKind::Vnc => new_vnc_source(&remote.host, remote.port, &names),
                 WelcomeRemoteKind::Spice => new_spice_source(&remote.host, remote.port, &names),
                 WelcomeRemoteKind::Rdp => new_rdp_source(&remote.host, remote.port, &names),
+                WelcomeRemoteKind::Incus => match remote.incus.as_ref() {
+                    Some(incus) => {
+                        new_incus_source(&incus.remote, &incus.project, &incus.instance, &names)
+                    }
+                    None => None,
+                },
             };
             if let Some(device) = device {
                 names.push(device.name.clone());
@@ -385,15 +524,19 @@ impl WelcomeScreen {
                 egui::Frame::new()
                     .fill(FRAME_FILL)
                     .corner_radius(CornerRadius::same(FRAME_CORNER_RADIUS))
-                    .inner_margin(Margin::same(20))
+                    .inner_margin(Margin::same(FRAME_PADDING))
                     .show(ui, |ui| {
-                        // Fixed size: the layout never depends on content.
-                        let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(FRAME_W, FRAME_H),
-                            Sense::hover(),
+                        // The size depends on the window only, never on the
+                        // content.
+                        let edge = 2.0 * (f32::from(FRAME_PADDING) + FRAME_MARGIN);
+                        let size = Vec2::new(
+                            FRAME_W.min(viewport.width() - edge).max(1.0),
+                            FRAME_H.min(viewport.height() - edge).max(1.0),
                         );
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                         // Body on top, footer pinned to the bottom edge.
-                        let footer_h = 64.0;
+                        let footer_h: f32 = if size.x < NARROW_FOOTER_W { 96.0 } else { 64.0 };
+                        let footer_h = footer_h.min(size.y);
                         let body_rect = egui::Rect::from_min_max(
                             rect.min,
                             egui::pos2(rect.max.x, rect.max.y - footer_h),
@@ -404,7 +547,10 @@ impl WelcomeScreen {
                         );
                         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
                         body.set_clip_rect(body_rect);
-                        self.render_body(&mut body);
+                        egui::ScrollArea::vertical()
+                            .id_salt("welcome-body")
+                            .auto_shrink([false, false])
+                            .show(&mut body, |ui| self.render_body(ui));
                         let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
                         footer.set_clip_rect(footer_rect);
                         self.render_footer(&mut footer, &mut action);
@@ -467,7 +613,7 @@ impl WelcomeScreen {
                 .max_height(240.0)
                 .show(ui, |ui| {
                     for row in self.rows.iter_mut() {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut row.ticked, "");
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -495,11 +641,11 @@ impl WelcomeScreen {
 
         // ---- Remote PCs ----------------------------------------------
         ui.label(
-            RichText::new("Remote PCs (Sunshine / GameStream, VNC, SPICE)")
+            RichText::new("Remote machines")
                 .strong()
                 .size(18.0),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             crate::settings_sections::combo_box("welcome-remote-kind-combo", 1.0)
                 .selected_text(remote_kind_label(self.remote_kind))
                 .show_ui(ui, |ui| {
@@ -512,6 +658,10 @@ impl WelcomeScreen {
                         }
                     }
                 });
+            // An Incus VM is picked from a list: it has no address to type.
+            if self.remote_kind == WelcomeRemoteKind::Incus {
+                return;
+            }
             ui.add(
                 crate::egui_look::text_field(
                     egui::TextEdit::singleline(&mut self.host_buf)
@@ -526,17 +676,16 @@ impl WelcomeScreen {
                 self.add_remote();
             }
         });
-        let typing = ui.memory(|m| m.has_focus(egui::Id::unique(HOST_FIELD)));
-        crate::settings_sections::host_problem_line(ui, 1.0, &self.host_buf, typing);
+        if self.remote_kind == WelcomeRemoteKind::Incus {
+            self.render_vm_picker(ui);
+        } else {
+            let typing = ui.memory(|m| m.has_focus(egui::Id::unique(HOST_FIELD)));
+            crate::settings_sections::host_problem_line(ui, 1.0, &self.host_buf, typing);
+        }
         let mut remove_index = None;
         for (index, remote) in self.remotes.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "{} {}:{}",
-                    remote_kind_label(remote.kind),
-                    remote.host,
-                    remote.port
-                ));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(remote_row_text(remote));
                 if ui.button("Remove").clicked() {
                     remove_index = Some(index);
                 }
@@ -548,6 +697,35 @@ impl WelcomeScreen {
 
     }
 
+    /// The Incus VM list of the settings and the button that adds the
+    /// highlighted VM. Nothing here waits for a server.
+    fn render_vm_picker(&mut self, ui: &mut egui::Ui) {
+        let click = incus_list::show(
+            ui,
+            1.0,
+            &self.incus_picker,
+            self.selected_vm.as_ref(),
+            AddedSuffix::AlreadyAdded,
+            VM_LIST_HEIGHT,
+        );
+        match click {
+            Some(IncusListClick::SelectVm(remote, project, instance)) => {
+                self.selected_vm = Some((remote, project, instance));
+            }
+            Some(IncusListClick::Refresh) => self.incus_picker.refresh(),
+            None => {}
+        }
+        let can_add = self
+            .selected_vm
+            .as_ref()
+            .is_some_and(|(remote, project, instance)| self.vm_addable(remote, project, instance));
+        if ui.add_enabled(can_add, egui::Button::new("Add")).clicked() {
+            if let Some((remote, project, instance)) = self.selected_vm.take() {
+                self.add_incus_vm(&remote, &project, &instance);
+            }
+        }
+    }
+
     /// Status line and the two buttons, pinned to the bottom of the frame.
     fn render_footer(&mut self, ui: &mut egui::Ui, action: &mut WelcomeAction) {
         crate::settings_sections::apply_form_style(ui, 1.0);
@@ -556,6 +734,13 @@ impl WelcomeScreen {
             ui.label(RichText::new("Saving…"));
         } else if let Some(Err(message)) = self.status.as_ref() {
             ui.colored_label(STATUS_ERROR, message.as_str());
+        }
+        let hint = RichText::new("Skip runs without sources and writes nothing; press F12 later.")
+            .size(16.0)
+            .weak();
+        let narrow = ui.available_width() < NARROW_FOOTER_W;
+        if narrow {
+            ui.label(hint.clone());
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
@@ -567,19 +752,52 @@ impl WelcomeScreen {
             if ui.add_enabled(!self.saving, egui::Button::new("Skip for now")).clicked() {
                 *action = WelcomeAction::Skip;
             }
-            ui.label(
-                RichText::new("Skip runs without sources and writes nothing; press F12 later.")
-                    .size(16.0)
-                    .weak(),
-            );
+            if !narrow {
+                ui.label(hint);
+            }
         });
     }
 }
 
 #[cfg(test)]
+#[path = "welcome_incus_tests.rs"]
+mod incus_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::incus_picker::fake_listing;
     use device_manager::CaptureCandidate;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A welcome screen whose Incus list is a fake (one VM `app` on the
+    /// server `lab`, built by `incus_picker::fake_listing`): the lister
+    /// only runs when a kind is chosen, so every test that picks Incus
+    /// puts one of these in first — never the real Incus client settings.
+    fn fake_incus_screen() -> WelcomeScreen {
+        let mut screen = WelcomeScreen::default();
+        screen.incus_picker = IncusPicker::with_lister(Arc::new(fake_listing));
+        screen
+    }
+
+    /// Poll until the fake Incus list arrives (or fail after five seconds).
+    fn wait_for_incus(screen: &mut WelcomeScreen) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !screen.poll() {
+            assert!(Instant::now() < end, "the fake Incus list never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The `added_as` mark of the first VM row, if there is one.
+    fn incus_added_as(screen: &WelcomeScreen) -> Option<Option<usize>> {
+        screen.incus_picker.rows().iter().find_map(|row| match row {
+            PickerRow::Vm { added_as, .. } => Some(*added_as),
+            PickerRow::Note { .. } => None,
+        })
+    }
 
     fn candidate(by_id: &str, display_name: &str, connected: bool) -> CaptureCandidate {
         CaptureCandidate {
@@ -788,6 +1006,152 @@ mod tests {
             let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
             assert!(errors.is_empty(), "{name}: welcome output must validate: {errors:?}");
         }
+    }
+
+    /// Choosing Incus asks the list once; picking another kind and back
+    /// does not ask again while the list is there.
+    #[test]
+    fn choosing_incus_asks_the_list_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut screen = WelcomeScreen::default();
+        screen.incus_picker = IncusPicker::with_lister(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            fake_listing()
+        }));
+        assert!(!screen.incus_picker.is_loading());
+
+        screen.set_remote_kind(WelcomeRemoteKind::Incus);
+        assert!(screen.incus_picker.is_loading(), "choosing Incus starts the list");
+        wait_for_incus(&mut screen);
+        assert!(!screen.incus_picker.is_loading());
+        assert_eq!(screen.incus_picker.rows().len(), 1);
+
+        // The list is already there, so picking Incus again does not ask.
+        screen.set_remote_kind(WelcomeRemoteKind::Vnc);
+        screen.set_remote_kind(WelcomeRemoteKind::Incus);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the list is asked once");
+        assert_eq!(screen.incus_picker.rows().len(), 1);
+    }
+
+    /// A listed VM is added as an Incus remote and marked as added in the
+    /// list; the same VM again and an unlisted VM are refused.
+    #[test]
+    fn add_incus_vm_adds_once_and_refuses_the_rest() {
+        let mut screen = fake_incus_screen();
+        screen.set_remote_kind(WelcomeRemoteKind::Incus);
+        wait_for_incus(&mut screen);
+        assert_eq!(incus_added_as(&screen), Some(None));
+
+        let generation = screen.rows_generation();
+        assert!(screen.add_incus_vm("lab", "default", "app"));
+        assert_eq!(screen.remotes.len(), 1);
+        let remote = &screen.remotes[0];
+        assert_eq!(remote.kind, WelcomeRemoteKind::Incus);
+        assert_eq!(remote.host, "app", "the instance name reads best in the row");
+        assert_eq!(remote.port, 0, "Incus has no port");
+        assert_eq!(
+            remote.incus.as_ref().expect("incus identity"),
+            &pouncelot_config::SpiceIncusConfig {
+                remote: "lab".to_string(),
+                project: "default".to_string(),
+                instance: "app".to_string(),
+            }
+        );
+        assert_eq!(screen.rows_generation(), generation.wrapping_add(1));
+        assert_eq!(incus_added_as(&screen), Some(Some(0)), "the list row is marked");
+
+        // The same VM again is refused; unlisted VMs are refused too.
+        assert!(!screen.add_incus_vm("lab", "default", "app"));
+        assert!(!screen.add_incus_vm("lab", "default", "other"));
+        assert!(!screen.add_incus_vm("elsewhere", "default", "app"));
+        assert_eq!(screen.remotes.len(), 1);
+    }
+
+    /// Removing the remote makes the VM pickable again, and it can be added
+    /// once more.
+    #[test]
+    fn remove_remote_marks_the_incus_vm_pickable_again() {
+        let mut screen = fake_incus_screen();
+        screen.set_remote_kind(WelcomeRemoteKind::Incus);
+        wait_for_incus(&mut screen);
+        assert!(screen.add_incus_vm("lab", "default", "app"));
+        assert_eq!(incus_added_as(&screen), Some(Some(0)));
+
+        let generation = screen.rows_generation();
+        screen.remove_remote(0);
+        assert!(screen.remotes.is_empty());
+        assert_eq!(incus_added_as(&screen), Some(None), "the VM is pickable again");
+        assert_eq!(screen.rows_generation(), generation.wrapping_add(1));
+        assert!(screen.add_incus_vm("lab", "default", "app"));
+    }
+
+    /// The built config writes the Incus remote through `new_incus_source`,
+    /// with a name unique against the other remotes, and it validates.
+    #[test]
+    fn build_config_writes_incus_sources_with_unique_names() {
+        let mut screen = fake_incus_screen();
+        screen.set_remote_kind(WelcomeRemoteKind::Incus);
+        wait_for_incus(&mut screen);
+        assert!(screen.add_incus_vm("lab", "default", "app"));
+        // A GameStream remote on a host named like the VM keeps the names
+        // unique in the built config.
+        screen.set_remote_kind(WelcomeRemoteKind::GameStream);
+        screen.host_buf = "app".to_string();
+        assert!(screen.add_remote());
+
+        let config = screen.build_config(&AppConfig::default());
+        assert_eq!(config.devices.len(), 2);
+        assert_eq!(config.devices[0].name, "app");
+        let incus = config.devices[0]
+            .spice
+            .as_ref()
+            .expect("spice block")
+            .incus
+            .as_ref()
+            .expect("incus block");
+        assert_eq!(incus.remote, "lab");
+        assert_eq!(incus.project, "default");
+        assert_eq!(incus.instance, "app");
+        assert_eq!(config.devices[1].name, "app (2)");
+        assert!(config.devices[1].gamestream.is_some());
+        let errors: Vec<String> = config.validate_all().into_iter().map(|e| e.path).collect();
+        assert!(errors.is_empty(), "welcome output must validate: {errors:?}");
+    }
+
+    /// "Save and start" never depends on the Incus list: a ticked card is
+    /// enough while the list is still being fetched.
+    #[test]
+    fn save_and_start_never_depends_on_the_incus_list() {
+        let mut screen = fake_incus_screen();
+        screen.sync_rows(&[candidate("/dev/v4l/by-id/aaaa", "Card A", true)]);
+        screen.set_remote_kind(WelcomeRemoteKind::Incus);
+        assert!(screen.incus_picker.is_loading(), "the list is still being fetched");
+        assert!(screen.can_start(), "a ticked card is enough while the list loads");
+        assert!(!screen.is_saving());
+    }
+
+    /// Choosing Incus does not change the port: VNC -> Incus -> RDP gives
+    /// the same port as VNC -> RDP, and the host/port row never adds an
+    /// Incus remote.
+    #[test]
+    fn choosing_incus_leaves_the_port_for_the_next_kind() {
+        let mut screen = fake_incus_screen();
+        screen.set_remote_kind(WelcomeRemoteKind::Vnc);
+        assert_eq!(screen.port_buf, DEFAULT_VNC_PORT);
+        screen.set_remote_kind(WelcomeRemoteKind::Incus);
+        wait_for_incus(&mut screen);
+        assert_eq!(screen.port_buf, DEFAULT_VNC_PORT, "choosing Incus keeps the port");
+        assert!(!screen.add_remote(), "the host/port row never adds an Incus remote");
+        screen.set_remote_kind(WelcomeRemoteKind::Rdp);
+        assert_eq!(screen.port_buf, crate::rdp_editor::DEFAULT_RDP_PORT);
+
+        // The same path without Incus lands on the same port.
+        let mut direct = WelcomeScreen::default();
+        direct.set_remote_kind(WelcomeRemoteKind::Vnc);
+        direct.set_remote_kind(WelcomeRemoteKind::Rdp);
+        assert_eq!(direct.port_buf, screen.port_buf);
     }
 
     /// C2: the port follows the kind while it is still the old kind's
