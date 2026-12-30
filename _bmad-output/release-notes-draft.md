@@ -5,8 +5,8 @@ Pouncelot 0.2.0 adds Windows machines over Remote Desktop, sound from virtual ma
 | | |
 |:---:|---|
 | <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/pouncelot.svg" alt="Woodsy" width="72"><br>**Woodsy** | "Pick a source and I take the controls for you, if you ask me to. Bow tie on." |
-| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/cat-link.svg" alt="Link" width="72"><br>**Link** | "Windows now talks over Remote Desktop, out loud. I sat on the cable until it did." |
-| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/cat-emma.svg" alt="Emma" width="72"><br>**Emma** | "The sound went missing and now comes back by itself. I was nowhere near it." |
+| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/cat-link.svg" alt="Link" width="72"><br>**Link** | "My first job in the app: sit by 'Connecting…'. I have trained for this all my life." |
+| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.0/assets/cat-emma.svg" alt="Emma" width="72"><br>**Emma** | "My first job in the app: stand next to the errors. I was still nowhere near it." |
 
 ## Downloads
 
@@ -21,6 +21,7 @@ The files are not signed, so Windows and macOS warn the first time. [How to open
 ## What is new
 
 - **Windows machines over Remote Desktop (RDP)**, with sound.
+- **Link and Emma are in the app.** Link keeps you company while it connects or waits, Emma when something went wrong: a big cat in the middle while there is no picture, a small one in the corner over the last picture. Pages that ask you for something have no cat.
 - **Sound from SPICE and Incus virtual machines.**
 - **Incus virtual machines on Windows.**
 - **Take control when you pick a source.** Switch it on per source in the list (`F2`), with `C`, or in the source's settings.
