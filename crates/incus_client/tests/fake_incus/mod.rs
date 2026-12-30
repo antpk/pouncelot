@@ -128,6 +128,8 @@ pub enum StartMode {
     Pending,
     /// The connection of the wait closes without an answer.
     Vanish,
+    /// The server no longer knows the operation, as after its restart.
+    Forget,
     /// The PUT itself is answered with this status and error text.
     Refuse(u16, String),
 }
@@ -420,6 +422,11 @@ async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, state: Arc<M
         let mode = lock(&state).start.clone();
         let (code, error) = match mode {
             StartMode::Vanish => return,
+            StartMode::Forget => {
+                let answer = r#"{"type":"error","error":"Operation not found","error_code":404}"#;
+                let _ = write_simple(&mut tls, 404, answer).await;
+                return;
+            }
             StartMode::Pending => (103, String::new()),
             StartMode::Fail(reason) => (400, reason),
             StartMode::Succeed | StartMode::Refuse(..) => {

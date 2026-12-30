@@ -373,7 +373,7 @@ fn save_password(running: &TestLoop) {
 }
 
 /// A "Start VM" click goes to the running source, once, and after a switch
-/// in the same batch to the new one, which decides by the VM's name.
+/// to the new one, which decides by the VM's name.
 #[test]
 fn a_start_goes_once_to_the_current_source() {
     let running = start(vec![desk(), game()], |_| {});
@@ -386,8 +386,8 @@ fn a_start_goes_once_to_the_current_source() {
     assert!(script().calls.iter().all(|call| !call.contains(" start ")));
     ask("r/p/vm");
     wait_calls(&running, "desk start r/p/vm", 1);
+    // Sent right behind the switch: the two keep their order.
     switch(&running, 1);
-    wait_calls(&running, "game open -", 1);
     ask("r/p/late");
     wait_calls(&running, "game start r/p/late", 1);
     settle();

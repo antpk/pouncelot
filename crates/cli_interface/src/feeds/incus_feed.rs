@@ -185,6 +185,10 @@ impl IncusHandle {
     /// a second ask finds it starting already.
     pub fn request_start(&self, vm: &str) {
         let mut state = lock(&self.0);
+        // A dropped source starts nothing.
+        if state.wake.is_none() {
+            return;
+        }
         let offered = state.status.as_ref().and_then(NetworkFeedStatus::startable_vm);
         if offered != Some(vm) {
             return;
@@ -434,7 +438,20 @@ impl Opener {
         // Why the last start did not work, while the VM stays stopped.
         let mut problem: Option<StartProblem> = None;
         loop {
-            let wanted = std::mem::take(&mut lock(&self.handle.0).start_wanted);
+            let wanted = {
+                let mut state = lock(&self.handle.0);
+                let wanted = std::mem::take(&mut state.start_wanted);
+                if wanted {
+                    // Dropped since the click: nothing is started for it.
+                    if state.wake.is_none() {
+                        return;
+                    }
+                    // The click's wake may still be queued; it must not cut
+                    // short the sleep that shows a failure.
+                    while wakes.try_recv().is_ok() {}
+                }
+                wanted
+            };
             if wanted {
                 problem = self.start_vm(&mut start);
                 // A source dropped meanwhile opens nothing more.
@@ -486,9 +503,13 @@ impl Opener {
                     {
                         let mut state = lock(&self.handle.0);
                         // A click that came during the opening keeps its
-                        // "Starting" and is acted on at once.
+                        // "Starting" and is acted on at once, unless the
+                        // opening found the VM not stopped after all.
                         if state.start_wanted {
-                            continue;
+                            if matches!(status, NetworkFeedStatus::VmStartable { .. }) {
+                                continue;
+                            }
+                            state.start_wanted = false;
                         }
                         state.waited |= status != NetworkFeedStatus::Connecting;
                         state.status = Some(status.clone());
@@ -507,6 +528,8 @@ impl Opener {
                 }
                 Next::End(action) => {
                     let mut state = lock(&self.handle.0);
+                    // No button stays for a thread that is gone.
+                    state.status = None;
                     state.open_error = Some((error, action));
                     return;
                 }
@@ -790,6 +813,89 @@ mod tests {
         vm.results.send(Ok(())).expect("answer");
         thread::sleep(Duration::from_millis(200));
         assert_eq!(*lock(&order), Vec::<&str>::new(), "a console was opened for a dropped source");
+    }
+
+    /// A VM whose second opening answers what the test sends, with a click
+    /// made while that opening runs. Returns the starts sent.
+    fn click_while_opening(vm: &str, answer: ApiError, then: impl FnOnce(&IncusHandle)) -> u32 {
+        let order = Order::default();
+        let (called_tx, called) = bounded(1);
+        let (answers_tx, answers) = bounded::<ApiError>(1);
+        let starts = Arc::new(Mutex::new(0));
+        let seen = Arc::clone(&starts);
+        let provider = IncusProvider::start_with(
+            vm.to_string(),
+            move || {
+                let _ = called_tx.send(());
+                Err(answers.recv_timeout(Duration::from_secs(5)).unwrap_or(ApiError::Stopped))
+            },
+            move || {
+                *lock(&seen) += 1;
+                Err(StartError::ServerGone)
+            },
+            screen(&order, false),
+            100,
+        );
+        let handle = provider.handle();
+        let next_call = || called.recv_timeout(Duration::from_secs(5)).expect("call");
+        next_call();
+        answers_tx.send(ApiError::Stopped).expect("answer");
+        next_call();
+        handle.request_start(vm);
+        answers_tx.send(answer).expect("answer");
+        then(&handle);
+        let starts = *lock(&starts);
+        starts
+    }
+
+    #[test]
+    fn a_click_while_opening_starts_only_a_vm_still_stopped() {
+        let starts = click_while_opening("r/p/during", ApiError::Stopped, |handle| {
+            let shown = startable("r/p/during", Some(StartProblem::ServerGone));
+            until("no reason shown", || handle.status() == Some(shown.clone()));
+            // The click's wake does not cut the time the reason is shown.
+            thread::sleep(Duration::from_millis(30));
+            assert_eq!(handle.status(), Some(shown.clone()));
+        });
+        assert_eq!(starts, 1);
+        for (vm, answer, status) in [
+            ("r/p/paused", ApiError::Paused, NetworkFeedStatus::VmPaused),
+            ("r/p/busy", ApiError::InUse, NetworkFeedStatus::ConsoleInUse),
+        ] {
+            let starts = click_while_opening(vm, answer, |handle| {
+                until("not shown", || handle.status() == Some(status.clone()));
+                thread::sleep(Duration::from_millis(100));
+            });
+            assert_eq!(starts, 0, "{vm}");
+        }
+    }
+
+    #[test]
+    fn a_reason_is_forgotten_once_the_vm_was_something_else() {
+        let paused = Arc::new(Mutex::new(false));
+        let asked = Arc::clone(&paused);
+        let order = Order::default();
+        let provider = IncusProvider::start_with(
+            "r/p/forget".to_string(),
+            move || match *lock(&asked) {
+                true => Err(ApiError::Paused),
+                false => Err(ApiError::Stopped),
+            },
+            || Err(StartError::ServerGone),
+            screen(&order, false),
+            100,
+        );
+        let handle = provider.handle();
+        let shows = |status: NetworkFeedStatus| {
+            until("not shown", || handle.status() == Some(status.clone()));
+        };
+        shows(startable("r/p/forget", None));
+        handle.request_start("r/p/forget");
+        shows(startable("r/p/forget", Some(StartProblem::ServerGone)));
+        *lock(&paused) = true;
+        shows(NetworkFeedStatus::VmPaused);
+        *lock(&paused) = false;
+        shows(startable("r/p/forget", None));
     }
 
     #[test]

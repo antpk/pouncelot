@@ -3,14 +3,14 @@ title: 'A "Start VM" button for a stopped Incus VM'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: in-progress
+status: in-review
 baseline_revision: '6d57f1ba'
 route: full
 route_source: auto
 risk: high
-review: ''
-review_source: ''
-lenses_ran: []
+review: thorough
+review_source: pinned
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 review_loop_iteration: 0
 context: ['AGENTS.md']
 ---
@@ -84,6 +84,65 @@ context: ['AGENTS.md']
 ## Plan Change Log
 
 ## Review Triage Log
+
+Lenses: B blind hunter, E edge-case hunter, A intent alignment, V verification gap (all four on Helium). "patch" rows are fixed on the branch.
+
+| Id | Finding | Verdict | Route | Evidence |
+|---|---|---|---|---|
+| B1 | A click during `open()` leaves a wake token that cuts the failure hold short | medium | patch | `continue` left the token in the channel; drained when the click is taken |
+| B2 | A start that succeeded may be followed by one more "stopped" answer | maybe-false | reject | Incus ends the operation after the VM process runs; a second click would get "already running", which counts as success. On the list for the real test |
+| B3 | A start dropped on a full channel logs "RetrySource dropped" | low | patch | own log line; the button stays, another click asks again |
+| B4 | Starts are applied after the batch's switches and lost on a restart of the source | low | reject | the driver sends only for the VM it waits on; a lost start is the safe direction |
+| B5 | A feed switch leaves the old button until the new status arrives | low | reject | a click then reaches the new driver, which ignores another VM's name |
+| B6 | The 0.5 s delay is not restarted on a new problem text or layout | low | reject | a new problem only follows "Starting…", which has no button, so the delay restarts |
+| B7 | Double click, click that raises the window, unarmed Ctrl+Enter swallowed | low | patch | double click: false, a second ask finds "Starting". Raising click: a click on a button is a click, as for Quit. Swallowed key: patched |
+| B8 | Corner button drawn while an error, "No sources" or a list is up | low | reject | the pill was already drawn there; a click or key does nothing with a list or settings open |
+| B9 | The settings file is read again at the click; local config errors read as server answers | low | reject | same read as every console opening; needs the file to change between two polls |
+| B10 | PUT outside the time limit; sync answer, 401 inside an operation, 502 | low | reject | the PUT has the request limit (10 s); a state change is always an operation; the rest ends as "could not start" with the button back |
+| B11 | Single quotes, unmatched quote, harmless words with "/" in the reason | low | reject | screen only, never logged; hiding too much is the safe direction |
+| B12 | A dropped source's thread polls up to 90 s | low | reject | read-only requests on a detached thread; the answer changes nothing |
+| B13 | Button looks enabled before it is armed; may leave a short window | low | reject | look approved by the owner; added a picture case with a 120-character reason: fits in all four sizes |
+| B14 | Failed start logs the waiting line twice | low | reject | one extra line after a failure |
+| B15 | Fake server does not check body or query; missing tests | false / low | patch | the body is asserted through `puts()`; missing tests added (see V) |
+| E1 | Stale wake token | medium | patch | same as B1 |
+| E2 | Source dropped between taking the click and sending | low | patch | `wake` checked under the same lock |
+| E3 | Click during `open()` that finds the VM paused or in use still starts it | medium | patch | kept only when the VM is still stopped; test added |
+| E4 | No cancellation of a running start | low | reject | as B12 |
+| E5 | `request_start` after drop sets "Starting" | low | patch | ignored when `wake` is gone |
+| E6 | A click can land after the thread ended for good | low | patch | the status is cleared at the end |
+| E7 | Waiting line logged twice | low | reject | as B14 |
+| E8 | PUT can run past a shorter limit | low | reject | only tests pass a shorter limit |
+| E9 | Operation id "." or ".." reads as "not found" | low | reject | needs a hostile server; the request is not sent |
+| E10 | Status codes 104, 108, 112 treated wrongly | false | reject | 112 is an instance state, not an operation's; cancelling is followed by a final code of 400 or above |
+| E11 | Certificate or config errors offer the button again | low | reject | the next poll ends the source with its own text |
+| E12 | Single-quoted path with spaces partly shown | low | reject | as B11 |
+| E13 | Missing remote reads as "VM not found" | low | reject | as B9 |
+| E14 | A start during the reconnect wait cuts it short | false | reject | reconnecting shows no button; a waiting Incus source never ends its stream |
+| E15 | Button armed at once when it comes back after control or settings | medium | patch | delay restarted on both; test added |
+| E16 | Button above the pill may reach the top bar in a short window | low | reject | the bar's hints are matched before the button; long-reason pictures stay clear of the bar |
+| E17 | Button beside the pill is taller than the pill | low | patch | the height handed to the pill above now includes it |
+| E18 | Message box cat check ignores the button's width | false | reject | the button is far narrower than the smallest window |
+| E19 | Status texts with a newline lose their cat | low | patch | wrapping applies only to the pill that may wrap |
+| E20 | Unarmed Ctrl+Enter swallowed | low | patch | returns false |
+| E21 | Claim: failure stays on screen | medium | patch | as B1 |
+| E22 | Claim: armed after 0.5 s; pictures without the button unchanged | medium | patch | as E15 and E19 |
+| A1 | Button under the text in the middle box, beside or above the pill | low | reject | agreed scope |
+| A2 | Server address read at the click | low | reject | as B9 |
+| A3 | A click right before a switch to a second source of the same VM starts it | low | reject | the same VM the user asked for |
+| A4 | Thread lives on after drop | low | reject | as B12 |
+| A5 | 403 inside an operation reads as "failed" | low | reject | Incus checks the right on the PUT itself |
+| A6 | Middle box does not wrap; no hover; delay not animated | false / low | reject | it wraps (`wrap_width`, see long-reason pictures); look approved |
+| A7 | "Starting…" until the next opening answers | low | reject | intended |
+| A8 | Hotkey consumes unarmed presses | low | patch | as E20 |
+| A9 | Seams are tested one by one, no window-to-server test | low | reject | each seam has its test; the real test with the owner covers the whole way |
+| V1 | 404 on the wait untested | low | patch | fake mode `Forget` |
+| V2 | Hiding during control untested | low | patch | test through `sync_top_bar` |
+| V3 | Start texts untested | low | patch | test added |
+| V4 | Reason kept off the log untested | low | patch | test added |
+| V5 | Same-batch switch and start not exercised | low | patch | the test now sends the start right behind the switch |
+| V6 | Click during `open()` and forgetting the reason untested | low | patch | two tests added |
+| V7 | Hotkey consumes unarmed presses | low | patch | as E20 |
+| V8 | No pictures for "not found" and "time limit" | low | patch | added |
 
 ## Design Notes
 

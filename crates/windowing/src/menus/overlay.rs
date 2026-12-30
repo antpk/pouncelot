@@ -975,7 +975,17 @@ impl Overlay {
     pub fn set_control_active(&mut self, active: bool) {
         if self.control_active != active {
             self.control_active = active;
+            if !active {
+                self.rearm_start_button();
+            }
             self.state_generation += 1;
+        }
+    }
+
+    /// A button that comes back into view has only just appeared.
+    fn rearm_start_button(&mut self) {
+        if let Some((_, since)) = &mut self.start_offered {
+            *since = Instant::now();
         }
     }
 
@@ -1063,6 +1073,9 @@ impl Overlay {
     pub fn set_modal_open(&mut self, modal_open: bool) {
         if self.modal_open != modal_open {
             self.modal_open = modal_open;
+            if !modal_open {
+                self.rearm_start_button();
+            }
             self.state_generation += 1;
         }
     }
@@ -2101,7 +2114,8 @@ impl Overlay {
         let gap = PILL_GAP * ui_scale(viewport);
         let beside = Pos2::new(pill.max.x + gap, pill.center().y - button.size.y / 2.0);
         let (min, height) = if beside.x + button.size.x <= viewport.max.x - OVERLAY_MARGIN {
-            (beside, pill.height())
+            // The button is centred on the pill and may stand above it.
+            (beside, pill.height().max((pill.height() + button.size.y) / 2.0))
         } else {
             let above = Pos2::new(pill.min.x, pill.min.y - gap - button.size.y);
             (above, pill.height() + gap + button.size.y)
@@ -2325,7 +2339,7 @@ fn paint_network_pill(
     let job = egui::text::LayoutJob::simple(text.to_owned(), font, with_alpha(color, entrance), wrap_width.max(0.0));
     let galley = p.ctx().fonts_mut(|f| f.layout_job(job));
     // A wrapped text takes no cat and gets corners, not round ends.
-    let wrapped = galley.rows.len() > 1;
+    let wrapped = wrap_width.is_finite() && galley.rows.len() > 1;
     let pad = pill_padding(viewport, text_size);
     let spinner_room = if spinner {
         2.0 * (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s + PILL_GAP * s

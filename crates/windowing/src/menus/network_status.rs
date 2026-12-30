@@ -293,4 +293,26 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn the_start_states_say_what_happened_and_what_can_be_done() {
+        let offered = |problem| NetworkFeedStatus::VmStartable {
+            vm: "r/p/vm".to_string(),
+            problem,
+        };
+        assert_eq!(offered(None).display(), NetworkFeedStatus::VmStopped.display());
+        assert_eq!(NetworkFeedStatus::VmStarting.display(), "Starting…");
+        assert_eq!(NetworkFeedStatus::VmStarting.startable_vm(), None);
+        for (problem, text, again) in [
+            (StartProblem::NotAllowed, "This Incus login may not start VMs", false),
+            (StartProblem::NotFound, "Could not start: VM not found", false),
+            (StartProblem::Failed("no memory".to_string()), "Could not start the VM: no memory", true),
+            (StartProblem::ServerGone, "The server did not answer while the VM was starting", true),
+            (StartProblem::TimedOut, "The VM has not started yet", true),
+        ] {
+            let status = offered(Some(problem));
+            assert_eq!(status.display(), text);
+            assert_eq!(status.startable_vm(), again.then_some("r/p/vm"), "{text}");
+        }
+    }
 }

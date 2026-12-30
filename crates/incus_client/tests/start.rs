@@ -88,6 +88,7 @@ fn each_way_it_can_fail() {
         (StartMode::Fail("Cannot allocate memory".into()), failed("Cannot allocate memory")),
         (StartMode::Fail(String::new()), failed("the server gave no reason")),
         (StartMode::Vanish, Err(StartError::ServerGone)),
+        (StartMode::Forget, Err(StartError::ServerGone)),
     ];
     for (mode, expected) in cases {
         let fake = fake(mode.clone());
@@ -142,4 +143,10 @@ fn a_start_that_takes_too_long_ends_with_the_time_limit() {
     // A server that answers at once is not asked without a pause.
     let waits = fake.requests().iter().filter(|(_, target)| target.contains("/wait?")).count();
     assert!((2..=4).contains(&waits), "{waits}");
+}
+
+#[test]
+fn the_logged_text_of_a_failure_leaves_out_the_servers_reason() {
+    let error = StartError::Failed("secret reason".to_owned());
+    assert_eq!(error.to_string(), "the start failed");
 }

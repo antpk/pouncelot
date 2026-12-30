@@ -154,7 +154,11 @@ fn start_vm_pages() {
         ("starting", Status::VmStarting, false),
         ("failed", offered(Some(failed)), true),
         ("server-gone", offered(Some(StartProblem::ServerGone)), true),
+        // As long as a reason gets (the client cuts it at 120 characters).
+        ("long-reason", offered(Some(StartProblem::Failed("no room left ".repeat(9)))), true),
         ("not-allowed", offered(Some(StartProblem::NotAllowed)), false),
+        ("not-found", offered(Some(StartProblem::NotFound)), false),
+        ("timed-out", offered(Some(StartProblem::TimedOut)), true),
     ];
     let sizes = [
         ([1280u32, 720], 1.0f32, "wide"),

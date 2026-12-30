@@ -7405,3 +7405,26 @@ fn start_vm_has_ctrl_enter_and_no_other_key() {
     assert!(!press(&mut app, ctrl, KeyCode::Enter), "no button drawn");
     assert!(starts(&rx).is_empty());
 }
+
+#[test]
+fn a_start_button_that_comes_back_has_only_just_appeared() {
+    let (mut app, rx) = app_with_start_button();
+    let armed = |app: &WindowAppHandler| {
+        let overlay = app.wm.overlay.as_ref().expect("an overlay");
+        overlay.start_vm_armed(Instant::now()).is_some()
+    };
+    assert!(armed(&app));
+    set_kvm(&mut app.wm, true);
+    app.wm.sync_top_bar();
+    assert!(!armed(&app), "during control");
+    set_kvm(&mut app.wm, false);
+    app.wm.sync_top_bar();
+    app.handle_bar_click(START_BUTTON);
+    assert!(starts(&rx).is_empty(), "right after control");
+
+    let (mut app, _rx) = app_with_start_button();
+    let overlay = app.wm.overlay.as_mut().expect("an overlay");
+    overlay.set_modal_open(true);
+    overlay.set_modal_open(false);
+    assert!(!armed(&app), "right after the settings");
+}

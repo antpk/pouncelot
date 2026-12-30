@@ -1835,15 +1835,15 @@ impl WindowManager {
     /// Ask the capture thread to start the VM the "Start VM" button is
     /// about. The window only asks: nothing on screen changes until the
     /// source says that it is starting.
-    fn start_shown_vm(&mut self) {
+    fn start_shown_vm(&mut self) -> bool {
         let vm = self
             .overlay
             .as_ref()
             .and_then(|overlay| overlay.start_vm_armed(Instant::now()))
             .map(str::to_owned);
-        if let Some(vm) = vm {
-            self.send_capture_command(crate::live_apply::CaptureCommand::StartVm { vm });
-        }
+        let Some(vm) = vm else { return false };
+        self.send_capture_command(crate::live_apply::CaptureCommand::StartVm { vm });
+        true
     }
 
     /// Whether a drag of the bar may move the window right now.
@@ -2875,6 +2875,12 @@ impl WindowManager {
                 // The channel may have got room since the retry above.
                 Ok(()) if is_switch => self.pending_capture_apply = None,
                 Ok(()) => {}
+                Err(crossbeam_channel::TrySendError::Full(
+                    crate::live_apply::CaptureCommand::StartVm { .. },
+                )) => {
+                    // The button stays; another click asks again.
+                    debug!("Capture channel full — StartVm dropped");
+                }
                 // The keyboard already goes to the new source: the picture
                 // must follow, so a switch is kept and sent later.
                 Err(crossbeam_channel::TrySendError::Full(kept)) if is_switch => {
@@ -4055,8 +4061,7 @@ impl WindowAppHandler {
         {
             return false;
         }
-        self.wm.start_shown_vm();
-        true
+        self.wm.start_shown_vm()
     }
 
     /// The full screen hotkey leg of [`Self::handle_keyboard_input`]: only on
@@ -4152,7 +4157,9 @@ impl WindowAppHandler {
                 }
             }
             Some(BarAction::Fullscreen) => self.wm.toggle_fullscreen(),
-            Some(BarAction::StartVm) => self.wm.start_shown_vm(),
+            Some(BarAction::StartVm) => {
+                self.wm.start_shown_vm();
+            }
             Some(BarAction::Quit) => {
                 info!("Quit clicked in the top bar - triggering graceful shutdown");
                 self.wm.request_shutdown();
