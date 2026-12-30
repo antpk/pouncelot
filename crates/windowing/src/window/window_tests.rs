@@ -4782,6 +4782,10 @@ fn the_overlay_learns_that_a_picture_is_shown() {
     assert!(shown(&wm));
     wm.picture_stopped();
     assert!(shown(&wm), "the last picture stays on screen");
+    let mut config = pouncelot_config::AppConfig::default();
+    config.devices = vec![pouncelot_config::ConfigDevice::with_defaults("A", "")];
+    wm.apply_sources(&config.devices, &[]);
+    assert!(!shown(&wm), "no source left, no picture");
 }
 
 // --- dragging the window by the bar ---

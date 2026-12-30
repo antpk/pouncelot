@@ -1330,7 +1330,9 @@ impl Overlay {
         self.render_error_overlay(&p, viewport, !centre_taken && !capture_problem_shown);
         // One place for the status at a time: the box, or the corner pill.
         let boxed = self.boxed_status(centre_taken);
-        if let Some((status, cat)) = boxed {
+        // The "Feed N" flash has the middle for its half second: the box
+        // comes after it, and the pill stays away meanwhile.
+        if let Some((status, cat)) = boxed.filter(|_| !self.has_feed_flash()) {
             self.render_status_box(&p, viewport, status, cat);
         }
         if self.no_sources && !centre_taken {
@@ -1448,7 +1450,7 @@ impl Overlay {
         let pad = 26.0 * s;
         let alpha = extras.alpha;
         let spinner_side = 2.0 * (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s;
-        let spinner_room = if extras.spinner_since.is_some() { spinner_side + 2.0 * PILL_GAP * s } else { 0.0 };
+        let spinner_room = if extras.spinner_since.is_some() { spinner_room(s) } else { 0.0 };
         let row = Vec2::new(galley.size().x + spinner_room, galley.size().y);
         let side = if self.picture_shown { CAT_SMALL } else { CAT_BIG } * s;
         let gap = 12.0 * s;
@@ -1474,7 +1476,7 @@ impl Overlay {
         let row_min = Pos2::new(panel.center().x - row.x / 2.0, panel.max.y - pad - row.y);
         if let Some(since) = extras.spinner_since {
             let center = row_min + Vec2::new(spinner_side / 2.0, row.y / 2.0);
-            paint_spinner(p, center, s, color, spinner_phase(since));
+            paint_spinner(p, center, s, with_alpha(color, alpha), spinner_phase(since));
         }
         // A centred galley's own rect starts left of its draw position.
         let galley_pos = row_min + Vec2::new(spinner_room, 0.0) - galley.rect.min.to_vec2();
@@ -1509,7 +1511,8 @@ impl Overlay {
         let s = ui_scale(viewport);
         let color = network_status_color(status);
         // Long reasons wrap, and the box stays within 85% of the window.
-        let wrap_width = viewport.width() * 0.85 - 2.0 * 26.0 * s;
+        let spinner_room = if self.spinner_visible() { spinner_room(s) } else { 0.0 };
+        let wrap_width = (viewport.width() * 0.85 - 2.0 * 26.0 * s - spinner_room).max(0.0);
         let font = FontId::proportional(35.0 * s);
         let mut job = egui::text::LayoutJob::simple(status.display(), font, color, wrap_width);
         job.halign = egui::Align::Center;
@@ -2222,7 +2225,7 @@ fn paint_network_pill(
     let cat_texture = cat.and_then(|cat| cat.texture(p.ctx()));
     let cat_room = (0.15 + 0.75 + 0.18) * height;
     let with_cat = cat_texture.is_some()
-        && galley.size().x + pad.x + cat_room + spinner_room + pad.x <= viewport.width() - 2.0 * OVERLAY_MARGIN;
+        && cat_room + spinner_room + galley.size().x + pad.x <= viewport.width() - 2.0 * OVERLAY_MARGIN;
     let left = if with_cat { cat_room } else { pad.x };
     let size = Vec2::new(galley.size().x + left + pad.x + spinner_room, height);
     let bottom = viewport.max.y - OVERLAY_MARGIN - bottom_offset;
@@ -2250,8 +2253,13 @@ fn paint_network_pill(
     if spinner {
         // After the cat when it is drawn, else at the left padding.
         let center = Pos2::new(pill.min.x + left + (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s, pill.center().y);
-        paint_spinner(p, center, s, color, spinner_phase(pill_since));
+        paint_spinner(p, center, s, with_alpha(color, entrance), spinner_phase(pill_since));
     }
+}
+
+/// What the spinner takes left of the text in a middle box.
+fn spinner_room(scale: f32) -> f32 {
+    2.0 * (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS + PILL_GAP) * scale
 }
 
 /// Where the spinner that started at `since` is now, in radians.

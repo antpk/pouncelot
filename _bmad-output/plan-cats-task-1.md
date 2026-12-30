@@ -3,7 +3,7 @@ title: 'Link and Emma: shared cat helper, network pill cat, centred-panel cats'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: in-progress
+status: done
 baseline_revision: '5b694e89f388bcc0d1ef4c6186d86890cfea7191'
 route: oneshot
 route_source: pinned

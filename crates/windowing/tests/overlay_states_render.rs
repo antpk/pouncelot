@@ -97,8 +97,8 @@ fn network_states() {
     }
 }
 
-/// Pages with a cat (plan `plan-cats-in-the-app.md`, task 1): the network
-/// pill for a waiting and a failed state, the error overlay, and the
+/// Pages with a cat (plan `plan-cats-in-the-app.md`): the box and the pill
+/// for a waiting and a failed state, the error overlay, and the
 /// capture-problem panel — each wide and narrow.
 #[test]
 fn cat_pages() {

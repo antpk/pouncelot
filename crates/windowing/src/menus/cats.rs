@@ -123,6 +123,8 @@ mod tests {
     fn junk_bytes_give_none_and_do_not_panic() {
         let ctx = crate::egui_look::new_context();
         assert!(embedded_texture(&ctx, "test-junk-cat", b"not a png at all", TextureOptions::LINEAR).is_none());
+        let cached = ctx.data_mut(|d| d.get_temp::<Option<TextureHandle>>(Id::unique("test-junk-cat")));
+        assert!(matches!(cached, Some(None)), "the failure is kept, so it is logged once");
         // The failure is cached: a second call reads it and does not retry.
         assert!(embedded_texture(&ctx, "test-junk-cat", b"not a png at all", TextureOptions::LINEAR).is_none());
     }

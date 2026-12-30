@@ -3,14 +3,14 @@ title: 'Link and Emma in the app'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: in-progress
+status: in-review
 baseline_revision: '727f2a4a96fc216948ad72e4cfede78009de656b'
 route: full
 route_source: auto
 risk: low
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 review_loop_iteration: 0
 context: ['AGENTS.md', '_bmad-output/plan-t12e-memory-session-disconnect.md']
 ---
@@ -69,7 +69,7 @@ All paths are under `crates/windowing/`.
 - [x] `src/menus/overlay.rs` -- Link/Emma in the network pill, left of spinner and text; pill height unchanged.
 - [x] `src/menus/overlay.rs` -- cat above the text inside the error and capture-problem panels.
 - [x] `tests/overlay_states_render.rs` -- pages with a cat, wide and narrow.
-- [x] `src/menus/overlay.rs`, `src/window/window.rs` -- overlay learns whether the picture is live; no cat on the capture-problem panel then.
+- [x] `src/menus/overlay.rs`, `src/window/window.rs` -- overlay learns whether a picture is shown; no cat on the capture-problem panel then.
 - [x] `src/menus/overlay.rs` tests -- matrix rows; a page with a cat settles (no repaint asked, no texture sent again).
 - [x] `src/menus/overlay.rs`, `src/window/window.rs` -- the box in the middle while there is no picture (owner's change).
 - [x] `README.md` -- replace the "waiting for their turn" sentence.
@@ -80,17 +80,56 @@ All paths are under `crates/windowing/`.
 
 ## Implementation Notes
 
+- Task 1 (helper, pill, panels) by Qwen; the middle box and the review fixes by Sonnet (owner: Sonnet may build for a while).
+- `picture_shown` replaces the planned `picture_live`: the window holds a frame, also a frozen or dimmed one.
+- While the "Feed N" flash has the middle, neither box nor pill is drawn; the box follows.
+
 ## Plan Change Log
 
 - 2026-12-30: the owner saw the first pictures and chose bigger cats: a box in the middle while there is no picture. Frozen block amended with their words. KEEP: the state-to-cat table, the one texture helper, the pill with its unchanged height.
 
 ## Review Triage Log
 
+### Pass 1 (Helium: blind-hunter, edge-case-hunter, verification-gap, intent-alignment)
+
+Verdicts: 0 high, 0 medium, low patched 13, rejected 12, deferred 0.
+
+| Finding (lenses) | Verdict | Route | Evidence / action |
+|---|---|---|---|
+| Pill width check counts the left padding twice (BH, EC, VG, IA) | low | patch | Check now matches the drawn width. |
+| Spinner does not fade in with box and pill (BH, EC, VG) | low | patch | Spinner takes the entrance alpha. |
+| Box wrap width ignores the spinner, can go below 0 (BH, EC) | low | patch | Spinner room taken off; clamped to 0. |
+| "Feed N" flash paints over the box (EC) | low | patch | Box and pill wait for the flash to end; test. |
+| Error panel cats untested (BH, VG) | low | patch | Test for both states, big and small. |
+| Other owners of the middle untested (VG) | low | patch | Table test. |
+| `NeedsUser` without request untested (VG) | low | patch | Added to the asking list. |
+| Keyboard pill gap and spinner place untested (VG) | low | patch | Test. |
+| Empty source list reset untested (BH, VG) | low | patch | Window test extended. |
+| Failure caching not asserted (BH, VG) | low | patch | Test reads the cached `None`. |
+| Settle test warms up three draws, not two (VG, IA) | low | patch | Two draws. |
+| UI scale 1 and 2 untested (BH, IA) | low | patch | Test at 1080 and 2160 high. |
+| Missing newline, stale test comment (BH) | low | patch | Fixed. |
+| Error panel draws a cat over a live picture (BH, IA) | false | reject | The panel shows only for a lost or recovering card, which sends no pictures; the cat is small and inside the box. |
+| `picture_shown` stays true after a source is replaced or deleted (BH, EC) | false | reject | The old frame is still on screen, so the message belongs in the corner. |
+| Capture-problem line has no cat after a source is replaced (EC) | low | reject | Old frame is visible; leaving the cat out is allowed. |
+| Cat corners leave the rounded pill (EC) | false | reject | The picture has its own rounded corners and a 0.15 h inset; they stay inside the cap. |
+| `decode_png` can panic on a wrong buffer size (BH, EC) | false | reject | An 8-bit RGBA frame has width x height x 4 bytes; the files are built in and decoded by a test. |
+| Cache key is the name only (EC) | false | reject | Three constant, distinct names. |
+| Cache read takes the write lock (BH) | false | reject | `get_temp` needs mutable access. |
+| Texture loaded before the fit check (EC) | low | reject | One load of a built-in picture. |
+| Error expiry read twice in one draw (EC) | low | reject | One draw at the 5 s edge; the fix adds state. |
+| Error panel text does not wrap (BH) | low | reject | Two short fixed texts, as before this change. |
+| Box width changes between two states (IA) | low | reject | The text changes, and the box stays centred. |
+| Plan text of task 1 is stale (BH) | low | reject | Plan files are the record of their task. |
+
+
 ## Design Notes
 
 A cat inside the message's own box never covers more than the message does. In the pill its side is 0.75 of the pill height, so nothing stacked above moves. In a middle panel it sits above the text, so line breaks stay as they are. "A picture is shown" means the window holds a frame: it stays through reconnects and failures, so the message does not jump between the two places.
 
 The error panel, the capture-problem line and the status box share `paint_message_box`.
+
+The corner pills "Disconnected" (the keyboard and mouse connection, not the picture's source) and the frame rate ("Show frame rate" on; 0 fps without pictures) are not the source's message. They stay as before and may show beside the box.
 
 ## Verification
 

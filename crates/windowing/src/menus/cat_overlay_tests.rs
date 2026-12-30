@@ -170,6 +170,7 @@ fn pages_that_ask_for_something_keep_their_pill_and_get_no_cat() {
         NetworkFeedStatus::PasswordLoginUnavailable { apple: false },
         NetworkFeedStatus::CertificateNotTrusted,
         NetworkFeedStatus::EncryptionRequired,
+        NetworkFeedStatus::Message { text: "Sign in".to_string(), tone: StatusTone::NeedsUser, request: None },
         NetworkFeedStatus::Message {
             text: "Locked".to_string(),
             tone: StatusTone::Waiting,
@@ -227,7 +228,7 @@ fn a_page_with_a_cat_settles() {
         overlay.set_picture_shown(picture);
         overlay.backdate_network_animations(Duration::from_secs(5));
         let ctx = crate::egui_look::new_context();
-        for _ in 0..3 {
+        for _ in 0..2 {
             frame(&ctx, &overlay, WINDOW);
         }
         let output = frame(&ctx, &overlay, WINDOW);
@@ -248,4 +249,94 @@ fn a_new_context_gets_the_picture_again() {
         let id = Cat::Emma.texture(&ctx).expect("loaded").id();
         assert!(output.uploaded.contains(&id), "the cat is uploaded");
     }
+}
+
+/// Anything else that owns the middle keeps the status in the corner.
+#[test]
+fn another_owner_of_the_middle_keeps_the_status_in_the_corner() {
+    let take: [(&str, fn(&mut Overlay)); 5] = [
+        ("countdown", |o| {
+            o.set_hold_progress(Some(HoldProgress {
+                action: HoldAction::Quit,
+                started: Instant::now() - Duration::from_secs(5),
+                hold: Duration::from_secs(60),
+            }))
+        }),
+        ("notice", |o| o.show_notice("Screenshot saved")),
+        ("no sources", |o| o.set_no_sources(true)),
+        ("capture problem", |o| o.set_capture_problem(Some("Busy".to_string()))),
+        ("error panel", |o| o.set_error_state(ErrorState::Disconnected)),
+    ];
+    for (name, set) in take {
+        let mut overlay = overlay_with(NetworkFeedStatus::HostUnreachable);
+        set(&mut overlay);
+        let drawn = draw(&mut overlay);
+        let message = drawn.texts.iter().find(|(t, _)| t == "Host unreachable").expect(name);
+        assert!(message.1.max.y > WINDOW[1] - 80.0, "{name}: {:?}", message.1);
+    }
+}
+
+#[test]
+fn the_feed_flash_has_the_middle_to_itself() {
+    let mut overlay = overlay_with(NetworkFeedStatus::HostUnreachable);
+    overlay.flash_feed_id(2);
+    let drawn = draw(&mut overlay);
+    assert!(drawn.cats.is_empty());
+    assert!(!drawn.texts.iter().any(|(t, _)| t == "Host unreachable"), "neither box nor pill");
+}
+
+#[test]
+fn the_error_panel_has_its_cat_big_or_small() {
+    for (state, expected) in [(ErrorState::Disconnected, Cat::Emma), (ErrorState::Reconnecting, Cat::Link)] {
+        for (picture, side) in [(false, CAT_BIG), (true, CAT_SMALL)] {
+            let mut overlay = Overlay::default();
+            overlay.set_error_state(state);
+            overlay.set_picture_shown(picture);
+            let drawn = draw(&mut overlay);
+            assert_eq!(drawn.cats.len(), 1, "{state:?}");
+            assert_eq!(drawn.cats[0].0, expected, "{state:?}");
+            let scale = ui_scale(Rect::from_min_size(Pos2::ZERO, Vec2::new(WINDOW[0], WINDOW[1])));
+            assert!((drawn.cats[0].1.width() - side * scale).abs() < 1.0, "{state:?} picture {picture}");
+        }
+    }
+}
+
+#[test]
+fn the_box_grows_with_the_ui_scale() {
+    for (size, scale) in [([1920.0, 1080.0], 1.0), ([3840.0, 2160.0], 2.0)] {
+        let drawn = draw_at(&mut overlay_with(NetworkFeedStatus::Connecting), size);
+        assert_eq!(drawn.cats.len(), 1);
+        assert!((drawn.cats[0].1.width() - CAT_BIG * scale).abs() < 1.0, "scale {scale}");
+    }
+}
+
+/// The spinner stays between the cat and the text in the corner, and the
+/// keyboard pill leaves no gap for a corner pill that is not there.
+#[test]
+fn the_spinner_and_the_keyboard_pill_keep_their_places() {
+    let ctx = crate::egui_look::new_context();
+    let id = Cat::Link.texture(&ctx).expect("loads").id();
+    let mut overlay = overlay_with(NetworkFeedStatus::Connecting);
+    overlay.set_picture_shown(true);
+    overlay.backdate_network_animations(Duration::from_secs(5));
+    let mut drawn = Drawn::default();
+    let mut circles = Vec::new();
+    for clipped in frame(&ctx, &overlay, WINDOW).shapes {
+        if let Shape::Circle(circle) = &clipped.shape {
+            circles.push(circle.center);
+        }
+        collect(&clipped.shape, &[(Cat::Link, id)], &mut drawn);
+    }
+    let text = drawn.texts.iter().find(|(t, _)| t == "Connecting…").expect("pill").1;
+    assert_eq!(circles.len(), SPINNER_DOTS);
+    assert!(circles.iter().all(|c| c.x > drawn.cats[0].1.max.x && c.x < text.min.x), "{circles:?}");
+
+    let keyboard_y = |status: Option<NetworkFeedStatus>| {
+        let mut overlay = Overlay::default();
+        overlay.set_kvm_connection_status("Disconnected".to_string());
+        overlay.set_network_status(status);
+        let drawn = draw(&mut overlay);
+        drawn.texts.iter().find(|(t, _)| t == "Disconnected").expect("keyboard pill").1.min.y
+    };
+    assert_eq!(keyboard_y(Some(NetworkFeedStatus::HostUnreachable)), keyboard_y(None));
 }
