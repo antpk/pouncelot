@@ -752,9 +752,12 @@ fn the_limit_follows_the_active_source() {
         wait("pictures", &running, || script().pictures >= before + count);
         began.elapsed()
     };
-    // VNC follows the general limit: three more pictures take 0.6 s.
+    // VNC follows the general limit: three more pictures take up to 0.6 s.
+    // The bound is well under that on purpose: when this thread is late, the
+    // first of the three can come at once, which leaves two gaps (0.4 s).
+    // At 60 a second they would take 0.05 s, so the limits stay apart.
     time_for(1);
-    assert!(time_for(3) > Duration::from_millis(400));
+    assert!(time_for(3) > Duration::from_millis(250));
 
     // GameStream asks for 60 itself. At 5 per second 20 would take 4 s.
     switch(&running, 1);
@@ -767,7 +770,8 @@ fn the_limit_follows_the_active_source() {
     apply(&running, vec![slow]);
     wait_calls(&running, "game open -", 2);
     time_for(1);
-    assert!(time_for(3) > Duration::from_millis(400));
+    // 250 ms: see above.
+    assert!(time_for(3) > Duration::from_millis(250));
     running.stop();
 }
 
