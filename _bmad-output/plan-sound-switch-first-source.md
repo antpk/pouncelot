@@ -3,7 +3,7 @@ title: 'GameStream sound switch, and one rule for the first source'
 type: bugfix
 ticket: ''
 created: '2026-12-30'
-status: done
+status: built
 baseline_revision: '784933c978dcdefd75d843fae74808f3bad9d00a'
 route: full
 route_source: pinned
