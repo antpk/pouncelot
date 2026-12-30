@@ -246,7 +246,7 @@ fn n2_a_vm_restart_is_waited_out_without_a_stuck_key() {
 
     let mut feed = rig.start();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while feed.shown != Some(NetworkFeedStatus::VmStopped) {
+    while feed.shown.as_ref().and_then(NetworkFeedStatus::startable_vm).is_none() {
         assert!(matches!(
             core_pipeline::capture_and_split_planes(&mut feed.source.capture),
             Ok(CaptureOutcome::NoFrameYet)

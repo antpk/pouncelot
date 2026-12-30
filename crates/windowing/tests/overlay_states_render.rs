@@ -10,7 +10,7 @@ use pouncelot_config::Edge;
 use windowing::network_status::StatusTone;
 use windowing::overlay::ErrorState;
 use windowing::welcome::{WelcomeRemote, WelcomeRemoteKind, WelcomeScreen};
-use windowing::{NetworkFeedStatus as Status, Overlay};
+use windowing::{NetworkFeedStatus as Status, Overlay, StartProblem};
 
 #[path = "support/draw.rs"]
 mod support;
@@ -135,6 +135,53 @@ fn cat_pages() {
                 let _ = overlay.render(ctx);
                 overlay.render_active_edges(ctx, whole, &HashSet::new());
             });
+        }
+    }
+}
+
+/// The "Start VM" button: in the middle box and beside the corner pill, in
+/// wide, narrow and small windows and at UI scale 2. Where it is offered it
+/// must be drawn inside the window.
+#[test]
+fn start_vm_pages() {
+    let Some(gpu) = gpu() else { return };
+    let offered = |problem| Status::VmStartable { vm: "r/default/vm".to_string(), problem };
+    let failed = StartProblem::Failed(
+        r#"Failed to start device "gpu": Required GPU device not found on this server"#.to_string(),
+    );
+    let states = [
+        ("stopped", offered(None), true),
+        ("starting", Status::VmStarting, false),
+        ("failed", offered(Some(failed)), true),
+        ("server-gone", offered(Some(StartProblem::ServerGone)), true),
+        ("not-allowed", offered(Some(StartProblem::NotAllowed)), false),
+    ];
+    let sizes = [
+        ([1280u32, 720], 1.0f32, "wide"),
+        ([640, 720], 1.0, "narrow"),
+        ([640, 384], 1.0, "small"),
+        ([1280, 768], 2.0, "scale2"),
+    ];
+    for (name, status, button) in states {
+        for (size, scale, suffix) in sizes {
+            for picture_shown in [false, true] {
+                let mut overlay = overlay();
+                overlay.set_picture_shown(picture_shown);
+                overlay.set_network_status(Some(status.clone()));
+                overlay.backdate_network_animations(Duration::from_secs(10));
+                let shot = Shot { size, scale, ..Default::default() };
+                let mut hit = None;
+                let place = if picture_shown { "corner" } else { "box" };
+                snapshot(&gpu, &format!("start-{name}-{place}-{suffix}"), &shot, &mut |ctx| {
+                    hit = overlay.render(ctx).start_vm;
+                });
+                assert_eq!(hit.is_some(), button, "{name} {place} {suffix}");
+                if let Some(hit) = hit {
+                    let window = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
+                    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, window);
+                    assert!(window.contains_rect(hit), "{name} {place} {suffix}: {hit:?}");
+                }
+            }
         }
     }
 }

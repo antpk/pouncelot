@@ -216,6 +216,10 @@ impl SourceDriver for Fake {
         self.call("password");
     }
 
+    fn start_vm(&mut self, vm: &str) {
+        self.call(&format!("start {vm}"));
+    }
+
     fn stop(&mut self) {
         self.call("stop");
     }
@@ -366,6 +370,29 @@ fn apply(running: &TestLoop, devices: Vec<ConfigDevice>) {
 fn save_password(running: &TestLoop) {
     let command = CaptureCommand::RetrySource { id: "desk-id".into(), name: DESK.into() };
     running.commands.send(command).expect("the loop runs");
+}
+
+/// A "Start VM" click goes to the running source, once, and after a switch
+/// in the same batch to the new one, which decides by the VM's name.
+#[test]
+fn a_start_goes_once_to_the_current_source() {
+    let running = start(vec![desk(), game()], |_| {});
+    wait_shown(&running, &[Connecting]);
+    settle();
+    let ask = |vm: &str| {
+        let command = CaptureCommand::StartVm { vm: vm.to_string() };
+        running.commands.send(command).expect("the loop runs");
+    };
+    assert!(script().calls.iter().all(|call| !call.contains(" start ")));
+    ask("r/p/vm");
+    wait_calls(&running, "desk start r/p/vm", 1);
+    switch(&running, 1);
+    wait_calls(&running, "game open -", 1);
+    ask("r/p/late");
+    wait_calls(&running, "game start r/p/late", 1);
+    settle();
+    assert_eq!(script().calls.iter().filter(|call| call.contains(" start ")).count(), 2);
+    running.stop();
 }
 
 /// Rows A and D: a stream that runs on opening is shown at once, starts the

@@ -5,8 +5,10 @@
 //! list; [`list_all`] lists the machines of every server set up on
 //! this computer (task 1c-2). Every failure is an [`ApiError`] with a
 //! fixed text: no server answer, address or library text ever reaches
-//! an error or a log. Only reading calls and `POST …/console` are
-//! made here, never a change.
+//! an error or a log, except the short reason of a failed start
+//! ([`StartError::Failed`]), which is for the screen only. Only reading
+//! calls and `POST …/console` are made here, and one change:
+//! [`Server::start_vm`].
 
 use std::path::Path;
 use std::sync::Arc;
@@ -62,6 +64,68 @@ pub enum ApiError {
     /// No local socket could be given to the source (plan rows O7, O8).
     #[error("could not be given a local socket")]
     LocalSocket,
+}
+
+/// Every change of an instance's state this crate can ask for. The list is
+/// closed on purpose: no caller can name another action.
+#[derive(Clone, Copy)]
+enum StateAction {
+    Start,
+}
+
+impl StateAction {
+    /// The whole body of the request.
+    fn body(self) -> &'static str {
+        match self {
+            StateAction::Start => r#"{"action":"start"}"#,
+        }
+    }
+}
+
+/// How long a start may take before this crate stops waiting for it.
+const START_LIMIT: Duration = Duration::from_secs(90);
+
+/// How long one request for the start's operation waits on the server;
+/// below [`REQUEST_LIMIT`].
+const START_WAIT_SECS: &str = "5";
+
+/// The shortest time between two such requests, for a server that answers
+/// at once.
+const START_POLL: Duration = Duration::from_millis(500);
+
+/// The longest reason of a failed start, in characters.
+const MAX_REASON: usize = 120;
+
+/// Why a virtual machine was not started.
+#[derive(Clone, Debug, thiserror::Error, PartialEq)]
+pub enum StartError {
+    /// This login may not start the machine (HTTP 401 or 403).
+    #[error("the server refused access")]
+    Refused,
+    /// No such instance.
+    #[error("the instance was not found")]
+    NotFound,
+    /// The server tried and failed. The reason is the server's, made short
+    /// and without paths: for the screen, not for a log.
+    #[error("the start failed")]
+    Failed(String),
+    /// The server gave no answer, before or during the start.
+    #[error("the server cannot be reached")]
+    ServerGone,
+    /// The start was not over within the time limit.
+    #[error("the start did not finish in time")]
+    TimedOut,
+}
+
+impl From<ApiError> for StartError {
+    fn from(error: ApiError) -> StartError {
+        match error {
+            ApiError::Refused => StartError::Refused,
+            ApiError::NotFound => StartError::NotFound,
+            ApiError::Unreachable => StartError::ServerGone,
+            other => StartError::Failed(other.to_string()),
+        }
+    }
 }
 
 /// The body of a console request: a VGA console, sized by the server.
@@ -239,6 +303,72 @@ impl Server {
         }
         vms.sort_by(|a, b| (&a.name, &a.project).cmp(&(&b.name, &b.project)));
         Ok(vms)
+    }
+
+    /// Starts one virtual machine: one `PUT …/state` with the action
+    /// `start`, never repeated, then waits for the server to say how it
+    /// went. A machine that runs or is being started already is a success.
+    pub async fn start_vm(&self, project: &str, instance: &str) -> Result<(), StartError> {
+        self.start_vm_within(project, instance, START_LIMIT).await
+    }
+
+    /// [`Server::start_vm`] with another time limit; hidden, for tests only.
+    #[doc(hidden)]
+    pub async fn start_vm_within(
+        &self,
+        project: &str,
+        instance: &str,
+        limit: Duration,
+    ) -> Result<(), StartError> {
+        let deadline = tokio::time::Instant::now() + limit;
+        let (status, body) = self
+            .request(
+                reqwest::Method::PUT,
+                &["1.0", "instances", instance, "state"],
+                &[("project", project)],
+                Some(StateAction::Start.body().to_owned()),
+                &[("content-type", "application/json")],
+            )
+            .await?;
+        let answer = start_answer(status, &body)?;
+        // An error answer for a machine that is started already.
+        let Some(answer) = answer else { return Ok(()) };
+        let operation = answer
+            .get("metadata")
+            .and_then(|metadata| metadata.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or(ApiError::Protocol)?
+            .to_owned();
+        loop {
+            let asked = tokio::time::Instant::now();
+            if asked >= deadline {
+                return Err(StartError::TimedOut);
+            }
+            let segments = ["1.0", "operations", operation.as_str(), "wait"];
+            let query = [("project", project), ("timeout", START_WAIT_SECS)];
+            let request = self.request(reqwest::Method::GET, &segments, &query, None, &[]);
+            let (status, body) = tokio::time::timeout_at(deadline, request)
+                .await
+                .map_err(|_| StartError::TimedOut)??;
+            // The operation is gone: the server was restarted meanwhile.
+            if status == 404 {
+                return Err(StartError::ServerGone);
+            }
+            let Some(answer) = start_answer(status, &body)? else { return Ok(()) };
+            let metadata = answer.get("metadata").ok_or(ApiError::Protocol)?;
+            let code = metadata.get("status_code").and_then(serde_json::Value::as_u64);
+            match code.ok_or(ApiError::Protocol)? {
+                200 => return Ok(()),
+                // Below 200 the operation still runs.
+                100..=199 => {}
+                _ => {
+                    let reason = metadata.get("err").and_then(serde_json::Value::as_str);
+                    return failed(reason.unwrap_or_default());
+                }
+            }
+            tokio::time::sleep_until((asked + START_POLL).min(deadline)).await;
+        }
     }
 
     /// Asks the server for the screen of one virtual machine (plan
@@ -468,6 +598,70 @@ fn console_error(status: u16, body: &[u8]) -> ApiError {
     }
 }
 
+/// Reads one answer of a start: the parsed body of a success, `None` for
+/// an error that says the machine is started already, else the error.
+fn start_answer(status: u16, body: &[u8]) -> Result<Option<serde_json::Value>, StartError> {
+    match status {
+        401 | 403 => return Err(StartError::Refused),
+        404 => return Err(StartError::NotFound),
+        _ => {}
+    }
+    // The parse error is dropped on purpose: it can quote the body.
+    let answer = serde_json::from_slice::<serde_json::Value>(body).ok();
+    if (200..=299).contains(&status) {
+        return Ok(Some(answer.ok_or(ApiError::Protocol)?));
+    }
+    let reason = answer
+        .as_ref()
+        .and_then(|answer| answer.get("error"))
+        .and_then(serde_json::Value::as_str);
+    match reason {
+        Some(reason) => failed(reason).map(|()| None),
+        None => Err(ApiError::Protocol.into()),
+    }
+}
+
+/// What the server's reason for not starting means: success when the
+/// machine runs or another start of it runs already.
+fn failed(reason: &str) -> Result<(), StartError> {
+    let lower = reason.to_lowercase();
+    if lower.contains("already running") || lower.contains(r#"busy running a "start""#) {
+        return Ok(());
+    }
+    Err(StartError::Failed(short_reason(reason)))
+}
+
+/// The server's reason as one short line for the screen: paths and control
+/// characters are left out.
+fn short_reason(reason: &str) -> String {
+    let line = reason.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
+    // Quoted text can hold spaces, so a quoted path goes as a whole.
+    let mut unquoted = String::new();
+    for (index, part) in line.split('"').enumerate() {
+        if index > 0 {
+            unquoted.push('"');
+        }
+        if index % 2 == 1 && part.contains(['/', '\\']) {
+            unquoted.push('…');
+        } else {
+            unquoted.push_str(part);
+        }
+    }
+    let words: Vec<&str> = unquoted
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .map(|word| if word.contains(['/', '\\']) { "…" } else { word })
+        .collect();
+    let text = words.join(" ");
+    if text.is_empty() {
+        return "the server gave no reason".to_owned();
+    }
+    match text.char_indices().nth(MAX_REASON) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
 /// Lists the virtual machines of every Incus server set up on this
 /// computer (task 1c-2). Each remote comes back with its list; `None`
 /// marks a remote that cannot be used, and one server failing never
@@ -506,6 +700,16 @@ pub fn list_all(
         },
     )));
     Ok(remotes.into_iter().zip(answers).collect())
+}
+
+/// [`Server::start_vm`] as an ordinary function, for a worker thread.
+pub fn start_vm(dir: &Path, remote: &Remote, project: &str, instance: &str) -> Result<(), StartError> {
+    let server = Server::new(dir, remote)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| StartError::ServerGone)?;
+    runtime.block_on(server.start_vm(project, instance))
 }
 
 /// Maps a transport failure to the fixed error: a certificate problem

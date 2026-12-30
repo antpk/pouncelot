@@ -9,7 +9,7 @@ use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
 use core_pipeline::VideoCaptureProvider;
 #[cfg(feature = "audio")]
 use core_pipeline::sound_feed::SoundFeed;
-use incus_client::api::ApiError;
+use incus_client::api::{ApiError, StartError};
 use incus_client::bridge::Bridge;
 use log::{info, warn};
 use pouncelot_config::{SourceKind, SpiceConfig, SpiceIncusConfig, SpiceLoginKind};
@@ -235,6 +235,12 @@ impl SourceDriver for SpiceDriver {
         self.password_saved = true;
     }
 
+    fn start_vm(&mut self, vm: &str) {
+        if let Some(Handle::Incus(handle)) = &self.handle {
+            handle.request_start(vm);
+        }
+    }
+
     /// Ends the session before another source is opened: the sound goes
     /// silent at once (row C4).
     #[cfg(feature = "audio")]
@@ -268,7 +274,9 @@ pub(crate) fn start_incus(
     info!("Opening the console of Incus VM '{instance}' (server '{remote}', project '{project}')");
     let vm = format!("{remote}/{project}/{instance}");
     let host = format!("{instance} on {remote}");
-    let open = move || -> Result<Box<dyn OpenConsole>, ApiError> {
+    // The client's folder and this source's server in it, read anew for each
+    // call.
+    let server = move |remote: &str| -> Result<(PathBuf, incus_client::files::Remote), ApiError> {
         let dir = incus_dir
             .clone()
             .or_else(incus_client::files::default_config_dir)
@@ -278,11 +286,23 @@ pub(crate) fn start_incus(
             ApiError::Files(incus_client::tls::TlsFilesError::Damaged("config.yml"))
         })?;
         let found = remotes
-            .iter()
+            .into_iter()
             .find(|found| found.name == remote)
             .filter(|found| matches!(found.access, incus_client::files::Access::Usable { .. }))
             .ok_or(ApiError::NotFound)?;
-        let bridge = Bridge::open(&dir, found, &project, &instance)?;
+        Ok((dir, found))
+    };
+    let start = {
+        let (server, remote, project, instance) =
+            (server.clone(), remote.clone(), project.clone(), instance.clone());
+        move || -> Result<(), StartError> {
+            let (dir, found) = server(&remote)?;
+            incus_client::api::start_vm(&dir, &found, &project, &instance)
+        }
+    };
+    let open = move || -> Result<Box<dyn OpenConsole>, ApiError> {
+        let (dir, found) = server(&remote)?;
+        let bridge = Bridge::open(&dir, &found, &project, &instance)?;
         Ok(Box::new(bridge))
     };
     let start_screen = move |endpoint: Endpoint| -> Box<dyn Screen> {
@@ -295,7 +315,7 @@ pub(crate) fn start_incus(
         };
         Box::new(SpiceProvider::connect_with_sound(target, input, sound))
     };
-    IncusProvider::start(vm, open, start_screen)
+    IncusProvider::start(vm, open, start, start_screen)
 }
 
 #[cfg(test)]

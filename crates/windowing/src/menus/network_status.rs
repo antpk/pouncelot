@@ -65,6 +65,13 @@ pub enum NetworkFeedStatus {
     NoPicture,
     /// The VM is stopped. The capture thread asks again.
     VmStopped,
+    /// The VM is stopped and can be started from here: the overlay shows
+    /// the "Start VM" button. `vm` is "remote/project/instance", so that a
+    /// click starts the machine the message is about and no other.
+    /// `problem` says why the last start did not work.
+    VmStartable { vm: String, problem: Option<StartProblem> },
+    /// A start the user asked for is running.
+    VmStarting,
     /// The VM is paused. The capture thread asks again.
     VmPaused,
     /// Another viewer holds the console. The capture thread asks again.
@@ -94,6 +101,38 @@ pub enum NetworkFeedStatus {
     },
 }
 
+/// Why a start of a VM the user asked for did not work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartProblem {
+    /// This login may not start VMs.
+    NotAllowed,
+    /// The server has no such VM.
+    NotFound,
+    /// The server tried and failed; its short reason.
+    Failed(String),
+    /// The server gave no answer.
+    ServerGone,
+    /// The start was not over within the time limit.
+    TimedOut,
+}
+
+impl StartProblem {
+    /// Whether trying again can help, so that the button comes back.
+    pub fn may_try_again(&self) -> bool {
+        !matches!(self, Self::NotAllowed | Self::NotFound)
+    }
+
+    fn display(&self) -> String {
+        match self {
+            Self::NotAllowed => "This Incus login may not start VMs".to_string(),
+            Self::NotFound => "Could not start: VM not found".to_string(),
+            Self::Failed(reason) => format!("Could not start the VM: {reason}"),
+            Self::ServerGone => "The server did not answer while the VM was starting".to_string(),
+            Self::TimedOut => "The VM has not started yet".to_string(),
+        }
+    }
+}
+
 /// The feeling of a [`NetworkFeedStatus::Message`]: which colour the pill
 /// takes. `Waiting` is the blue of [`NetworkFeedStatus::Connecting`],
 /// `NeedsUser` the orange of [`NetworkFeedStatus::PasswordNeeded`], and
@@ -109,6 +148,16 @@ pub enum StatusTone {
 }
 
 impl NetworkFeedStatus {
+    /// The VM a "Start VM" button would start, when one is offered.
+    pub fn startable_vm(&self) -> Option<&str> {
+        match self {
+            Self::VmStartable { vm, problem } => {
+                problem.as_ref().is_none_or(StartProblem::may_try_again).then_some(vm.as_str())
+            }
+            _ => None,
+        }
+    }
+
     /// The overlay string for this state.
     pub fn display(&self) -> String {
         match self {
@@ -138,7 +187,11 @@ impl NetworkFeedStatus {
                 "Connection keeps closing — another viewer may be using this screen".to_string()
             }
             Self::NoPicture => "Connected — the machine is not showing a picture".to_string(),
-            Self::VmStopped => "VM is stopped".to_string(),
+            Self::VmStopped | Self::VmStartable { problem: None, .. } => {
+                "VM is stopped".to_string()
+            }
+            Self::VmStartable { problem: Some(problem), .. } => problem.display(),
+            Self::VmStarting => "Starting…".to_string(),
             Self::VmPaused => "VM is paused".to_string(),
             Self::ConsoleInUse => "Console is in use by another viewer".to_string(),
             Self::ConsoleKeepsClosing => "Console keeps closing".to_string(),

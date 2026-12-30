@@ -21,7 +21,7 @@ Pouncelot was called Project X until December 2026.
 
 ## What It Does
 
-- **See many machines** — capture cards, VNC, GameStream, SPICE, Incus and Windows Remote Desktop in one list
+- **See many machines** — capture cards, VNC, GameStream, SPICE, Incus and Windows Remote Desktop in one list; a stopped Incus VM has a **Start VM** button
 - **Switch at once** — number keys, Tab, the feeds list (`F2`), or a second window
 - **Take control** — hold Right Ctrl, or both mouse buttons (configurable), and your keyboard and mouse go to the machine you are watching
 - **Stay out of the way** — a window without a frame, low delay, and automatic reconnects for network sources

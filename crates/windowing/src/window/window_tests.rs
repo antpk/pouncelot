@@ -7300,3 +7300,108 @@ fn focus_loss_between_press_and_release_leaves_no_button_held() {
     assert!(wm.handle_list_mouse_button(egui::PointerButton::Primary, false, Some(outside)));
     assert!(!wm.dismiss_pending[egui::PointerButton::Primary as usize]);
 }
+
+/// A window that shows a stopped VM with its "Start VM" button, past the
+/// half second the button waits, and the commands it sends.
+fn app_with_start_button() -> (WindowAppHandler, crossbeam::channel::Receiver<crate::live_apply::CaptureCommand>) {
+    let mut app = app_with_bar();
+    let (tx, rx) = crossbeam::channel::unbounded();
+    app.wm.set_feed_switch_tx(tx);
+    app.wm.set_network_status(Some(crate::NetworkFeedStatus::VmStartable {
+        vm: "r/default/vm".to_string(),
+        problem: None,
+    }));
+    app.wm.bar_hits.start_vm = rect(1100.0, 1200.0);
+    let overlay = app.wm.overlay.as_mut().expect("an overlay");
+    overlay.backdate_network_animations(Duration::from_secs(1));
+    (app, rx)
+}
+
+fn starts(rx: &crossbeam::channel::Receiver<crate::live_apply::CaptureCommand>) -> Vec<String> {
+    rx.try_iter()
+        .filter_map(|command| match command {
+            crate::live_apply::CaptureCommand::StartVm { vm } => Some(vm),
+            _ => None,
+        })
+        .collect()
+}
+
+const START_BUTTON: egui::Pos2 = egui::pos2(1150.0, 30.0);
+
+#[test]
+fn a_click_on_start_vm_asks_once_for_the_vm_the_status_names() {
+    let (mut app, rx) = app_with_start_button();
+    // A click elsewhere asks for nothing.
+    app.handle_list_click(None, Some(egui::pos2(1300.0, 30.0)));
+    app.handle_list_click(None, None);
+    assert!(starts(&rx).is_empty());
+    app.handle_list_click(None, Some(START_BUTTON));
+    assert_eq!(starts(&rx), ["r/default/vm"]);
+}
+
+#[test]
+fn start_vm_takes_nothing_at_once_or_with_something_in_the_way() {
+    // A button that has only just appeared.
+    let (mut app, rx) = app_with_start_button();
+    let overlay = app.wm.overlay.as_mut().expect("an overlay");
+    overlay.set_network_status(None);
+    overlay.set_network_status(Some(crate::NetworkFeedStatus::VmStartable {
+        vm: "r/default/vm".to_string(),
+        problem: None,
+    }));
+    app.handle_bar_click(START_BUTTON);
+    assert!(starts(&rx).is_empty(), "at once");
+
+    let (mut app, rx) = app_with_start_button();
+    set_kvm(&mut app.wm, true);
+    app.handle_bar_click(START_BUTTON);
+    assert!(starts(&rx).is_empty(), "during control");
+
+    let (mut app, rx) = app_with_start_button();
+    app.wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+    app.handle_bar_click(START_BUTTON);
+    assert!(starts(&rx).is_empty(), "list open");
+
+    let (mut app, rx) = app_with_start_button();
+    app.wm.overlay.as_mut().expect("an overlay").set_modal_open(true);
+    app.handle_bar_click(START_BUTTON);
+    assert!(starts(&rx).is_empty(), "settings open");
+
+    // The status has moved on: the old button's place does nothing.
+    let (mut app, rx) = app_with_start_button();
+    app.wm.set_network_status(Some(crate::NetworkFeedStatus::VmStarting));
+    app.handle_bar_click(START_BUTTON);
+    assert!(starts(&rx).is_empty(), "starting");
+}
+
+#[test]
+fn start_vm_has_ctrl_enter_and_no_other_key() {
+    use winit::keyboard::KeyCode;
+    let mods = |shift, ctrl, alt, logo| crate::input::ModifiersState::new(shift, ctrl, alt, logo);
+    let ctrl = mods(false, true, false, false);
+    let press = |app: &mut WindowAppHandler, held, code| {
+        app.wm.input_manager.update_modifiers(held);
+        app.start_vm_hotkey(Some(code))
+    };
+
+    let (mut app, rx) = app_with_start_button();
+    for code in [KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space, KeyCode::KeyS] {
+        assert!(!press(&mut app, mods(false, false, false, false), code), "{code:?}");
+    }
+    assert!(!press(&mut app, ctrl, KeyCode::Space));
+    for held in [mods(true, true, false, false), mods(false, true, true, false), mods(false, true, false, true)] {
+        assert!(!press(&mut app, held, KeyCode::Enter), "{held:?}");
+    }
+    assert!(starts(&rx).is_empty());
+    assert!(press(&mut app, ctrl, KeyCode::Enter));
+    assert!(press(&mut app, ctrl, KeyCode::NumpadEnter));
+    assert_eq!(starts(&rx).len(), 2);
+
+    let (mut app, rx) = app_with_start_button();
+    set_kvm(&mut app.wm, true);
+    assert!(!press(&mut app, ctrl, KeyCode::Enter), "during control");
+    set_kvm(&mut app.wm, false);
+    app.wm.bar_hits.start_vm = None;
+    assert!(!press(&mut app, ctrl, KeyCode::Enter), "no button drawn");
+    assert!(starts(&rx).is_empty());
+}
