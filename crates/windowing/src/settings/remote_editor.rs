@@ -871,7 +871,7 @@ pub fn render_remote_editor(
     }
     ui.add_space(10.0 * s);
 
-    changed |= render_stream_settings(ui, s, gs, editor);
+    changed |= render_stream_settings(ui, s, gs, &mut dev.audio_enabled, editor);
     changed
 }
 
@@ -968,8 +968,14 @@ fn render_pair_state(
     }
 }
 
-/// Resolution, fps, bitrate and codec.
-fn render_stream_settings(ui: &mut egui::Ui, s: f32, gs: &mut GameStreamConfig, editor: &mut RemoteEditor) -> bool {
+/// Resolution, fps, bitrate, codec and the sound switch.
+fn render_stream_settings(
+    ui: &mut egui::Ui,
+    s: f32,
+    gs: &mut GameStreamConfig,
+    audio_enabled: &mut Option<bool>,
+    editor: &mut RemoteEditor,
+) -> bool {
     let mut changed = false;
 
     // Resolution: presets plus an explicit Custom mode.
@@ -1097,6 +1103,13 @@ fn render_stream_settings(ui: &mut egui::Ui, s: f32, gs: &mut GameStreamConfig, 
                         }
                     }
                 });
+            ui.end_row();
+            ui.label(egui::RichText::new("Audio").size(20.0 * s));
+            let mut sound = audio_enabled.unwrap_or(true);
+            if ui.checkbox(&mut sound, "Enable audio").changed() {
+                *audio_enabled = crate::source_editor::audio_enabled_from_checked(sound);
+                changed = true;
+            }
             ui.end_row();
         });
     ui.add_space(10.0 * s);
@@ -1589,6 +1602,53 @@ mod tests {
     }
 
     // ---- rendering smoke test ----
+
+    /// "Enable audio" switches the source's sound off and on again.
+    #[test]
+    fn the_audio_checkbox_sets_the_sources_sound_switch() {
+        let (mut editor, _) = editor_with(FakeBackend::new(paired_probe(&["Desktop"])));
+        let mut dev = ConfigDevice::with_defaults("Gaming PC", "");
+        dev.gamestream = Some(gs("pc.lan"));
+        let ctx = crate::egui_look::new_context();
+        let mut frame = |events: Vec<egui::Event>, dev: &mut ConfigDevice| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 2000.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut changed = false;
+            let output = crate::egui_look::run_frame(&ctx, input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    changed = render_remote_editor(ui, 1.0, 0, dev, &mut editor);
+                });
+            });
+            let label = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Enable audio" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            (changed, label)
+        };
+        let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+
+        frame(Vec::new(), &mut dev);
+        for expected in [Some(false), None] {
+            let pos = frame(Vec::new(), &mut dev).1.expect("the checkbox is drawn");
+            frame(vec![egui::Event::PointerMoved(pos), click(pos, true)], &mut dev);
+            let (changed, _) = frame(vec![click(pos, false)], &mut dev);
+            assert!(changed);
+            assert_eq!(dev.audio_enabled, expected);
+        }
+    }
 
     #[test]
     fn render_runs_for_every_state_without_panicking() {

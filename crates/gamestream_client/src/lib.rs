@@ -31,8 +31,9 @@ pub mod pairing;
 pub mod session;
 pub mod video;
 
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 
 pub use error::{Error, IdentityError, PairError, SessionError};
 pub use host::{probe_host, App, HostClient, HostProbe, HostStatus, ServerInfo, DEFAULT_HTTP_PORT};

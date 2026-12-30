@@ -11,6 +11,9 @@ description = "Safe Rust GameStream client: persistent identity, mTLS HTTP with 
 # video provider uses it). Not in `default` — opt in via
 # `gamestream_client/audio` (cli_interface's `audio` feature does this).
 audio = ["dep:opus", "core_pipeline/audio"]
+# The fake host on loopback (`test_support`), for the tests of other crates.
+# Tests only, never a normal dependency.
+test-support = ["dep:rcgen", "dep:tempfile"]
 
 [dependencies]
 moonlight_sys = { path = "../moonlight_sys" }
@@ -43,6 +46,8 @@ ffmpeg-next = "9.1"
 ffmpeg-sys-next = "9.1"
 # Opus multistream decoder/encoder (bundled libopus, statically linked).
 opus = { version = "0.4", optional = true }
+rcgen = { version = "0.14", optional = true }
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 rcgen = "0.14"

@@ -70,6 +70,8 @@ serde_json = "1.0"
 # loop stop and restart a card's sound. Tests only — never a normal
 # dependency of this crate or of anything else.
 core_pipeline = { path = "../core_pipeline", features = ["test-support"] }
+# The fake GameStream host, for the driver tests. Tests only, as above.
+gamestream_client = { path = "../gamestream_client", features = ["test-support"] }
 tempfile = "3"
 # The fake Incus server of incus_client, which incus_start_tests.rs includes;
 # same versions and features as there.

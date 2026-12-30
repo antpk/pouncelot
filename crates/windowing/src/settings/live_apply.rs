@@ -266,7 +266,7 @@ pub fn merge_live_with(running: &AppConfig, new: &AppConfig, live_sources: bool)
     // ---- devices ----
     // The first running source is the one whose brightness/contrast were
     // baked into the renderer at startup.
-    let first_running = running.devices.iter().find(|d| d.enabled).map(|d| d.name.clone());
+    let first_running = running.first_enabled_device().map(|d| d.name.clone());
     if live_sources && sources_apply_live(running, new) {
         // The whole source list applies live: take `new`'s list (all devices,
         // in the new order) and copy the restart-only fields back from the
@@ -391,8 +391,8 @@ fn live_changes(running: &AppConfig, merged: &AppConfig, sources_live: bool) -> 
 /// Triple-Ctrl window of the first enabled source (default 1.0 s), exactly as
 /// `main` derives it at startup.
 pub fn toggle_window_secs(config: &AppConfig) -> f64 {
-    runtime_devices(config)
-        .first()
+    config
+        .first_enabled_device()
         .and_then(|d| d.kvm.as_ref())
         .map(|k| k.toggle_window)
         .unwrap_or(1.0)

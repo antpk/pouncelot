@@ -141,7 +141,7 @@ pub fn decide_start(currentgame: Option<u32>, app_id: u32, explicit_pick: bool) 
 
 /// Map the config's gamestream block plus the resolved app id to a
 /// [`SessionConfig`].
-pub fn session_config(gs: &GameStreamConfig, app_id: u32) -> SessionConfig {
+pub fn session_config(gs: &GameStreamConfig, app_id: u32, sound: bool) -> SessionConfig {
     SessionConfig {
         width: gs.resolution.width,
         height: gs.resolution.height,
@@ -149,6 +149,7 @@ pub fn session_config(gs: &GameStreamConfig, app_id: u32) -> SessionConfig {
         bitrate_kbps: gs.bitrate_kbps,
         app_id,
         video_formats: video_formats_for(gs.codec),
+        audio: sound,
     }
 }
 
@@ -388,6 +389,10 @@ pub struct NetworkFeed {
     /// one was applied, otherwise the configured default. Sticky per feed
     /// until the user picks another (in memory only; never written to config).
     pub app: App,
+    /// Whether this session takes the host's sound: the source's sound
+    /// switch at the time it started.
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
+    pub sound: bool,
     /// Client identity for follow-up requests (story 5.2 — `/cancel`).
     identity: ClientIdentity,
     /// Host address and port for follow-up requests (story 5.2 — `/cancel`).
@@ -404,6 +409,8 @@ impl NetworkFeed {
     /// configured default; when the override is not on the host, the
     /// configured default is used instead (with a warning).
     ///
+    /// With `sound` off the session takes no sound from the host.
+    ///
     /// Blocks (RSA keygen on first use, HTTP, enet FFI) — never call from
     /// the winit event-loop thread. On failure returns an actionable
     /// [`NetworkFeedError`]; the caller logs it and falls back to an idle
@@ -414,6 +421,7 @@ impl NetworkFeed {
         identity_dir: &Path,
         status_tx: Sender<SessionEvent>,
         app_override: Option<&str>,
+        sound: bool,
     ) -> Result<Self, NetworkFeedError> {
         let identity = ClientIdentity::load_or_create(identity_dir)
             .map_err(|e| NetworkFeedError::Identity(e.to_string()))?;
@@ -518,8 +526,9 @@ impl NetworkFeed {
                 .map_err(|e| NetworkFeedError::Launch(format!("launch: {e}")))?
         };
 
+        let session_config = session_config(gs, app.id, sound);
         let mut session =
-            Session::start(&server_info, &gs.host, &session_url, &session_config(gs, app.id), &rikey)
+            Session::start(&server_info, &gs.host, &session_url, &session_config, &rikey)
                 .map_err(|e| NetworkFeedError::SessionStart(e.to_string()))?;
 
         // R3-i: pump thread — log every event and forward it to the status
@@ -576,6 +585,7 @@ impl NetworkFeed {
             name: device_name.to_string(),
             apps,
             app,
+            sound: session_config.audio,
             identity,
             host: gs.host.clone(),
             port: gs.port,
@@ -721,7 +731,9 @@ mod tests {
             bitrate_kbps: 15000,
             ..Default::default()
         };
-        let cfg = session_config(&gs, 42);
+        assert!(!session_config(&gs, 42, false).audio);
+        let cfg = session_config(&gs, 42, true);
+        assert!(cfg.audio);
         assert_eq!(cfg.width, 2560);
         assert_eq!(cfg.height, 1440);
         assert_eq!(cfg.fps, 120);
@@ -744,7 +756,7 @@ mod tests {
 
         // Match instead of expect_err: NetworkFeed holds a Session that has
         // no Debug impl (and shouldn't need one).
-        let err = match NetworkFeed::start(&gs, "Test Feed", dir.path(), status_tx, None) {
+        let err = match NetworkFeed::start(&gs, "Test Feed", dir.path(), status_tx, None, true) {
             Ok(_) => panic!("unpaired host must fail"),
             Err(e) => e,
         };
