@@ -908,6 +908,14 @@ impl Renderer {
         debug!("Renderer resized to {}x{}", width, height);
     }
 
+    /// Run the callbacks of GPU work that has finished, without waiting.
+    ///
+    /// Not `Device::poll`: that aborts the app when the device is lost, while
+    /// this ignores a device that fails.
+    pub fn run_finished_callbacks(&self) {
+        self.instance.poll_all(false);
+    }
+
     /// Recreate the surface after `CurrentSurfaceTexture::Lost` and reapply
     /// the current configuration. Pipelines and bind groups reference textures,
     /// not the surface, so they stay valid. On failure the surface stays lost

@@ -3525,9 +3525,7 @@ impl WindowAppHandler {
             // and about_to_wait's present_owed path re-requests a redraw at
             // the throttled rate until one is drawn, so the newest picture
             // follows without a new event from the source.
-            // Poll errors mean the device is gone; the acquire/present paths
-            // below already report and recover from that.
-            let _ = renderer.device.poll(wgpu::PollType::Poll);
+            renderer.run_finished_callbacks();
             if !renderer.in_flight.may_submit() {
                 return;
             }
@@ -3662,8 +3660,8 @@ impl WindowAppHandler {
                 // frame are delivered to egui here; the Vec's capacity is
                 // reused — no steady-state allocation. A queued button or
                 // move carries its own position, so egui's pointer can differ
-                // from the one last forwarded: forget it, and the real
-                // position goes out on the next draw.
+                // from the one last forwarded: remember theirs, and the real
+                // position goes out on the next draw if it differs.
                 if !self.wm.pending_egui_events.is_empty() {
                     self.pointer_forward
                         .note_queued(&self.wm.pending_egui_events);
