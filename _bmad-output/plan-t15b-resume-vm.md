@@ -3,8 +3,8 @@ title: 'A "Resume VM" button for a paused Incus VM'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: in-review
-baseline_revision: '6dbe89d8f914c6b0f6dbd9cc6c148108d8f673f5'
+status: built
+baseline_revision: '519092c6'
 route: full
 route_source: auto
 risk: high
@@ -114,6 +114,11 @@ Lenses: B blind hunter (BMad's adversarial lens), E edge-case hunter, V verifica
 | A1 | A `GET` before the `PUT`, so two requests | low | reject | one change; the read is what "nothing is sent if the state changed" needs |
 | A2 | The button's rectangle does not carry the action | low | reject | a new offer starts the 0.5 s delay again |
 | A3 | Tested layer by layer, not click to server in one test | low | reject | as T15; the real test covers the whole way |
+| Q1 | (Qwen, on the fixed branch; adversarial, edge-case and verification-gap lens files) The PUT is not inside the overall time limit | low | reject | as B3 |
+| Q2 | (Qwen) Started elsewhere between the read and the PUT could show a failure | false | reject | `cont` succeeds on a running VM |
+| Q3 | (Qwen) A failure stays up to 10 s after the VM changed elsewhere | low | reject | as for the start; a click in that time reads the state first, sends nothing and shows the new state |
+| Q4 | (Qwen) A click taken by the idle branch of the capture thread is dropped | low | reject | no source, so no button; nothing is sent |
+| Q5 | (Qwen) No one test from click to request; the fake server has no state of its own | low | reject | as A3 and B9 |
 
 ## Design Notes
 
