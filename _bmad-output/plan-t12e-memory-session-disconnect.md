@@ -193,3 +193,15 @@ Tasks (b) and (c) of T12e implemented on top of task (a) (commit `252008d`), lef
 | adversarial | No test covers the skipped draw in `render()` | medium | defer | Same as the verification-gap rows above. |
 | adversarial | No log line when a wait ends | low | patch | Fixed: one line when the console opens after a wait. |
 | adversarial | `wait_words` has a catch-all arm | low | reject | As the edge row above. |
+| qwen, adversarial | The screenshot path submits without taking a slot | low | reject | It waits for its own work on the window thread, so `render()` cannot run beside it. |
+| qwen, adversarial | The counter uses `Relaxed` although the closure may run on another thread | low | reject | The count guards no other memory, and wgpu runs the callbacks on the thread that polls. |
+| qwen, adversarial | A surface format change at the limit is applied one retry later | low | reject | Harmless delay of at most one retry. |
+| qwen, verification-gap | The queued-event test does not look at egui's own pointer position | low | reject | egui's behaviour was read in its source; the test would only guard a later egui change. |
+
+Second pass, on the fixed branch: Qwen read the three lens files and found the
+three fixes correct and no blocking defect.
+
+Checks on the fixed code: `ci-local` in the project image (2354 tests, 0
+failed), `check-windows`, `check-macos`, `scripts/check-source-kinds.sh` and a
+build without `audio` pass; the `in_flight` and `pointer_forward` tests passed
+30 times in a row.
