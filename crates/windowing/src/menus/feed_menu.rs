@@ -916,27 +916,9 @@ pub fn render_list(
         }
     };
 
-    // The panel's outer rect (item 6.8): the Area wraps its Frame exactly,
-    // and the Frame is its content plus the inner margin. The content is
-    // the title row, the scroll area (exactly `list_height`: its min and max
-    // scrolled height are the same) and the hint row, with the frame's item
-    // spacing between them.
-    let panel_w = width + 2.0 * pad;
-    let panel_h = 2.0 * pad
-        + title_h
-        + hint_h
-        + list_height
-        + if title_h > 0.0 { spacing } else { 0.0 }
-        + if hint_h > 0.0 { spacing } else { 0.0 };
-    let panel_min = match kind {
-        ListKind::Feeds => Pos2::new(x, top),
-        // RIGHT_TOP pivot: the panel ends at `x`.
-        ListKind::Apps => Pos2::new(x - panel_w, top),
-    };
-    let panel_rect = Rect::from_min_size(panel_min, Vec2::new(panel_w, panel_h));
-
     let mut clicked = None;
-    egui::Area::new(egui::Id::unique(id))
+    // Item 6.8 hit-tests presses against the panel as egui laid it out.
+    let area = egui::Area::new(egui::Id::unique(id))
         .order(Order::Foreground)
         .pivot(pivot)
         .fixed_pos(Pos2::new(x, top))
@@ -1080,7 +1062,7 @@ pub fn render_list(
                     }
                 });
         });
-    (clicked, panel_rect)
+    (clicked, area.response.rect)
 }
 
 /// The feeds panel's title row: "Round Table" with the plain word
