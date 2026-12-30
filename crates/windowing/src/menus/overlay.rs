@@ -17,6 +17,7 @@ use egui::{Color32, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use log::debug;
 use pouncelot_config::KvmGesture;
 
+use crate::cats::Cat;
 use crate::frame_rate::FrameRateCounter;
 use crate::network_status::{NetworkFeedStatus, StatusTone};
 
@@ -299,6 +300,46 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
             StatusTone::NeedsUser => STATUS_ORANGE,
             StatusTone::Failed => STATUS_RED,
         },
+    }
+}
+
+/// Which cat a pill or panel shows for a status: Link while the feed is on
+/// its way to a picture, Emma when something went wrong. `None` for the
+/// states that ask the user for something, for a healthy stream, and for any
+/// driver message that carries a `request` (the centred panel speaks for
+/// itself).
+fn network_status_cat(status: &NetworkFeedStatus) -> Option<Cat> {
+    match status {
+        NetworkFeedStatus::Connecting
+        | NetworkFeedStatus::Reconnecting { .. }
+        | NetworkFeedStatus::VmStopped
+        | NetworkFeedStatus::VmPaused
+        | NetworkFeedStatus::ConsoleInUse
+        | NetworkFeedStatus::NoPicture => Some(Cat::Link),
+        NetworkFeedStatus::HostUnreachable
+        | NetworkFeedStatus::StreamFailed { .. }
+        | NetworkFeedStatus::ScreenBusy
+        | NetworkFeedStatus::ConsoleKeepsClosing
+        | NetworkFeedStatus::VmNotFound
+        | NetworkFeedStatus::IncusRefused => Some(Cat::Emma),
+        NetworkFeedStatus::Message { tone, request, .. } => {
+            if request.is_some() {
+                None
+            } else {
+                match tone {
+                    StatusTone::Waiting => Some(Cat::Link),
+                    StatusTone::Failed => Some(Cat::Emma),
+                    StatusTone::NeedsUser => None,
+                }
+            }
+        }
+        NetworkFeedStatus::NotPaired { .. }
+        | NetworkFeedStatus::PasswordNeeded
+        | NetworkFeedStatus::LoginRefused
+        | NetworkFeedStatus::PasswordLoginUnavailable { .. }
+        | NetworkFeedStatus::CertificateNotTrusted
+        | NetworkFeedStatus::EncryptionRequired
+        | NetworkFeedStatus::Streaming => None,
     }
 }
 
@@ -1357,9 +1398,44 @@ impl Overlay {
         let galley = layout_text(p.ctx(), &text, FontId::proportional(35.0 * s), COLOR_ERROR);
         let pad = 26.0 * s;
         let center = viewport.center();
-        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        // The cat sits above the text: Emma when disconnected, Link while
+        // reconnecting. The panel grows to contain it and stays centred; the
+        // text's wrapping does not change. Without room (the panel would be
+        // higher than half the window or wider than the window) the panel is
+        // drawn exactly as before.
+        let cat = match error {
+            ErrorState::Disconnected => Some(Cat::Emma),
+            ErrorState::Reconnecting => Some(Cat::Link),
+            ErrorState::None => None,
+        };
+        let cat_texture = cat.and_then(|cat| cat.texture(p.ctx()));
+        let cat_side = 96.0 * s;
+        let cat_gap = 12.0 * s;
+        let with_cat = cat_texture.is_some()
+            && cat_side + cat_gap + galley.size().y + 2.0 * pad <= viewport.height() / 2.0
+            && galley.size().x + 2.0 * pad <= viewport.width();
+        let content = if with_cat {
+            galley.size() + Vec2::new(0.0, cat_side + cat_gap)
+        } else {
+            galley.size()
+        };
+        let panel = Rect::from_center_size(center, content + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
-        p.galley(center - galley.size() / 2.0, galley, COLOR_ERROR);
+        if let Some(texture) = cat_texture.filter(|_| with_cat) {
+            // The cat's centre: half the content height above the panel's
+            // centre, minus half the cat's side.
+            let cat_center = center + Vec2::new(0.0, -(galley.size().y + cat_gap) / 2.0);
+            p.image(
+                texture.id(),
+                Rect::from_center_size(cat_center, Vec2::splat(cat_side)),
+                Rect::from_min_size(Pos2::ZERO, Vec2::ONE),
+                Color32::WHITE,
+            );
+        }
+        // With the cat, the cat + gap + text block is centred in the panel:
+        // the text sits half a cat and a gap below the viewport centre.
+        let text_center = center + Vec2::new(0.0, if with_cat { (cat_side + cat_gap) / 2.0 } else { 0.0 });
+        p.galley(text_center - galley.size() / 2.0, galley, COLOR_ERROR);
     }
 
     /// Centred panel telling the user how to add a source. Persistent (no
@@ -1397,12 +1473,39 @@ impl Overlay {
         job.halign = egui::Align::Center;
         let galley = p.ctx().fonts_mut(|f| f.layout_job(job));
         let center = viewport.center();
-        let panel = Rect::from_center_size(center, galley.size() + Vec2::splat(2.0 * pad));
+        // The cat (Emma) sits above the text: the panel grows to contain it
+        // and stays centred; the text's wrapping does not change. Without
+        // room (higher than half the window, or wider than the window) the
+        // panel is drawn exactly as before.
+        let cat_texture = Cat::Emma.texture(p.ctx());
+        let cat_side = 96.0 * s;
+        let cat_gap = 12.0 * s;
+        let with_cat = cat_texture.is_some()
+            && cat_side + cat_gap + galley.size().y + 2.0 * pad <= viewport.height() / 2.0
+            && galley.size().x + 2.0 * pad <= viewport.width();
+        let content = if with_cat {
+            galley.size() + Vec2::new(0.0, cat_side + cat_gap)
+        } else {
+            galley.size()
+        };
+        let panel = Rect::from_center_size(center, content + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, OVERLAY_PANEL_FILL, Stroke::NONE, StrokeKind::Middle);
+        if let Some(texture) = cat_texture.filter(|_| with_cat) {
+            let cat_center = center + Vec2::new(0.0, -(galley.size().y + cat_gap) / 2.0);
+            p.image(
+                texture.id(),
+                Rect::from_center_size(cat_center, Vec2::splat(cat_side)),
+                Rect::from_min_size(Pos2::ZERO, Vec2::ONE),
+                Color32::WHITE,
+            );
+        }
         // A centred galley's rect is centred around x = 0, so its draw position
         // is not `center - size / 2`: the galley is already centred
-        // horizontally. Draw it at the horizontal centre, vertically centred.
-        let galley_pos = egui::pos2(center.x, center.y - galley.size().y / 2.0);
+        // horizontally. Draw it at the horizontal centre, vertically centred;
+        // with the cat, half a cat and a gap below the viewport centre so the
+        // cat + gap + text block is centred in the panel.
+        let text_center_y = center.y + if with_cat { (cat_side + cat_gap) / 2.0 } else { 0.0 };
+        let galley_pos = egui::pos2(center.x, text_center_y - galley.size().y / 2.0);
         p.galley(galley_pos, galley, COLOR_ERROR);
     }
 
@@ -1838,6 +1941,7 @@ impl Overlay {
             self.spinner_visible(),
             entrance,
             self.network_pill_since.unwrap_or(now),
+            network_status_cat(status),
         );
     }
 
@@ -2028,7 +2132,12 @@ fn paint_status_pill(
 /// fades in over `PILL_ENTRANCE_MS` (`entrance` 0..=1) while sliding up
 /// `PILL_SLIDE_PX` (at scale 1) into place. When `spinner` is set, the pill
 /// leaves room on the left for the activity spinner ([`paint_spinner`]),
-/// whose phase is derived from `pill_since` (one rotation per second).
+/// whose phase is derived from `pill_since` (one rotation per second). When
+/// `cat` is set and its picture loaded, the cat sits left of the spinner and
+/// text: a square of 0.75 of the pill height, inset 0.15 of the height, then
+/// `PILL_GAP` before the spinner or text. The pill's height never changes
+/// (the KVM pill is stacked above it); only its width grows, and only when
+/// the wider pill still fits in the window.
 #[allow(clippy::too_many_arguments)]
 fn paint_network_pill(
     p: &egui::Painter,
@@ -2040,6 +2149,7 @@ fn paint_network_pill(
     spinner: bool,
     entrance: f32,
     pill_since: Instant,
+    cat: Option<Cat>,
 ) {
     let s = ui_scale(viewport);
     let font = FontId::proportional(text_size * s);
@@ -2050,7 +2160,16 @@ fn paint_network_pill(
     } else {
         0.0
     };
-    let size = galley.size() + pad * 2.0 + Vec2::new(spinner_room, 0.0);
+    // The cat replaces the left padding: inset + side + gap. It only grows
+    // the pill when the picture loaded AND the wider pill fits (the pill
+    // starts at the left margin, so it must not reach the right margin).
+    let height = galley.size().y + 2.0 * pad.y;
+    let cat_texture = cat.and_then(|cat| cat.texture(p.ctx()));
+    let cat_room = 0.15 * height + 0.75 * height + PILL_GAP * s;
+    let with_cat = cat_texture.is_some()
+        && galley.size().x + pad.x + cat_room + spinner_room + pad.x <= viewport.width() - 2.0 * OVERLAY_MARGIN;
+    let left = if with_cat { cat_room } else { pad.x };
+    let size = Vec2::new(galley.size().x + left + pad.x + spinner_room, height);
     let bottom = viewport.max.y - OVERLAY_MARGIN - bottom_offset;
     // Entrance slide: start `PILL_SLIDE_PX` (scaled) below the final spot.
     let slide = (1.0 - entrance) * PILL_SLIDE_PX * s;
@@ -2059,9 +2178,23 @@ fn paint_network_pill(
         size,
     );
     p.rect(pill, size.y / 2.0, with_alpha(OVERLAY_PANEL_FILL, entrance), Stroke::NONE, StrokeKind::Middle);
-    p.galley(pill.min + pad + Vec2::new(spinner_room, 0.0), galley, with_alpha(color, entrance));
+    if let Some(texture) = cat_texture.filter(|_| with_cat) {
+        let side = 0.75 * size.y;
+        let cat_rect = Rect::from_min_size(
+            pill.min + Vec2::new(0.15 * size.y, (size.y - side) / 2.0),
+            Vec2::splat(side),
+        );
+        p.image(
+            texture.id(),
+            cat_rect,
+            Rect::from_min_size(Pos2::ZERO, Vec2::ONE),
+            with_alpha(Color32::WHITE, entrance),
+        );
+    }
+    p.galley(pill.min + Vec2::new(left + spinner_room, pad.y), galley, with_alpha(color, entrance));
     if spinner {
-        let center = Pos2::new(pill.min.x + pad.x + (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s, pill.center().y);
+        // After the cat when it is drawn, else at the left padding.
+        let center = Pos2::new(pill.min.x + left + (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s, pill.center().y);
         let phase = (pill_since.elapsed().as_millis() as f32 % SPINNER_PERIOD_MS as f32)
             / SPINNER_PERIOD_MS as f32
             * std::f32::consts::TAU;
@@ -2356,7 +2489,11 @@ mod tests {
             .expect("problem line drawn");
         let cx = drawn.1.x + drawn.2.x / 2.0;
         let cy = drawn.1.y + drawn.2.y / 2.0;
-        assert!((cx - 960.0).abs() < 2.0 && (cy - 540.0).abs() < 2.0, "({cx}, {cy})");
+        // The cat (96 + 12 = 108 scaled px at s = 1) sits above the text, and
+        // the cat + gap + text block is centred, so the text centre is
+        // (cat_side + cat_gap) / 2 below the viewport centre.
+        let expected_cy = 540.0 + (96.0 + 12.0) / 2.0;
+        assert!((cx - 960.0).abs() < 2.0 && (cy - expected_cy).abs() < 2.0, "({cx}, {cy})");
         // Setting the same value again does not bump the generation.
         let generation = overlay.state_generation;
         overlay.set_capture_problem(Some(problem.clone()));

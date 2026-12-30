@@ -97,6 +97,39 @@ fn network_states() {
     }
 }
 
+/// Pages with a cat (plan `plan-cats-in-the-app.md`, task 1): the network
+/// pill for a waiting and a failed state, the error overlay, and the
+/// capture-problem panel — each wide and narrow.
+#[test]
+fn cat_pages() {
+    let Some(gpu) = gpu() else { return };
+    let states: [(&str, fn(&mut Overlay)); 4] = [
+        ("connecting", |o| o.set_network_status(Some(Status::Connecting))),
+        ("hostunreachable", |o| o.set_network_status(Some(Status::HostUnreachable))),
+        ("error-disconnected", |o| o.set_error_state(ErrorState::Disconnected)),
+        ("capture-problem", |o| {
+            o.set_capture_problem(Some(
+                "Cam Link 4K is not connected - plug it in, then choose it again".to_string(),
+            ));
+        }),
+    ];
+    for (name, set) in states {
+        for (size, suffix) in [([1280u32, 720], "wide"), ([640, 720], "narrow")] {
+            let mut overlay = overlay();
+            set(&mut overlay);
+            // Past the pill's fading in (a no-op for the other two states).
+            overlay.backdate_network_animations(Duration::from_secs(10));
+            let shot = Shot { size, ..Default::default() };
+            let whole =
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
+            snapshot(&gpu, &format!("cat-{name}-{suffix}"), &shot, &mut |ctx| {
+                let _ = overlay.render(ctx);
+                overlay.render_active_edges(ctx, whole, &HashSet::new());
+            });
+        }
+    }
+}
+
 #[test]
 fn welcome_states() {
     let Some(gpu) = gpu() else { return };
