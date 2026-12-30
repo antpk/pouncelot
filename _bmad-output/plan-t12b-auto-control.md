@@ -3,7 +3,7 @@ title: 'T12b: take control automatically when a source is picked'
 type: feature
 ticket: ''
 created: '2026-12-29'
-status: in-review
+status: done
 baseline_revision: '5f3540fe76df25e568c9ba029b95b802b18a9e8a'
 route: full
 route_source: auto
@@ -147,6 +147,8 @@ Qwen (medium), on the fixed branch including d85437c: control cannot start witho
 | R1: a question status of the old source, already queued when a new pick is processed, ends the new wish | low, reject | control stays off (safe side); closing it needs a source tag on every status |
 
 After the review: 645274f, a test-only fix asked for by the planning thread. `loop_tests::the_limit_follows_the_active_source` failed once in CI on `main`: a late test thread can time two gaps of 196 ms instead of three, under the old 400 ms bound. The bound is 250 ms now; no fault in the limiter.
+
+Verification of the final branch (2026-12-30): the `ci-local` commands (2,294 passed, 0 failed, 59 ignored), `check-windows`, `check-macos`, `scripts/check-source-kinds.sh` and `cargo check -p cli_interface --no-default-features` passed; the window tests and the new tests in `device_manager` and `cli_interface` passed 30 times in a row. Not tried on a real computer.
 
 ## Design Notes
 
