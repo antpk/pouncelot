@@ -49,6 +49,8 @@ pub(crate) struct SpiceDriver {
     waiting: Option<NetworkFeedStatus>,
     pictured: bool,
     password_saved: bool,
+    /// The input slot of an Incus session and the connection it claimed.
+    incus_input: Option<(Arc<remote_input::InputSlot>, u64)>,
     /// The Incus client's folder; `None` is the user's own.
     incus_dir: Option<PathBuf>,
     /// The session's sound (T10): the source's name and the feed its
@@ -148,6 +150,7 @@ impl SourceDriver for SpiceDriver {
         let sink = None;
         let video = match &spice.incus {
             Some(incus) => {
+                self.incus_input = input.clone();
                 let provider = start_incus(self.incus_dir.clone(), incus, max_fps, input, sink);
                 self.handle = Some(Handle::Incus(provider.handle()));
                 Box::new(provider)
@@ -220,7 +223,19 @@ impl SourceDriver for SpiceDriver {
         if std::mem::take(&mut self.password_saved) {
             action = after_password_saved(action);
         }
+        let paused = matches!(&handle, Some(Handle::Incus(handle)) if handle.found_paused());
+        if paused {
+            // The VM took no input while it was paused.
+            if let Some((slot, generation)) = &self.incus_input {
+                slot.releases_may_be_lost(*generation);
+            }
+        }
         action = match &handle {
+            // A pause says nothing about the console: no short session.
+            Some(Handle::Incus(_)) if paused => {
+                self.timeline.reselected();
+                action
+            }
             Some(Handle::Incus(handle)) => {
                 let shown = self.timeline.since_first_picture(now);
                 self.timeline.reselected();
@@ -228,7 +243,9 @@ impl SourceDriver for SpiceDriver {
             }
             Some(Handle::Direct(_)) | None => self.timeline.ended(now, action),
         };
-        SessionEnd::new(action, reason)
+        let mut end = SessionEnd::new(action, reason);
+        end.at_once = paused;
+        end
     }
 
     fn password_saved(&mut self) {
@@ -304,6 +321,14 @@ pub(crate) fn start_incus(
             incus_client::api::change_vm(&dir, &found, &project, &instance, action)
         }
     };
+    let paused = {
+        let (server, remote, project, instance) =
+            (server.clone(), remote.clone(), project.clone(), instance.clone());
+        move || -> Result<bool, ChangeError> {
+            let (dir, found) = server(&remote)?;
+            incus_client::api::vm_is_paused(&dir, &found, &project, &instance)
+        }
+    };
     let open = move || -> Result<Box<dyn OpenConsole>, ApiError> {
         let (dir, found) = server(&remote)?;
         let bridge = Bridge::open(&dir, &found, &project, &instance)?;
@@ -319,7 +344,7 @@ pub(crate) fn start_incus(
         };
         Box::new(SpiceProvider::connect_with_sound(target, input, sound))
     };
-    IncusProvider::start(vm, open, change, start_screen)
+    IncusProvider::start(vm, open, change, paused, start_screen)
 }
 
 #[cfg(test)]

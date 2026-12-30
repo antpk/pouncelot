@@ -202,6 +202,10 @@ struct SlotState {
     held_keys: Vec<u32>,
     /// The RFB button mask that may be down (same mark-before-send rule).
     held_mask: u8,
+    /// Every key pressed on the current connection, released since or not.
+    touched_keys: Vec<u32>,
+    /// The server may have dropped releases of the current connection.
+    releases_lost: bool,
     /// How pointer moves reach this source; reset to
     /// [`PointerMode::Absolute`] by every [`InputSlot::begin_connection`].
     pointer_mode: PointerMode,
@@ -255,7 +259,28 @@ impl InputSlot {
         state.sender = None;
         state.queued = 0;
         state.pointer_mode = PointerMode::Absolute;
+        // Whatever was pressed may still be down: release all of it again.
+        if std::mem::take(&mut state.releases_lost) {
+            for code in std::mem::take(&mut state.touched_keys) {
+                if !state.held_keys.contains(&code) {
+                    state.held_keys.push(code);
+                }
+            }
+            state.held_mask |= 7;
+        }
+        state.touched_keys.clear();
         state.gen
+    }
+
+    /// Say that the server of generation `gen` took no input for a while, as
+    /// a paused virtual machine does: a release sent then is gone, so the
+    /// next connection releases every key of this one and the three mouse
+    /// buttons. No-op when `gen` is stale.
+    pub fn releases_may_be_lost(&self, gen: u64) {
+        let mut state = lock(&self.state);
+        if state.gen == gen {
+            state.releases_lost = true;
+        }
     }
 
     /// Bring generation `gen` online: create a fresh bounded input channel
@@ -305,6 +330,9 @@ impl InputSlot {
         }
         if !state.held_keys.contains(&code) {
             state.held_keys.push(code);
+        }
+        if !state.touched_keys.contains(&code) {
+            state.touched_keys.push(code);
         }
     }
 
@@ -824,5 +852,24 @@ mod tests {
         let b = registry.slot_for("source-b");
         assert!(Arc::ptr_eq(&a1, &a2), "same key, same slot");
         assert!(!Arc::ptr_eq(&a1, &b), "different keys, different slots");
+    }
+
+    #[test]
+    fn releases_that_may_be_lost_are_owed_again_to_the_next_connection_only() {
+        let slot = InputSlot::new();
+        let first = slot.begin_connection();
+        slot.record_key_held(first, 30);
+        slot.record_key_held(first, 31);
+        slot.clear_key_held(first, 30);
+        slot.releases_may_be_lost(first);
+        // The old connection's later releases change nothing about that.
+        slot.clear_held(first);
+        let second = slot.begin_connection();
+        assert_eq!(slot.held_state(second), Some((vec![30, 31], 7)));
+        slot.clear_held(second);
+        // Stale, and not carried into a third connection.
+        slot.releases_may_be_lost(first);
+        let third = slot.begin_connection();
+        assert_eq!(slot.held_state(third), Some((vec![], 0)));
     }
 }

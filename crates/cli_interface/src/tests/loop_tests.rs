@@ -60,6 +60,8 @@ struct Script {
     idle_settles: bool,
     idle_status: Option<NetworkFeedStatus>,
     end: (bool, Option<NetworkFeedStatus>),
+    /// The next end asks for the next session at once.
+    end_at_once: bool,
     calls: Vec<String>,
     /// Pictures read so far.
     pictures: usize,
@@ -91,6 +93,7 @@ impl Script {
             idle_settles: false,
             idle_status: None,
             end: (false, None),
+            end_at_once: false,
             calls: Vec::new(),
             pictures: 0,
             card_fails: false,
@@ -209,8 +212,10 @@ impl SourceDriver for Fake {
 
     fn ended(&mut self, _now: Instant) -> SessionEnd {
         self.call("ended");
-        let (parks, status) = script().end.clone();
-        SessionEnd { parks, status, reason: "scripted".to_string() }
+        let mut script = script();
+        let (parks, status) = script.end.clone();
+        let at_once = std::mem::take(&mut script.end_at_once);
+        SessionEnd { parks, status, reason: "scripted".to_string(), at_once }
     }
 
     fn password_saved(&mut self) {
@@ -371,6 +376,26 @@ fn apply(running: &TestLoop, devices: Vec<ConfigDevice>) {
 fn save_password(running: &TestLoop) {
     let command = CaptureCommand::RetrySource { id: "desk-id".into(), name: DESK.into() };
     running.commands.send(command).expect("the loop runs");
+}
+
+/// An end that asks for it (a VM found paused) opens the next session with no
+/// countdown; only its status is shown. A later end counts down as before.
+#[test]
+fn an_end_at_once_opens_again_without_a_countdown() {
+    let counts_down = |status: &NetworkFeedStatus| matches!(status, Reconnecting { .. });
+    let running = start(vec![desk()], |script| {
+        script.end = (false, Some(VmStopped));
+        script.end_at_once = true;
+    });
+    wait_calls(&running, "desk open -", 1);
+    script().video = Video::Ended;
+    wait_calls(&running, "desk open -", 2);
+    let seen = shown(&running);
+    assert!(seen.contains(&VmStopped) && !seen.iter().any(counts_down), "{seen:?}");
+    script().video = Video::Ended;
+    wait_calls(&running, "desk open -", 3);
+    assert!(shown(&running).iter().any(counts_down));
+    running.stop();
 }
 
 /// A "Start VM" or "Resume VM" click goes to the running source, once, and after a switch

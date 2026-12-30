@@ -4,6 +4,11 @@
 //! paused one when the user asks for it, and only then
 //! ([`IncusHandle::request_change`]); a source that is dropped takes the
 //! answer with it.
+//!
+//! A pause from outside leaves the console open and the picture standing,
+//! and neither SPICE nor the console says so. So once the console is open,
+//! the thread reads the VM's state while no picture arrives. A paused VM
+//! ends the stream, and the waiting above takes over.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,6 +39,14 @@ const HALF_OPEN_GRACE: Duration = Duration::from_secs(12);
 /// How long the reason of a failed start or resume stays before the server is asked
 /// about the VM again; a server that went away would hide it at once.
 const CHANGE_PROBLEM_HOLD: Duration = Duration::from_secs(10);
+/// How often the watcher looks whether pictures still arrive.
+const WATCH_TICK: Duration = Duration::from_secs(1);
+/// A picture that stood this long makes the state worth a read.
+const STILL_BEFORE_READ: Duration = Duration::from_secs(3);
+/// The least time between two reads of the state.
+const READ_EVERY: Duration = Duration::from_secs(5);
+/// The same, at the most, while the state cannot be read.
+const READ_SLOWEST: Duration = Duration::from_secs(60);
 
 /// What this process has, or had, of one VM's console.
 #[derive(Default)]
@@ -151,6 +164,10 @@ struct State {
     console_error: Option<ApiError>,
     /// A picture came: a channel that failed before it decides nothing.
     pictured: bool,
+    /// Pictures so far; the watcher only asks whether it changed.
+    pictures: u64,
+    /// The VM was found paused while its console was open.
+    paused: bool,
     spice: Option<SpiceErrorHandle>,
     /// A click not yet acted on by the opening thread: what it asked for.
     wanted: Option<VmAction>,
@@ -213,6 +230,11 @@ impl IncusHandle {
         state.spice.as_ref().is_some_and(SpiceErrorHandle::is_connected)
     }
 
+    /// Whether the session ends because the VM was found paused.
+    pub fn found_paused(&self) -> bool {
+        lock(&self.0).paused
+    }
+
     /// The opening error first; then the console's, when no picture ever came
     /// and the SPICE driver has no reason of its own to stop for good.
     pub fn end_action(&self) -> DriverFeedAction {
@@ -222,6 +244,10 @@ impl IncusHandle {
     /// The action and the text of the error behind it.
     fn end(&self) -> (DriverFeedAction, Option<String>) {
         let state = lock(&self.0);
+        if state.paused {
+            let error = ApiError::Paused;
+            return (error_action(&error), Some(error.to_string()));
+        }
         if let Some((error, action)) = &state.open_error {
             return (action.clone(), Some(error.to_string()));
         }
@@ -259,21 +285,31 @@ impl IncusProvider {
     /// returns at once.
     ///
     /// `change` starts or resumes the VM; it is called only after
-    /// [`IncusHandle::request_change`].
-    pub fn start<O, G, S>(vm: String, open: O, change: G, start_screen: S) -> Self
+    /// [`IncusHandle::request_change`]. `paused` reads whether the VM is
+    /// paused, and changes nothing.
+    pub fn start<O, G, P, S>(vm: String, open: O, change: G, paused: P, start_screen: S) -> Self
     where
         O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError> + Send + 'static,
         G: FnMut(VmAction) -> Result<Changed, ChangeError> + Send + 'static,
+        P: FnMut() -> Result<bool, ChangeError> + Send + 'static,
         S: FnOnce(Endpoint) -> Box<dyn Screen> + 'static,
     {
-        Self::start_with(vm, open, change, start_screen, 1)
+        Self::start_with(vm, open, change, paused, start_screen, 1)
     }
 
     /// `speedup` divides the waits; only tests pass more than 1.
-    fn start_with<O, G, S>(vm: String, open: O, change: G, start_screen: S, speedup: u32) -> Self
+    fn start_with<O, G, P, S>(
+        vm: String,
+        open: O,
+        change: G,
+        paused: P,
+        start_screen: S,
+        speedup: u32,
+    ) -> Self
     where
         O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError> + Send + 'static,
         G: FnMut(VmAction) -> Result<Changed, ChangeError> + Send + 'static,
+        P: FnMut() -> Result<bool, ChangeError> + Send + 'static,
         S: FnOnce(Endpoint) -> Box<dyn Screen> + 'static,
     {
         let (wake, wakes) = bounded(1);
@@ -287,7 +323,11 @@ impl IncusProvider {
         };
         let spawned = thread::Builder::new()
             .name("incus-open".to_owned())
-            .spawn(move || opener.run(open, change, &tx, &wakes));
+            .spawn(move || {
+                if opener.run(open, change, &tx, &wakes) {
+                    opener.watch(paused, &wakes);
+                }
+            });
         // A failed spawn drops the sender, which ends the stream.
         if let Err(error) = spawned {
             log::error!("could not start the Incus opening thread: {error}");
@@ -350,14 +390,19 @@ impl VideoCaptureProvider for IncusProvider {
     }
 
     fn next_frame_rgba(&mut self) -> RgbaOutcome {
+        if self.handle.found_paused() {
+            return RgbaOutcome::NoFrame;
+        }
         self.poll_console();
         let Some(screen) = self.screen.as_mut() else {
             return RgbaOutcome::NoFrame;
         };
         let outcome = screen.next_frame_rgba();
-        if !self.pictured && matches!(outcome, RgbaOutcome::Frame(..)) {
+        if matches!(outcome, RgbaOutcome::Frame(..)) {
             self.pictured = true;
-            lock(&self.handle.0).pictured = true;
+            let mut state = lock(&self.handle.0);
+            state.pictured = true;
+            state.pictures = state.pictures.wrapping_add(1);
         }
         if screen.is_end_of_stream() {
             self.keep_console_error();
@@ -366,6 +411,9 @@ impl VideoCaptureProvider for IncusProvider {
     }
 
     fn is_end_of_stream(&self) -> bool {
+        if self.handle.found_paused() {
+            return true;
+        }
         match &self.screen {
             Some(screen) => screen.is_end_of_stream(),
             None => self.failed,
@@ -436,7 +484,15 @@ impl Opener {
         wakes.recv_timeout(delay / self.speedup) != Err(RecvTimeoutError::Disconnected)
     }
 
-    fn run<O, G>(self, mut open: O, mut change: G, tx: &Sender<OwnConsole>, wakes: &Receiver<()>)
+    /// Waits, and starts or resumes when asked, until the console is open
+    /// (`true`) or there is nothing more to do (`false`).
+    fn run<O, G>(
+        &self,
+        mut open: O,
+        mut change: G,
+        tx: &Sender<OwnConsole>,
+        wakes: &Receiver<()>,
+    ) -> bool
     where
         O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError>,
         G: FnMut(VmAction) -> Result<Changed, ChangeError>,
@@ -455,7 +511,7 @@ impl Opener {
                 if wanted.is_some() {
                     // Dropped since the click: nothing is sent for it.
                     if state.wake.is_none() {
-                        return;
+                        return false;
                     }
                     // The click's wake may still be queued; it must not cut
                     // short the sleep that shows a failure.
@@ -467,7 +523,7 @@ impl Opener {
                 problem = self.change_vm(action, &mut change).map(|problem| (action, problem));
                 // A source dropped meanwhile opens nothing more.
                 if lock(&self.handle.0).wake.is_none() {
-                    return;
+                    return false;
                 }
                 if let Some((action, problem)) = &problem {
                     lock(&self.handle.0).status = Some(NetworkFeedStatus::VmActionable {
@@ -476,7 +532,7 @@ impl Opener {
                         problem: Some(problem.clone()),
                     });
                     if !self.sleep(wakes, CHANGE_PROBLEM_HOLD) {
-                        return;
+                        return false;
                     }
                     if lock(&self.handle.0).wanted.is_some() {
                         continue;
@@ -495,8 +551,7 @@ impl Opener {
                         log::info!("incus {}: console open, no longer waiting", self.vm);
                     }
                     // With the provider gone, the console is closed here.
-                    let _ = tx.send(console);
-                    return;
+                    return tx.send(console).is_ok();
                 }
                 Err(error) => error,
             };
@@ -542,7 +597,7 @@ impl Opener {
                         last_wait_status = Some(status);
                     }
                     if !self.sleep(wakes, delay) {
-                        return;
+                        return false;
                     }
                 }
                 Next::End(action) => {
@@ -550,8 +605,52 @@ impl Opener {
                     // No button stays for a thread that is gone.
                     state.status = None;
                     state.open_error = Some((error, action));
-                    return;
+                    return false;
                 }
+            }
+        }
+    }
+
+    /// Reads the VM's state while its picture stands still, until it is
+    /// found paused or the source is gone. No line per read in the log: a
+    /// quiet desktop stands still for hours.
+    fn watch<P>(&self, mut paused: P, wakes: &Receiver<()>)
+    where
+        P: FnMut() -> Result<bool, ChangeError>,
+    {
+        let mut seen = 0;
+        let mut still = Duration::ZERO;
+        let mut since_read = READ_EVERY;
+        let mut gap = READ_EVERY;
+        while self.sleep(wakes, WATCH_TICK) {
+            since_read = since_read.saturating_add(WATCH_TICK);
+            let pictures = lock(&self.handle.0).pictures;
+            if pictures != seen {
+                seen = pictures;
+                still = Duration::ZERO;
+                continue;
+            }
+            still = still.saturating_add(WATCH_TICK);
+            if still < STILL_BEFORE_READ || since_read < gap {
+                continue;
+            }
+            since_read = Duration::ZERO;
+            match paused() {
+                Ok(true) => {
+                    let mut state = lock(&self.handle.0);
+                    // A picture during the read means it runs again.
+                    if state.wake.is_none() {
+                        return;
+                    }
+                    if state.pictures == seen {
+                        state.paused = true;
+                        log::info!("incus {}: the virtual machine was paused", self.vm);
+                        return;
+                    }
+                    gap = READ_EVERY;
+                }
+                Ok(false) => gap = READ_EVERY,
+                Err(_) => gap = gap.saturating_mul(2).min(READ_SLOWEST),
             }
         }
     }
@@ -698,6 +797,7 @@ mod tests {
                 Ok(console(&late, &Arc::default()))
             },
             no_change,
+            not_paused,
             screen(&order, false),
         );
         called.recv_timeout(Duration::from_secs(5)).expect("opening");
@@ -717,6 +817,10 @@ mod tests {
     }
 
     /// The change of a source whose test asks for none.
+    fn not_paused() -> Result<bool, ChangeError> {
+        Ok(false)
+    }
+
     fn no_change(action: VmAction) -> Result<Changed, ChangeError> {
         panic!("{action:?} was sent though nobody asked for it");
     }
@@ -770,6 +874,7 @@ mod tests {
                 lock(&seen).push(wanted);
                 answers.recv_timeout(Duration::from_secs(5)).unwrap_or(Err(ChangeError::TimedOut))
             },
+            not_paused,
             screen(order, false),
             100,
         );
@@ -889,6 +994,7 @@ mod tests {
                 *lock(&seen) += 1;
                 Err(ChangeError::ServerGone)
             },
+            not_paused,
             screen(&order, false),
             100,
         );
@@ -942,6 +1048,7 @@ mod tests {
                 false => Err(ApiError::Stopped),
             },
             |_| Err(ChangeError::ServerGone),
+            not_paused,
             screen(&order, false),
             100,
         );
@@ -974,6 +1081,7 @@ mod tests {
                 }
             },
             no_change,
+            not_paused,
             screen(&order, false),
             200,
         );
@@ -1005,6 +1113,7 @@ mod tests {
             vm.clone(),
             move || Ok(console(&consoles, &Arc::default())),
             no_change,
+            not_paused,
             screen(&order, false),
         );
         next_frame(&mut first);
@@ -1018,6 +1127,7 @@ mod tests {
                 Err(ApiError::InUse)
             },
             no_change,
+            not_paused,
             screen(&order, false),
             10,
         );
@@ -1035,6 +1145,7 @@ mod tests {
             "r/p/refused".to_string(),
             || Err(ApiError::Refused),
             no_change,
+            not_paused,
             screen(&order, false),
         );
         for _ in 0..50 {
@@ -1063,6 +1174,7 @@ mod tests {
                 vm.to_string(),
                 move || Ok(console(&consoles, &seen)),
                 no_change,
+                not_paused,
                 screen(&order, ends),
             );
             let handle = provider.handle();
@@ -1118,6 +1230,7 @@ mod tests {
             "r/p/side".to_string(),
             move || Ok(console(&consoles, &refused)),
             no_change,
+            not_paused,
             screen(&order, false),
         );
         next_frame(&mut provider);
@@ -1135,10 +1248,139 @@ mod tests {
             "r/p/order".to_string(),
             move || Ok(console(&consoles, &Arc::default())),
             no_change,
+            not_paused,
             screen(&order, false),
         );
         next_frame(&mut provider);
         drop(provider);
         assert_eq!(*lock(&order), ["screen", "console"]);
+    }
+
+    /// A VM with an open console and one picture shown. `speedup` 20 makes a
+    /// tick of the watcher 50 ms: a read after 150 ms of standing, then one
+    /// every 250 ms.
+    fn watched<P>(vm: &str, paused: P) -> IncusProvider
+    where
+        P: FnMut() -> Result<bool, ChangeError> + Send + 'static,
+    {
+        let order = Order::default();
+        let consoles = Arc::clone(&order);
+        let mut provider = IncusProvider::start_with(
+            vm.to_string(),
+            move || Ok(console(&consoles, &Arc::default())),
+            no_change,
+            paused,
+            screen(&order, false),
+            20,
+        );
+        next_frame(&mut provider);
+        provider
+    }
+
+    /// A read that counts itself and answers what `answer` holds.
+    fn counting(
+        answer: Result<bool, ChangeError>,
+    ) -> (Arc<Mutex<u32>>, impl FnMut() -> Result<bool, ChangeError> + Send + 'static) {
+        let reads = Arc::new(Mutex::new(0));
+        let seen = Arc::clone(&reads);
+        let read = move || {
+            *lock(&seen) += 1;
+            answer.clone()
+        };
+        (reads, read)
+    }
+
+    #[test]
+    fn a_quiet_picture_of_a_running_vm_is_read_now_and_then_and_changes_nothing() {
+        let (reads, read) = counting(Ok(false));
+        let provider = watched("r/p/quiet", read);
+        thread::sleep(Duration::from_millis(1200));
+        // At most one per 250 ms; a loaded machine may manage fewer.
+        let reads = *lock(&reads);
+        assert!((2..=6).contains(&reads), "{reads} reads");
+        assert!(!provider.is_end_of_stream());
+        assert_eq!(provider.handle().status(), None);
+    }
+
+    #[test]
+    fn while_pictures_arrive_nothing_is_read() {
+        let (reads, read) = counting(Ok(true));
+        let mut provider = watched("r/p/moving", read);
+        let end = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < end {
+            next_frame(&mut provider);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*lock(&reads), 0);
+        assert!(!provider.is_end_of_stream());
+    }
+
+    #[test]
+    fn a_paused_vm_ends_the_stream_as_paused() {
+        let (reads, read) = counting(Ok(true));
+        let mut provider = watched("r/p/pause", read);
+        let handle = provider.handle();
+        until("never found", || handle.found_paused());
+        assert!(matches!(provider.next_frame_rgba(), RgbaOutcome::NoFrame));
+        assert!(provider.is_end_of_stream());
+        assert_eq!(handle.end_action(), DriverFeedAction::Retry(NetworkFeedStatus::VmPaused));
+        assert_eq!(handle.last_error_text(), Some(ApiError::Paused.to_string()));
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(*lock(&reads), 1, "nothing more to read");
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_read_is_asked_less_often_and_shows_nothing() {
+        let (reads, read) = counting(Err(ChangeError::Refused));
+        let provider = watched("r/p/unread", read);
+        // Reads after 0.15 s, then 0.5, 1 and 2 s apart.
+        thread::sleep(Duration::from_millis(2000));
+        let reads = *lock(&reads);
+        assert!((2..=3).contains(&reads), "{reads} reads");
+        assert!(!provider.is_end_of_stream());
+        assert_eq!(provider.handle().status(), None);
+    }
+
+    /// A read that says when it runs and answers what the test sends.
+    fn held_read() -> (
+        Receiver<()>,
+        Sender<bool>,
+        impl FnMut() -> Result<bool, ChangeError> + Send + 'static,
+    ) {
+        let (asked_tx, asked) = bounded(1);
+        let (answer, answers) = bounded::<bool>(1);
+        let read = move || {
+            let _ = asked_tx.try_send(());
+            Ok(answers.recv_timeout(Duration::from_secs(5)).unwrap_or(false))
+        };
+        (asked, answer, read)
+    }
+
+    #[test]
+    fn a_picture_during_the_read_keeps_the_session() {
+        let (asked, answer, read) = held_read();
+        let mut provider = watched("r/p/came-back", read);
+        asked.recv_timeout(Duration::from_secs(5)).expect("read");
+        next_frame(&mut provider);
+        answer.send(true).expect("answer");
+        asked.recv_timeout(Duration::from_secs(5)).expect("watched on");
+        assert!(!provider.is_end_of_stream());
+        assert!(!provider.handle().found_paused());
+    }
+
+    #[test]
+    fn a_source_dropped_during_the_read_ignores_the_answer() {
+        let (asked, answer, read) = held_read();
+        let provider = watched("r/p/left", read);
+        let handle = provider.handle();
+        asked.recv_timeout(Duration::from_secs(5)).expect("read");
+        drop(provider);
+        answer.send(true).expect("answer");
+        // The thread ends, and with it the read it holds.
+        assert_eq!(
+            asked.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert!(!handle.found_paused());
     }
 }

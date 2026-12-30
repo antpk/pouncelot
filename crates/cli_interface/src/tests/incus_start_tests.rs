@@ -17,7 +17,7 @@ use crate::source_driver::OpenContext;
 use crate::spice_feed::SpiceDriver;
 use crate::spice_start_tests::tests::{spice_config, wait_end_of_stream};
 use crate::test_support::TestFeed;
-use fake_incus::{FakeIncus, FakeVm};
+use fake_incus::{DataMode, FakeIncus, FakeVm};
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
@@ -383,4 +383,48 @@ fn a_login_that_may_not_resume_says_so_and_offers_nothing() {
     feed.driver.change_vm("fake/default/vm1", VmAction::Resume);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(fake.puts().len(), 1);
+}
+
+/// A VM paused while its console is open: nothing on the connection says so,
+/// the state is read once the picture stands. The session ends as paused,
+/// the next one opens at once, and what was pressed is released again there.
+/// The console stays silent, so no picture ever comes. Real waits: about 4 s.
+#[test]
+fn a_vm_paused_while_watched_ends_the_session_and_releases_the_keys_again() {
+    let fake = FakeIncus::start();
+    fake.set_vms(vec![vm("vm1", 103)]);
+    fake.set_data(DataMode::Record { delay: Duration::ZERO });
+    let config = spice_config(
+        "    spice:\n      incus:\n        remote: fake\n        instance: vm1\n    kvm:\n      enabled: true",
+    );
+    let registry = InputRegistry::new();
+    let driver = SpiceDriver::with_incus_dir(fake.dir.path().to_path_buf());
+    let mut feed = TestFeed::start_with(Box::new(driver), &config, &registry);
+    let key = config.devices[0].input_slot_key().expect("a slot key");
+    let slot = registry.slot_for(&key);
+    let generation = slot.current_gen();
+    // Pressed, and released while the VM was paused: the release is lost.
+    slot.record_key_held(generation, 0x1e);
+    slot.clear_key_held(generation, 0x1e);
+
+    let deadline = Instant::now() + DEADLINE;
+    while console_requests(&fake) == 0 {
+        assert!(Instant::now() < deadline, "no console");
+        assert!(matches!(
+            core_pipeline::capture_and_split_planes(&mut feed.capture),
+            Ok(CaptureOutcome::NoFrameYet)
+        ));
+    }
+    fake.set_vms(vec![vm("vm1", 110)]);
+    wait_end_of_stream(&mut feed.capture, "the paused VM");
+
+    let end = feed.driver.ended(Instant::now());
+    assert!(end.at_once && !end.parks);
+    assert_eq!(end.status, Some(NetworkFeedStatus::VmPaused));
+    assert!(fake.puts().is_empty(), "nothing changes without a click");
+
+    let ctx = OpenContext { config: &config, index: 0, input: &registry, app: None };
+    assert!(feed.driver.open(&ctx).is_ok());
+    let held = slot.held_state(slot.current_gen()).expect("the new connection");
+    assert_eq!(held, (vec![0x1e], 7));
 }
