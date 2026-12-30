@@ -75,7 +75,9 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T11b | `fix/rdp-sound-rdpdr` | 5.12 | The owner hears a Windows machine |
 | T12 | `feat/windows-system-keys` | 6.2, 6.5 | Alt+Tab reaches the source and no key ever stays stuck; a lost connection gives the pointer back at once and ends control after the waiting time |
 | T12b | `feat/auto-control` | 6.6 to 6.8 | A source that is marked in the list takes control by itself when the user picks it, and never otherwise; the countdown gives way to "Connecting…"; a click outside closes a list |
-| T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection |
+| T12c | `fix/sound-output-reopen` | 5.13 | The sound comes back by itself when the sound output was gone, for example after connecting over RDP |
+| T12d | `feat/right-ctrl-alone` | 6.9 | Holding Right Ctrl takes or leaves control only if no other key was already down. Starts after T12b is merged |
+| T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection. **Done; tried by the owner on 2026-12-29** (6.3) |
 | T14 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
 
 No thread yet: 6.4 (last, needs a card on a real PC); 3.9.
@@ -149,6 +151,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - Cut the connection and let it come back: the sound returns without old sound.
     - Change the screen resolution on the machine while sound plays: the session stays and the sound goes on.
     - Stop the sound and start it again after a minute; change the machine's default sound format while it plays.
+  - Watch for, not explained (owner, 2026-12-30, Windows 11 VM, T12c): on the first start of a new build there was no sound on the VM's console, and none after connecting over RDP. After a restart it worked, and so did the same steps again. That run's log was replaced by the restart. Shortly before, an older copy had overloaded the VM (T12e); whether that was the cause is not known. If it happens again, copy `pouncelot.log` before restarting. The same goes for Incus on Windows (1.7).
   - A card whose sound appears later than its picture gets its sound within a few seconds. A card whose sound is never found stays silent, and the log says so once.
   - System keys on a real Windows computer (6.2, T12 tested it only as plain code on Linux). During control:
     - Alt+Tab, held and tapped several times, switches windows on the source and never here; Alt is not left down on either side.
@@ -166,8 +169,9 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - Back within 5 seconds: control goes on. Later: control stays off.
     - Switch source, open the settings or a list, or click another window during the wait: control does not come back.
     - On a Mac: check where the pointer goes during control (it is hidden but not held in the window).
-- 1.7 Incus on Windows (6.3). T13 tried it only in a Windows 11 VM:
+- 1.7 Incus on Windows (6.3). T13 and the owner (2026-12-29) tried it only in a Windows 11 VM:
   - A real Windows computer, and Windows 10: picture, pointer, keys, sound, ending the source, closing Pouncelot. Windows Firewall asks nothing.
+  - No sound from the first start on: seen once in a Windows 11 VM, not explained (1.6).
   - A program of another Windows user cannot get into the connection. T13 tried it only with a program of the same user, which can do more.
   - A computer with a security program that looks into connections: the VM opens, or the message "Windows gave no private connection inside this computer" comes, and nothing hangs.
 
@@ -256,6 +260,7 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 5.11 A capture card that was missing when Pouncelot started, or whose sound was, gets its sound when it is plugged in, without a restart. Built in T9 before 5.1 (`plan-t9-sound-player.md`). **Done 2026-12-29.**
   - Decided by the owner on 2026-12-28: Pouncelot never opens the computer's default input for a card, because that can be a microphone. When a card's sound is not found, it stays silent, and one line in the log names the card and says how to set its sound by hand. Names set by hand (`audio_input_device`) that work today keep working. Someone who got a card's sound through the default input has to set the device once.
 - 5.12 RDP sound was silent on a real Windows 11 machine (owner, 2026-12-29; the picture works). Windows sends no sound unless the device redirection channel `rdpdr` is announced as well ([MS-RDPEA] Appendix A, note 1). The owner decided on 2026-12-29 to announce it with nothing shared: no drives, printers, ports, smart cards or clipboard, every device request is refused, and a test keeps it so. Only with sound on. A few log lines say how far the sound got. Built in T11b (`plan-t11b-rdp-sound-rdpdr.md`). **Done 2026-12-29**; heard on a real Windows 11 machine on 2026-12-29 (login works too).
+- 5.13 The sound stays off after the system took the sound output away, until Pouncelot is restarted (owner, 2026-12-29: after connecting to the Windows VM over RDP again). The player opens its output again by itself, on all three systems. Plan: `plan-t12c-sound-output-reopen.md`. **Done 2026-12-30**; tried by the owner the same day in a Windows 11 VM: with Pouncelot running, the sound came back by itself in both directions between the VM's own console and RDP (after 9 s going to the console, 1 s going to RDP). Once, on the first start of the new build, there was no sound at all, and that is not explained (1.6).
 
 Not now: VNC sound (neither `vnc-rs` nor basic VNC carries it), microphones, surround sound.
 
@@ -265,7 +270,7 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
 
 - 6.1 Whatever step 1 finds.
 - 6.2 Windows: Alt+Tab and the Windows key go to the source, only while control is on and the window has focus. A keyboard hook on its own thread behind `InhibitBackend`. 200 lines, **high risk: stuck keys**. Existing ticket 2.7. **Done 2026-12-29** (`plan-t12-system-keys.md`); not tried on a real Windows computer yet (1.6).
-- 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE to work on Windows, checked in a VM first because step 1 comes later. **Built 2026-12-29** (`plan-t13-windows-incus.md`); tried in a Windows 11 VM over SSH, so without a window. The rest is in 1.7.
+- 6.3 Incus on Windows: the experiment, then the bridge. High risk. Existing tickets 2.5 and 2.6. Needs SPICE to work on Windows, checked in a VM first because step 1 comes later. **Built 2026-12-29** (`plan-t13-windows-incus.md`); tried in a Windows 11 VM over SSH, so without a window. **Tried by the owner on 2026-12-29** in a Windows 11 VM with a real Incus server: picture, control, Shift and Ctrl, sound, coming back after a restart of the watched VM, closing, no firewall question. A key held while the source ends was not tried by hand; automated tests cover it. The rest is in 1.7.
 - 6.4 Capture cards on Windows and macOS: last. Without the CH9329 there, such a computer can be watched but not controlled. Existing ticket 4.1.
 - 6.5 Control when the connection is lost (owner, 2026-12-27; found by T5c). Done with T12 because it is the same code, but in its own commits and on all three systems.
   - The pointer comes back as soon as the connection to the controlled source is lost. If the source is back within 5 seconds, control goes on. If not, control switches off completely and does not come back by itself.
@@ -277,6 +282,11 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
 - 6.6 Take control automatically when the user picks a source (owner, 2026-12-29: "i'd like to indicate that it should auto connect the controls"). A button per source in the sources list, next to "open in new window", with a shortcut key and the same switch in the source's settings; off by default and remembered. Control starts once the picture is there and the source accepts input. Only a choice by the user starts it: never a start of Pouncelot, never a source that comes back. Watch-only sources have no button. Plan: `plan-t12b-auto-control.md`.
 - 6.7 "Connecting…" after the countdown (owner, 2026-12-29: "when the countdown hits 1s, it actually tries to connect but that message is there for more than 2-3 seconds"). Each new attempt shows that it is connecting, for network sources and capture cards; a clear message such as a wrong password stays.
 - 6.8 A click outside closes the list (owner, 2026-12-29). That click does nothing else; the bar's buttons work at once; the settings page and questions stay as they are.
+- 6.9 Holding Right Ctrl alone (owner, 2026-12-29). Only after T12b is merged.
+  - Holding Right Ctrl takes or leaves control only if no other key was already down.
+  - If a full hold was blocked for that reason, Pouncelot forgets the other keys when Right Ctrl is let go. So the second try works, and a missed key release cannot lock anyone in.
+  - Losing the window's focus forgets them too.
+  - The mouse gesture and "3 times Right Ctrl" stay as they are.
 
 Not now: Cmd+Tab on macOS (needs a special permission), hardware decoding on the Mac (after the friend's result), paid signing.
 

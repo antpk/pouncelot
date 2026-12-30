@@ -202,6 +202,8 @@ On Windows, the Windows keys, Alt+Tab, Alt+Esc and Ctrl+Esc go to the source whi
 | `output_device` | string | `null` | Output device name (`null` = system default) |
 | `per_device` | map | `{}` | Map of device name → `{ audio_enabled, audio_input_device, sample_rate }` |
 
+If the computer takes the sound output away (a headset is unplugged, another default output is chosen, someone connects to a Windows computer over Remote Desktop), Pouncelot opens it again by itself. It tries after half a second, then less often, up to every 4 seconds, for as long as it runs; no restart is needed. When the `output_device` named here is not there, the default output is used, and Pouncelot does not switch back by itself when the named one returns.
+
 ### `monitor`
 
 | Field | Type | Default | Notes |

@@ -50,6 +50,8 @@ pub use sound_event::{SoundEvent, SoundSink};
 #[cfg(feature = "audio")]
 pub mod audio;
 #[cfg(feature = "audio")]
+mod output_watch;
+#[cfg(feature = "audio")]
 pub mod sound_lookup;
 #[cfg(feature = "audio")]
 pub mod sound_convert;
