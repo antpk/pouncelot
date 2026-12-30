@@ -48,7 +48,7 @@ The files are not signed, so Windows and macOS warn the first time. [How to open
 - **Not tried by a person on a real computer:** the Link and Emma messages, the Incus list on the welcome screen, what happens on a lost connection, the Windows keys, the new Right Ctrl rule, and taking control when you pick a source.
 - **Apple processors:** GitHub builds that version and runs its tests, but it was not tried on a real Mac. An Intel Mac was tried by hand, without RDP.
 - **Windows:** VNC and GameStream pictures were tried on a real computer. Incus and the memory fix were tried only in a Windows 11 virtual machine. SPICE, GameStream sound and RDP sources were not tried with Pouncelot on a real Windows computer.
-- **Sound** from virtual machines and over RDP was heard by a person, but detailed checks (pitch, left and right, lip sync, an hour of play) are still open.
+- **Sound** from virtual machines and over RDP was heard by a person. Sound coming back by itself was tried only in a Windows 11 virtual machine. Detailed checks (pitch, left and right, lip sync, an hour of play) are still open.
 - **Capture cards** work only on Linux. Losing one and getting it back was tested with a scripted card, not by pulling a real one. Pouncelot no longer uses the computer's default input, which can be a microphone: if your card is silent now, set `audio_input_device` once.
 - **RDP** needs Remote Desktop switched on, which Windows Home editions do not have. While you are connected, that machine's screen is locked, and with sound on its speakers stay quiet.
 - **SPICE and RDP:** connect only to machines you trust.
