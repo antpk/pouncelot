@@ -17,7 +17,7 @@ use input_forwarder::protocol::InputKey;
 use log::{debug, error, info, warn};
 use pouncelot_config::{KvmGesture, KVM_HOLD_SECONDS_RANGE};
 use winit::event::MouseButton;
-use winit::keyboard::KeyCode;
+use winit::keyboard::{KeyCode, PhysicalKey};
 
 // ============================================================
 // KVM State
@@ -200,6 +200,10 @@ pub struct HoldGesture {
     running: Option<Hold>,
     left_down: bool,
     right_down: bool,
+    /// Keys the caller reported down, by physical key.
+    keys_down: Vec<PhysicalKey>,
+    /// When a Right Ctrl press was blocked by another key being down.
+    blocked: Option<Instant>,
 }
 
 impl HoldGesture {
@@ -212,7 +216,26 @@ impl HoldGesture {
             running: None,
             left_down: false,
             right_down: false,
+            keys_down: Vec::with_capacity(16),
+            blocked: None,
         }
+    }
+
+    /// Remember a key the caller saw go down or up, by physical key.
+    /// A press adds the key if it is not there; a release removes it.
+    pub fn note_key(&mut self, key: PhysicalKey, pressed: bool) {
+        if pressed {
+            if !self.keys_down.contains(&key) {
+                self.keys_down.push(key);
+            }
+        } else {
+            self.keys_down.retain(|k| *k != key);
+        }
+    }
+
+    /// Forget every counted key: they may have been lost with the window.
+    pub fn forget_keys(&mut self) {
+        self.keys_down.clear();
     }
 
     /// Switch gesture and hold time; any in-progress hold is cancelled.
@@ -254,6 +277,7 @@ impl HoldGesture {
     /// physical buttons, not the gesture.
     pub fn cancel(&mut self) {
         self.running = None;
+        self.blocked = None;
     }
 
     /// Full stop (window focus loss): cancel and forget the button flags.
@@ -276,9 +300,27 @@ impl HoldGesture {
         if pressed {
             self.cancel();
             if self.gesture == KvmGesture::HoldRightCtrl && code == Some(KeyCode::ControlRight) && may_start {
-                self.start(Held::Control, code, None, now);
+                // Another key down first: no hold, but remember the block.
+                let other_down = self
+                    .keys_down
+                    .iter()
+                    .any(|k| *k != PhysicalKey::Code(KeyCode::ControlRight));
+                if other_down {
+                    self.blocked = Some(now);
+                } else {
+                    self.start(Held::Control, code, None, now);
+                }
             }
             return None;
+        }
+        // A Right Ctrl release ends a blocked press: after a full blocked
+        // hold the counted keys may be stale, so forget them.
+        if self.gesture == KvmGesture::HoldRightCtrl && code == Some(KeyCode::ControlRight) {
+            if let Some(blocked_at) = self.blocked.take() {
+                if now.saturating_duration_since(blocked_at) >= self.hold {
+                    self.forget_keys();
+                }
+            }
         }
         // Releases of other keys do nothing. A mouse hold has no key.
         let hold = self.running.filter(|hold| hold.key == code && !hold.is_mouse_hold(self.gesture))?;
@@ -535,6 +577,113 @@ mod tests {
 
     fn press_ctrl(d: &mut HoldGesture, may_start: bool, at: Instant) {
         d.on_key(Some(KeyCode::ControlRight), true, may_start, at);
+    }
+
+    fn release_ctrl(d: &mut HoldGesture, at: Instant) {
+        d.on_key(Some(KeyCode::ControlRight), false, true, at);
+    }
+
+    fn pk(code: KeyCode) -> PhysicalKey {
+        PhysicalKey::Code(code)
+    }
+
+    #[test]
+    fn right_ctrl_alone_starts_the_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        press_ctrl(&mut d, true, t);
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_key_down_before_right_ctrl_blocks_the_hold() {
+        for blocker in [KeyCode::KeyA, KeyCode::ControlLeft] {
+            let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+            let t = base();
+            d.note_key(pk(blocker), true);
+            press_ctrl(&mut d, true, t);
+            assert_eq!(d.running(), None, "no hold runs while {:?} is down", blocker);
+            assert!(!fires(&mut d, t + Duration::from_secs(5)), "poll never fires");
+        }
+    }
+
+    #[test]
+    fn a_key_released_before_right_ctrl_does_not_block() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        d.note_key(pk(KeyCode::KeyA), true);
+        d.note_key(pk(KeyCode::KeyA), false);
+        press_ctrl(&mut d, true, t);
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_lost_release_is_forgotten_after_a_full_blocked_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        d.note_key(pk(KeyCode::KeyA), true);
+        press_ctrl(&mut d, true, t); // blocked
+        release_ctrl(&mut d, t + Duration::from_secs(1)); // full blocked hold
+        // The second try starts even though KeyA's release never arrived.
+        press_ctrl(&mut d, true, t + Duration::from_secs(2));
+        assert!(fires(&mut d, t + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn a_short_blocked_tap_keeps_the_keys_counted() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        d.note_key(pk(KeyCode::KeyA), true);
+        press_ctrl(&mut d, true, t);
+        release_ctrl(&mut d, t + Duration::from_millis(500)); // short tap
+        press_ctrl(&mut d, true, t + Duration::from_secs(1));
+        assert_eq!(d.running(), None, "still blocked next time");
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn another_action_ends_a_blocked_press_without_forgetting() {
+        let t = base();
+        let ends: [fn(&mut HoldGesture, Instant); 3] = [
+            |d, now| {
+                d.note_key(pk(KeyCode::KeyB), true);
+                d.on_key(Some(KeyCode::KeyB), true, true, now);
+            },
+            |d, _| d.on_wheel(),
+            |d, _| d.cancel(),
+        ];
+        for end in ends {
+            let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+            d.note_key(pk(KeyCode::KeyA), true);
+            press_ctrl(&mut d, true, t);
+            end(&mut d, t + Duration::from_millis(100));
+            release_ctrl(&mut d, t + Duration::from_secs(2)); // after the hold time
+            press_ctrl(&mut d, true, t + Duration::from_secs(3));
+            assert_eq!(d.running(), None, "still blocked after {:?}", end);
+            assert!(!fires(&mut d, t + Duration::from_secs(5)));
+        }
+    }
+
+    #[test]
+    fn forget_keys_unblocks_the_next_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        d.note_key(pk(KeyCode::KeyA), true);
+        press_ctrl(&mut d, true, t);
+        release_ctrl(&mut d, t + Duration::from_millis(500)); // short tap
+        d.forget_keys();
+        press_ctrl(&mut d, true, t + Duration::from_secs(1));
+        assert!(fires(&mut d, t + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn the_mouse_gesture_is_not_blocked_by_keys() {
+        let mut d = HoldGesture::new(KvmGesture::HoldMouseButtons, 1.0);
+        let t = base();
+        d.note_key(pk(KeyCode::KeyA), true);
+        d.on_mouse_button(MouseButton::Left, true, None, true, t);
+        d.on_mouse_button(MouseButton::Right, true, None, true, t);
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
     }
 
     #[test]
