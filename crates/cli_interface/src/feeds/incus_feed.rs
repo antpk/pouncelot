@@ -856,7 +856,8 @@ mod tests {
     }
 
     fn until(what: &str, ready: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Generous: a loaded test machine must not fail here.
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !ready() {
             assert!(Instant::now() < deadline, "{what}");
             thread::sleep(Duration::from_millis(5));
@@ -961,6 +962,7 @@ mod tests {
                 // Only a new ask sends again, and only where one is offered.
                 handle.request_change(&name, action);
                 let wanted = if problem.may_try_again() { 2 } else { 1 };
+                until("not sent again", || lock(&vm.sent).len() >= wanted);
                 thread::sleep(Duration::from_millis(100));
                 assert_eq!(lock(&vm.sent).len(), wanted, "{action:?} {problem:?}");
             }
@@ -1291,14 +1293,17 @@ mod tests {
         provider
     }
 
-    /// A read that counts itself and answers what `answer` holds.
+    /// When each read ran.
+    type Reads = Arc<Mutex<Vec<Instant>>>;
+
+    /// A read that notes when it ran and answers what `answer` holds.
     fn counting(
         answer: Result<bool, ChangeError>,
-    ) -> (Arc<Mutex<u32>>, impl FnMut() -> Result<bool, ChangeError> + Send + 'static) {
-        let reads = Arc::new(Mutex::new(0));
+    ) -> (Reads, impl FnMut() -> Result<bool, ChangeError> + Send + 'static) {
+        let reads = Reads::default();
         let seen = Arc::clone(&reads);
         let read = move || {
-            *lock(&seen) += 1;
+            lock(&seen).push(Instant::now());
             answer.clone()
         };
         (reads, read)
@@ -1308,10 +1313,11 @@ mod tests {
     fn a_quiet_picture_of_a_running_vm_is_read_now_and_then_and_changes_nothing() {
         let (reads, read) = counting(Ok(false));
         let provider = watched("r/p/quiet", read);
-        thread::sleep(Duration::from_millis(1200));
-        // At most one per 250 ms; a loaded machine may manage fewer.
-        let reads = *lock(&reads);
-        assert!((2..=6).contains(&reads), "{reads} reads");
+        until("not read again and again", || lock(&reads).len() >= 3);
+        // At most one per 250 ms: a sleep can be longer, never shorter. The
+        // margin is for a busy machine that notes one time late.
+        let gaps: Vec<Duration> = lock(&reads).windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(gaps.iter().all(|gap| *gap >= Duration::from_millis(200)), "{gaps:?}");
         assert!(!provider.is_end_of_stream());
         assert_eq!(provider.handle().status(), None);
     }
@@ -1325,7 +1331,7 @@ mod tests {
             next_frame(&mut provider);
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(*lock(&reads), 0);
+        assert!(lock(&reads).is_empty());
         assert!(!provider.is_end_of_stream());
     }
 
@@ -1340,7 +1346,7 @@ mod tests {
         assert_eq!(handle.end_action(), DriverFeedAction::Retry(NetworkFeedStatus::VmPaused));
         assert_eq!(handle.last_error_text(), Some(ApiError::Paused.to_string()));
         thread::sleep(Duration::from_millis(400));
-        assert_eq!(*lock(&reads), 1, "nothing more to read");
+        assert_eq!(lock(&reads).len(), 1, "nothing more to read");
     }
 
     #[test]
@@ -1357,10 +1363,12 @@ mod tests {
     fn a_state_that_cannot_be_read_is_asked_less_often_and_shows_nothing() {
         let (reads, read) = counting(Err(ChangeError::Refused));
         let provider = watched("r/p/unread", read);
-        // Reads after 0.15 s, then 0.5, 1 and 2 s apart.
-        thread::sleep(Duration::from_millis(2000));
-        let reads = *lock(&reads);
-        assert!((2..=3).contains(&reads), "{reads} reads");
+        // Reads after 0.15 s, then 0.5, 1 and 2 s apart, or later.
+        until("not read three times", || lock(&reads).len() >= 3);
+        let times = lock(&reads).clone();
+        let (first, second) = (times[1] - times[0], times[2] - times[1]);
+        assert!(first >= Duration::from_millis(400), "{first:?}");
+        assert!(second >= Duration::from_millis(800), "{second:?}");
         assert!(!provider.is_end_of_stream());
         assert_eq!(provider.handle().status(), None);
     }
