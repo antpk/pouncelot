@@ -3642,12 +3642,17 @@ mod tests {
     // (T12c task B1). No sound device: the opener is a fake.
     // ============================================================
 
+    /// The ring a fake opener was handed, kept for the test to look at.
+    type SeenRing = Arc<Mutex<Option<Arc<RwLock<Arc<RingBuffer>>>>>>;
+    /// The `retry` flag and the error handler a fake opener was handed.
+    type SeenRequest = Arc<Mutex<Option<(bool, Arc<StreamErrorHandler>)>>>;
+
     /// A fake opener starts the player exactly as the real one does:
     /// active, a stream installed, and the opener got the player's own
     /// ring — the state a reopen thread will need (T12c).
     #[test]
     fn a_fake_opener_starts_the_player_with_its_own_ring() {
-        let seen: Arc<Mutex<Option<Arc<RwLock<Arc<RingBuffer>>>>>> = Arc::new(Mutex::new(None));
+        let seen: SeenRing = Arc::new(Mutex::new(None));
         let seen_clone = Arc::clone(&seen);
         let mut playback = AudioPlaybackStream::with_opener(Arc::new(
             move |request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
@@ -3898,7 +3903,7 @@ mod tests {
     /// nothing above debug.
     #[test]
     fn the_reopen_request_is_a_retry_with_a_handler_quiet_for_ten_seconds() {
-        let seen: Arc<Mutex<Option<(bool, Arc<StreamErrorHandler>)>>> =
+        let seen: SeenRequest =
             Arc::new(Mutex::new(None));
         let seen_seen = Arc::clone(&seen);
         let (_playback, mut reopener, _stopped) = reopener_with_opener(Arc::new(
@@ -3934,7 +3939,7 @@ mod tests {
     /// quiet — the open at program start logs as it always did (P6, P8).
     #[test]
     fn the_first_open_request_is_not_a_retry_and_is_never_quiet() {
-        let seen: Arc<Mutex<Option<(bool, Arc<StreamErrorHandler>)>>> =
+        let seen: SeenRequest =
             Arc::new(Mutex::new(None));
         let seen_seen = Arc::clone(&seen);
         let mut playback = AudioPlaybackStream::with_opener(Arc::new(
@@ -3969,7 +3974,7 @@ mod tests {
     /// `set_ring_buffer` swapped it during the tries.
     #[test]
     fn a_later_successful_try_installs_the_stream_with_the_current_ring() {
-        let seen: Arc<Mutex<Option<Arc<RwLock<Arc<RingBuffer>>>>>> = Arc::new(Mutex::new(None));
+        let seen: SeenRing = Arc::new(Mutex::new(None));
         let tries = Arc::new(AtomicUsize::new(0));
         let seen_seen = Arc::clone(&seen);
         let tries_seen = Arc::clone(&tries);

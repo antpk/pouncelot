@@ -138,15 +138,10 @@ impl OutputWatch {
             .name(name.to_string())
             .spawn(move || {
                 let mut wait = first_wait;
-                loop {
-                    // The disconnect is checked before `step` runs, so even
-                    // a zero wait never keeps a stopped thread calling.
-                    match stop_rx.recv_timeout(wait) {
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        // A message never arrives; anything else means the
-                        // `Sender` was dropped: stopped.
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
+                // The disconnect is checked before `step` runs, so even a
+                // zero wait never keeps a stopped thread calling. Nothing is
+                // ever sent: anything but a timeout means stopped.
+                while let Err(mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(wait) {
                     wait = step();
                 }
                 // The closure is dropped by the thread when it ends, and so
