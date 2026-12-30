@@ -3,13 +3,13 @@ title: 'T12b: take control automatically when a source is picked'
 type: feature
 ticket: ''
 created: '2026-12-29'
-status: in-progress
+status: in-review
 baseline_revision: '5f3540fe76df25e568c9ba029b95b802b18a9e8a'
 route: full
 route_source: auto
 risk: high
-review: ''
-review_source: ''
+review: full
+review_source: pinned
 lenses_ran: []
 review_loop_iteration: 0
 context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md']
