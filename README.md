@@ -65,7 +65,7 @@ The downloads are not signed, so Windows and macOS warn the first time:
 - **Windows:** choose **More info**, then **Run anyway**.
 - **macOS:** open Pouncelot once and close the warning. Then go to **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**. macOS also asks whether Pouncelot may find devices on the local network: allow it, or your other computers cannot be reached.
 
-SPICE and Incus virtual machines have sound too; it has been heard once, from a Windows VM. For sound over RDP, Pouncelot also announces Windows' device redirection channel, with nothing shared on it.
+SPICE and Incus virtual machines have sound too; it has been heard once, from a Windows VM. Sound over RDP has been heard from a Windows 11 computer. For that sound, Pouncelot also announces Windows' device redirection channel, with nothing shared on it.
 
 So far, capture cards work only on Linux, SPICE is not tested on a real Windows computer, and Incus on Windows has only been tried in a Windows 11 VM.
 
@@ -105,7 +105,7 @@ While control (KVM) is active, keys go to the remote machine instead of Pouncelo
 
 ## Known Issues
 
-- **Unplugging a capture card while you watch it:** the picture stops, and Pouncelot must be started again. Network sources reconnect by themselves.
+- **A capture card that keeps disconnecting:** an unplugged card comes back by itself when you plug it in again. After three returns within a minute it stays away; check the cable and choose it again. Network sources reconnect by themselves.
 - **Settings without an effect:** `input.edge_detection` (all but `sensitivity`), `input.pulse_confirmation`, `pipeline.buffer_count` and `pipeline.latency_target_ms` are accepted and some appear in the settings, but nothing uses them yet.
 
 ## Troubleshooting
