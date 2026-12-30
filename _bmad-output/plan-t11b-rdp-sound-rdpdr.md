@@ -23,7 +23,7 @@ context:
 
 ## Intent
 
-**Problem:** RDP sound is silent on a real Windows 11 machine. We announce `rdpsnd` but not `rdpdr`, and Windows sends nothing on the sound channel without it (item 5.12).
+**Problem:** RDP sound is silent on a Windows 11 virtual machine. We announce `rdpsnd` but not `rdpdr`, and Windows sends nothing on the sound channel without it (item 5.12).
 
 **Approach:** With sound on, also announce `rdpdr` and answer its start, sharing nothing (owner, 2026-12-29). Say in the log how far the sound got. Success: the owner hears the Windows machine.
 
