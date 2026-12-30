@@ -4,9 +4,9 @@ Pouncelot 0.2.1 is a small release: you can start or resume an Incus virtual mac
 
 | | |
 |:---:|---|
-| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.1/assets/pouncelot.svg" alt="Woodsy" width="72"><br>**Woodsy** | "Your virtual machine was asleep. You clicked, I did the paw work." |
-| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.1/assets/cat-link.svg" alt="Link" width="72"><br>**Link** | "Paused? Me too. Nobody made a button for me." |
-| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.1/assets/cat-emma.svg" alt="Emma" width="72"><br>**Emma** | "There is a sound switch now. I knocked it off the table. For testing." |
+| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.1/assets/pouncelot.svg" alt="Woodsy" width="72"><br>**Woodsy** | "Stopped? Paused? Click the button. I'm a cat, not an alarm clock." |
+| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.1/assets/cat-link.svg" alt="Link" width="72"><br>**Link** | "Resume VM. Resume nap. Only one of these has a button." |
+| <img src="https://raw.githubusercontent.com/antpk/pouncelot/v0.2.1/assets/cat-emma.svg" alt="Emma" width="72"><br>**Emma** | "The picture stopped and for once it says why. Not my fault. Where is my tuna?" |
 
 ## Downloads
 
@@ -28,8 +28,8 @@ The files are not signed, so Windows and macOS warn the first time. [How to open
 
 ## Good to know
 
-- **Tried by a person**, from a Linux computer with a real Incus server: Start VM on a Linux and a Windows 11 virtual machine, Resume VM and the pause while watching on a Linux virtual machine. Link's message was also seen on a real computer.
-- **Not tried:** the GameStream sound switch with a real Sunshine computer, the new buttons from Windows or macOS, and an Incus login that may not start machines.
+- **Tried by a person**, from a Linux computer with a real Incus server: Start VM on a Linux and a Windows 11 virtual machine, Resume VM and the pause while watching on a Linux virtual machine. Link's message was also seen on a real computer. The GameStream sound switch was tried with a real Sunshine computer: silent after a restart when off, and sound again when on.
+- **Not tried:** the new buttons from Windows or macOS, and an Incus login that may not start machines.
 - **Your Incus login** needs the right to change a machine's state for the two new buttons. See [configuration](https://github.com/antpk/pouncelot/blob/v0.2.1/docs/configuration.md).
 - Everything else is as in 0.2.0, so please read the [0.2.0 notes](https://github.com/antpk/pouncelot/releases/tag/v0.2.0) too.
 
