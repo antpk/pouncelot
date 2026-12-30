@@ -374,7 +374,9 @@ mod output_watch_tests {
         calls: Arc<AtomicUsize>,
         wait: Duration,
         calls_tx: mpsc::Sender<()>,
-        ended: EndSignal,
+        /// Held only so the signal fires when the closure is dropped;
+        /// never read (hence the underscore).
+        _ended: EndSignal,
     }
 
     fn run_step(step: &mut CountingStep) -> Duration {
@@ -398,7 +400,7 @@ mod output_watch_tests {
             calls: calls.clone(),
             wait,
             calls_tx,
-            ended: EndSignal(ended_tx),
+            _ended: EndSignal(ended_tx),
         };
         let watch =
             OutputWatch::spawn(name, first_wait, move || run_step(&mut step)).expect("spawn");
