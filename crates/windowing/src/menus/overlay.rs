@@ -991,7 +991,8 @@ impl Overlay {
 
     /// Whether the "Start VM" button belongs on screen.
     fn start_button_shown(&self) -> bool {
-        self.start_offered.is_some() && !self.control_active && !self.modal_open
+        // The bar is pinned exactly while a list is open.
+        self.start_offered.is_some() && !self.control_active && !self.modal_open && !self.bar_pinned
     }
 
     /// The VM a click or key on the "Start VM" button starts: the one the
@@ -1176,6 +1177,7 @@ impl Overlay {
             self.bar_pinned = pinned;
             self.state_generation += 1;
             if !pinned {
+                self.rearm_start_button();
                 self.show_osd();
             }
         }

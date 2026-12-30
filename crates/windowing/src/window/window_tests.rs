@@ -7427,4 +7427,12 @@ fn a_start_button_that_comes_back_has_only_just_appeared() {
     overlay.set_modal_open(true);
     overlay.set_modal_open(false);
     assert!(!armed(&app), "right after the settings");
+
+    let (mut app, _rx) = app_with_start_button();
+    app.wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+    app.wm.sync_top_bar();
+    assert!(!armed(&app), "with a list open");
+    app.wm.apply_list_action(crate::feed_menu::ListAction::Close);
+    app.wm.sync_top_bar();
+    assert!(!armed(&app), "right after the list");
 }

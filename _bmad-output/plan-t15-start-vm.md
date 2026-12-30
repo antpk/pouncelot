@@ -3,7 +3,7 @@ title: 'A "Start VM" button for a stopped Incus VM'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: in-review
+status: built
 baseline_revision: '6d57f1ba'
 route: full
 route_source: auto
@@ -143,6 +143,8 @@ Lenses: B blind hunter, E edge-case hunter, A intent alignment, V verification g
 | V6 | Click during `open()` and forgetting the reason untested | low | patch | two tests added |
 | V7 | Hotkey consumes unarmed presses | low | patch | as E20 |
 | V8 | No pictures for "not found" and "time limit" | low | patch | added |
+| Q1 | (Qwen, on the fixed branch) Button drawn, though dead, while a list is open | low | patch | hidden while a list is open, and waits again when it closes; test added |
+| Q2 | (Qwen) Ctrl+Enter used up when the channel is full | low | reject | needs a full command channel; the button stays and the next press asks again |
 
 ## Design Notes
 
