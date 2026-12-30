@@ -1217,6 +1217,8 @@ impl WindowManager {
             self.reset_kvm_mouse_state();
             self.hook_win = 0;
             self.key_order.clear();
+            // T12d: the system may have taken keys with it; forget them.
+            self.hold_gesture.forget_keys();
         }
     }
 
@@ -1231,6 +1233,9 @@ impl WindowManager {
             SCAN_ESCAPE => (winit::keyboard::KeyCode::Escape, NamedKey::Escape),
             _ => return,
         };
+        // T12d: the hook saw this key even though winit may not; count it
+        // before any early return so a Right Ctrl hold after it is blocked.
+        self.hold_gesture.note_key(PhysicalKey::Code(code), record.down);
         if !(self.kvm_active_state() && self.focused) || self.list_open() || self.modal_open() {
             return;
         }
@@ -1306,6 +1311,8 @@ impl WindowManager {
             }
             // Focus loss ends any hold gesture entirely, button flags too.
             self.hold_gesture.reset();
+            // T12d: keys held across the focus loss are no longer known.
+            self.hold_gesture.forget_keys();
             // The release of a pressed button may go elsewhere: a later move
             // must not start a drag, and a later release is no click.
             if matches!(self.bar_press, BarPress::Down(_)) {
@@ -4748,6 +4755,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 ) {
                     self.wm.cancel_auto_wish();
                 }
+                // T12d: the hold detector counts every key, including
+                // synthetic events and repeats, before any early return.
+                let pressed = event.state == winit::event::ElementState::Pressed;
+                self.wm.hold_gesture.note_key(event.physical_key, pressed);
                 // Synthetic events were never handled here before (they
                 // fell through to the catch-all arm), so they are still
                 // ignored below.
@@ -4757,7 +4768,6 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     // out first. Every event, repeats too, before anything
                     // else handles it.
                     if let Some(scan) = winit_scan(event.physical_key) {
-                        let pressed = event.state == winit::event::ElementState::Pressed;
                         self.wm.forward_hook_keys_before(scan, pressed);
                     }
                     self.handle_keyboard_input(&event);
