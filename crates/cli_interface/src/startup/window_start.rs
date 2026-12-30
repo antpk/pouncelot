@@ -123,6 +123,15 @@ pub(crate) fn create(config: &AppConfig, seed: SettingsSeed, choice: &FeedChoice
     if seed.first_run {
         wm.show_welcome();
     }
+    if choice.picked {
+        // Task G: this copy was opened as a pick ("open in new window" on a
+        // marked source): arm the auto-control wish for the start-up feed.
+        // It waits for focus and the first picture, under all the usual
+        // rules. Placed after `set_app_config` (the wish reads the running
+        // config) and after the welcome page: a modal open at start-up
+        // leaves no wish.
+        wm.arm_picked_start(std::time::Instant::now());
+    }
     // The capture card editor lists the modes each card reports. Runs on the
     // panel's worker thread; the panel never queries a card that is streaming.
     wm.set_mode_query(Some(std::sync::Arc::new(|path: &str| {

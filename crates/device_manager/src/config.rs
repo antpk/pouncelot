@@ -362,7 +362,7 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), SaveError> {
 /// round-trip load it. If the round-trip fails the previous content is
 /// restored (or the file removed when there was none) and
 /// [`SaveError::RoundTrip`] is returned, so a bad file never stays live.
-fn write_verified(path: &Path, yaml: &str) -> Result<(), SaveError> {
+pub(crate) fn write_verified(path: &Path, yaml: &str) -> Result<(), SaveError> {
     // Previous content, held in memory for the rollback.
     let previous = if path.exists() {
         Some(std::fs::read(path).map_err(|e| {

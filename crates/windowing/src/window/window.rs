@@ -65,6 +65,11 @@ pub struct IncomingFrame {
     pub height: u32,
     pub y_plane: Vec<u8>,
     pub uv_plane: Vec<u8>,
+    /// The newest `CaptureCommand::Switch` number the capture thread has
+    /// carried out: the window can tell a picture of the previous source
+    /// still in the channel from one of the source just switched to
+    /// (plan T12b task C).
+    pub switch_seq: u64,
 }
 
 pub enum WindowCommand {
@@ -95,6 +100,11 @@ pub enum WindowCommand {
     /// successful own save and tell the user.
     ConfigChangedOnDisk(Box<pouncelot_config::AppConfig>, device_manager::ConfigFingerprint),
     SwitchFeed(usize),
+    /// A user PICK of a 1-based feed number: like [`WindowCommand::SwitchFeed`],
+    /// but it may also start control by itself once the source's picture is
+    /// there (task D). Sent by the number keys and the feeds list; cycling
+    /// keys and stdin keep `SwitchFeed`.
+    PickFeed(usize),
     /// The capture thread rejected a feed switch (Busy / open failure) and
     /// is still streaming `active` (device index, 0-based), pushed by the
     /// capture thread (ticket 10 review): the window restores its feed state
@@ -104,6 +114,15 @@ pub enum WindowCommand {
     /// that is no longer the window's latest switch (or predates the
     /// current epoch) is stale and ignored.
     SwitchRejected { active: usize, seq: u64, epoch: u64 },
+    /// T12b task F: the auto-control writer thread could not save the
+    /// flag to `config.yaml` (or could not be reached). Sent by
+    /// `WindowManager::poll_auto_control_saves` through the event-loop
+    /// proxy: the window puts the flag back and shows a notice.
+    AutoControlSaveFailed {
+        name: String,
+        wanted: bool,
+        message: String,
+    },
     Hide,
     Show,
     RedrawRequested,
@@ -254,6 +273,10 @@ pub struct WindowManager {
     /// configured from `input.kvm_gesture` and `input.kvm_hold_seconds`.
     /// Polled from the event loop's ~16 ms wake-up.
     hold_gesture: HoldGesture,
+    /// Item 6.8: a press outside an open list was used up to close it; its
+    /// release is swallowed instead of going anywhere. One flag per egui
+    /// mouse button, like [`Self::egui_buttons_down`].
+    dismiss_pending: [bool; 3],
     /// Whether the Pouncelot window currently has focus.
     /// The toggle gesture only fires when this is true.
     focused: bool,
@@ -338,6 +361,10 @@ pub struct WindowManager {
     /// window's own saves apart from another window's changes.
     config_path: Option<std::path::PathBuf>,
     config_snapshot: crate::config_watch::KnownFingerprint,
+    /// T12b task F: the writer thread that persists the sources list's
+    /// auto-control toggle to `config.yaml`. Started on the first toggle;
+    /// joined on drop, so a toggle just before quitting is not lost.
+    auto_control_saver: crate::window::auto_control_save::AutoControlSaver,
     /// Watcher for config changes made in another window (ticket 12); started
     /// in `run()` once the event-loop proxy exists, stopped on exit.
     config_watcher: Option<crate::config_watch::ConfigWatcher>,
@@ -385,6 +412,16 @@ pub struct WindowManager {
     /// lost connection, in seconds. A value that is not finite or outside
     /// [`pouncelot_config::KVM_LOST_TIMEOUT_RANGE`] counts as 5.
     kvm_lost_timeout: f64,
+    /// A pick of a source that may take control, waiting for its picture
+    /// (task D). `None` when no wish is running.
+    auto_wish: Option<auto_control::AutoWish>,
+    /// The `switch_seq` of the newest picture stored (task C).
+    picture_seq: u64,
+    /// The `switch_seq` the newest switch to the active source carried: a
+    /// picture counts only at or above it (task D).
+    feed_seq: u64,
+    /// Whether a picture of the active source is on screen (task D).
+    picture_live: bool,
 }
 
 impl WindowManager {
@@ -410,6 +447,10 @@ impl WindowManager {
         let kvm_gesture = input_config.kvm_gesture;
         let kvm_hold_seconds = input_config.kvm_hold_seconds;
         let kvm_lost_timeout = sanitize_lost_timeout_seconds(input_config.kvm_lost_timeout_seconds);
+        // The shared "known fingerprint" slot: the auto-control writer
+        // thread holds a clone and records its own saves there before the
+        // outcome reaches this thread (the ticket-12 watcher race fix).
+        let config_snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
         Self {
             config,
             window: None,
@@ -465,6 +506,7 @@ impl WindowManager {
             kvm_target_unavailable: false,
             gesture_detector: CtrlGestureDetector::new(toggle_window),
             hold_gesture: HoldGesture::new(kvm_gesture, kvm_hold_seconds),
+            dismiss_pending: [false; 3],
             focused: false,
             shortcut_inhibit: ShortcutInhibit::default(),
             key_order: KeyOrder::default(),
@@ -493,7 +535,8 @@ impl WindowManager {
             running_config: pouncelot_config::AppConfig::default(),
             settings_panel: SettingsPanel::default(),
             config_path: None,
-            config_snapshot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            config_snapshot: config_snapshot.clone(),
+            auto_control_saver: crate::window::auto_control_save::AutoControlSaver::new(config_snapshot),
             config_watcher: None,
             save_rx: None,
             welcome: crate::welcome::WelcomeScreen::default(),
@@ -512,6 +555,10 @@ impl WindowManager {
             resume_until: None,
             network_streaming: None,
             kvm_lost_timeout,
+            auto_wish: None,
+            picture_seq: 0,
+            feed_seq: 0,
+            picture_live: false,
         }
     }
 
@@ -585,6 +632,9 @@ impl WindowManager {
     /// reason.
     pub fn apply_saved_config(&mut self, saved: &pouncelot_config::AppConfig) -> crate::live_apply::ApplyReport {
         use crate::live_apply::LiveChange;
+        // A config change ends a pending auto-control wish (T12b): it may
+        // have switched the setting off.
+        self.cancel_auto_wish();
         let plan = crate::live_apply::plan(&self.running_config, saved);
         let merged = crate::live_apply::merge_live(&self.running_config, saved);
         let mut input_applied = false;
@@ -702,6 +752,24 @@ impl WindowManager {
         }
     }
 
+    /// T12b task F: the auto-control writer thread could not save the
+    /// flag. Puts it back in both configs by source name — only while it
+    /// still holds the value that failed to save (a later toggle or an
+    /// external change wins) — marks the list rows dirty and shows the
+    /// notice the window already uses for config problems.
+    fn on_auto_control_save_failed(&mut self, name: String, wanted: bool, message: String) {
+        warn!("Auto-control save failed for {name}: {message}");
+        if crate::window::auto_control_save::roll_back_failed_toggle(self, &name, wanted) {
+            let notice = crate::window::auto_control_save::failure_notice(&name);
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.show_notice(&notice);
+            }
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+    }
+
     /// Where the settings panel saves, and the fingerprint of that file taken
     /// when the config was loaded (so a hand edit made since is detected).
     pub fn set_config_path(
@@ -753,8 +821,11 @@ impl WindowManager {
         if self.list_menu.is_open() {
             self.close_list();
         }
-        // Opening the panel ends any wait to come back (task D).
+        // Opening the panel ends any wait to come back (task D) and cancels
+        // the auto-control wish (task D2): the user came to change settings,
+        // not to take control.
         self.resume_until = None;
+        self.cancel_auto_wish();
         self.panel_resume_kvm = self.kvm_active_state();
         if self.panel_resume_kvm {
             // Passive transition: ToggleForward(false) + ReleaseAll to the
@@ -1226,6 +1297,12 @@ impl WindowManager {
         if !focused {
             // Focus loss ends any wait to come back (task D).
             self.resume_until = None;
+            // Task D2: losing focus AFTER having had it cancels the wish —
+            // the user is doing something else. A window that never had
+            // focus (a new one still starting) keeps waiting.
+            if self.auto_wish.as_ref().is_some_and(|wish| wish.had_focus) {
+                self.cancel_auto_wish();
+            }
             // Focus loss ends any hold gesture entirely, button flags too.
             self.hold_gesture.reset();
             // The release of a pressed button may go elsewhere: a later move
@@ -1235,11 +1312,18 @@ impl WindowManager {
             }
             self.release_egui_buttons();
         }
-        // Focus gained: if control is on and the settings are closed, grab
-        // the pointer again (the system may have dropped the grab while the
-        // window was unfocused).
-        if focused && self.kvm_active_state() && !self.settings_panel.is_open() {
-            self.capture_pointer();
+        // Focus gained: a wish records that the window has had focus, so a
+        // later loss before the next poll cancels it too (task D2).
+        if focused {
+            if let Some(wish) = self.auto_wish.as_mut() {
+                wish.had_focus = true;
+            }
+            // If control is on and the settings are closed, grab the pointer
+            // again (the system may have dropped the grab while the window
+            // was unfocused).
+            if self.kvm_active_state() && !self.settings_panel.is_open() {
+                self.capture_pointer();
+            }
         }
         self.sync_shortcut_inhibit();
     }
@@ -1304,6 +1388,25 @@ impl WindowManager {
                     self.active_feed,
                     live,
                 );
+                // Task E: stamp the auto-control button state from the
+                // running config. The running list holds the enabled
+                // sources in order, so a feed number indexes it; the
+                // match is by name, like [`Self::toggle_auto_control`],
+                // so a stale table can never mislabel a row. A source
+                // that cannot take control gets no button at all.
+                let runtime = crate::live_apply::runtime_devices(&self.running_config);
+                let feeds = self.feed_table.feeds();
+                for section in &mut sections {
+                    for row in &mut section.rows {
+                        if let Some(number) = row.number {
+                            row.auto_control = feeds.get(number - 1).and_then(|feed| {
+                                runtime.iter().find(|device| device.name == feed.name)
+                            }).and_then(|device| {
+                                device.can_take_control().then_some(device.auto_control)
+                            });
+                        }
+                    }
+                }
                 // Last row: opens the settings panel on Sources.
                 sections.push(feed_menu::settings_section());
                 sections
@@ -1345,6 +1448,56 @@ impl WindowManager {
         self.last_edge_time = Some(Instant::now());
     }
 
+    /// Item 6.8: what a mouse button event does to an open list. A press
+    /// outside the list's panel and off the top bar closes the list and is
+    /// used up; its release is swallowed too, wherever it lands, even though
+    /// the list is closed by then. A fresh press drops any stale swallow of
+    /// its own release. Presses on the bar or inside the panel, events with
+    /// no list open, and events with an unknown pointer position follow the
+    /// normal path. Returns true when the event was consumed and must reach
+    /// nowhere else. `pos` is in points.
+    fn handle_list_mouse_button(
+        &mut self,
+        button: egui::PointerButton,
+        pressed: bool,
+        pos: Option<egui::Pos2>,
+    ) -> bool {
+        let slot = button as usize;
+        if pressed {
+            // A fresh press: an older swallow of this button's release is
+            // lost for good; this press's release must not be eaten.
+            self.dismiss_pending[slot] = false;
+        } else if std::mem::take(&mut self.dismiss_pending[slot]) {
+            // The release of a press used up above: swallowed here.
+            return true;
+        } else {
+            // A release of no used-up press: the normal path, and a
+            // release never closes a list — only a press does.
+            return false;
+        }
+        if !self.list_menu.is_open() {
+            return false;
+        }
+        // Without a drawn panel there is nothing to hit-test against: the
+        // event follows the normal path.
+        let Some(panel) = self.list_menu.panel_rect() else {
+            return false;
+        };
+        // No CursorMoved yet: the pointer position is unknown, and guessing
+        // would close the list on a press that may be inside it.
+        let Some(pos) = pos else {
+            return false;
+        };
+        if press_zone(pos, Some(panel), self.bar_hits.bar) != PressZone::Outside {
+            return false;
+        }
+        self.close_list();
+        if pressed {
+            self.dismiss_pending[slot] = true;
+        }
+        true
+    }
+
     /// Start (or restart) the claims worker for the open feeds list
     /// (ticket 10): it checks which capture devices another Pouncelot copy
     /// holds, immediately and every 2 s while the list stays open, reporting
@@ -1384,8 +1537,10 @@ impl WindowManager {
                 }
                 self.list_sections_cache = self.list_sections(kind);
                 self.list_sections_dirty = false;
-                // Opening a list ends any wait to come back (task D).
+                // Opening a list ends any wait to come back (task D) and
+                // cancels the auto-control wish (task D2).
                 self.resume_until = None;
+                self.cancel_auto_wish();
                 self.list_menu.open(kind, &self.list_sections_cache);
                 self.cursor_visible = true;
                 self.apply_cursor_visibility();
@@ -1404,8 +1559,32 @@ impl WindowManager {
                 let selected = self.list_menu.selected();
                 self.pick_new_window_row(selected);
             }
+            ListAction::ToggleAutoControl => {
+                // Task E: the plain C key toggles the selected source's
+                // auto-control setting. The helper does nothing outside
+                // the feeds list or on a row without the button — the key
+                // is swallowed either way, like every other list key.
+                let selected = self.list_menu.selected();
+                self.toggle_auto_control_row(selected);
+            }
         }
         true
+    }
+
+    /// Task E: the row-index sibling of [`WindowManager::toggle_auto_control`]:
+    /// the feeds list reports display-order row indices; resolve the row
+    /// and toggle its source. Rows without the button — an app row, the
+    /// add-sources row, a source that cannot take control, an out-of-range
+    /// index — do nothing and leave the list open.
+    fn toggle_auto_control_row(&mut self, index: usize) {
+        if self.list_menu.open_kind() != Some(ListKind::Feeds) {
+            return;
+        }
+        // Act on the rows that are actually on screen.
+        self.refresh_list_sections();
+        if let Some(number) = feed_menu::resolve_auto_control(&self.list_sections_cache, index) {
+            self.toggle_auto_control(number);
+        }
     }
 
     /// Activate row `index` of the open list and close the list. An empty
@@ -1423,14 +1602,15 @@ impl WindowManager {
         self.close_list();
         match pick {
             Some(Pick::Feed(number)) => {
-                // Same path as the number keys.
+                // Same path as the number keys: a PICK (task D), not a plain
+                // switch.
                 match &self.event_loop_proxy {
                     Some(proxy) => {
-                        if let Err(e) = proxy.send_event(WindowCommand::SwitchFeed(number)) {
-                            warn!("Feeds list: could not send feed switch: {}", e);
+                        if let Err(e) = proxy.send_event(WindowCommand::PickFeed(number)) {
+                            warn!("Feeds list: could not send feed pick: {}", e);
                         }
                     }
-                    None => warn!("Feeds list: no event loop proxy — feed {} not selected", number),
+                    None => warn!("Feeds list: no event loop proxy — feed {} not picked", number),
                 }
             }
             Some(Pick::App(title)) => {
@@ -1596,6 +1776,9 @@ impl WindowManager {
         // D). lose_control sets `resume_until` after this call, so its
         // deadline survives the transition it caused.
         self.resume_until = None;
+        // Task D2: any new state cancels the wish — when the user stops
+        // control it stays off until they pick again.
+        self.cancel_auto_wish();
 
         // A leftover wheel fraction belongs to the previous session: it
         // must never bleed into the new one.
@@ -2200,6 +2383,12 @@ impl WindowManager {
         // cannot tell whether the source is connected itself) answers
         // `source_connected`. The existing code below is kept as it is.
         self.network_streaming = status.as_ref().map(|s| *s == NetworkFeedStatus::Streaming);
+        // Task D2: a source that asks the user for something (a password,
+        // pairing, a certificate, a setting) cancels the wish at once —
+        // control must not start after the question is answered.
+        if status.as_ref().is_some_and(auto_control::needs_the_user) {
+            self.cancel_auto_wish();
+        }
         // E09-REQ-13 (story 9.3): a VNC or SPICE feed reporting Streaming
         // means its driver is live again — clear the input latch and the
         // per-connection mouse state so input flows on the new connection.
@@ -2245,6 +2434,11 @@ impl WindowManager {
     /// video area; `None` clears it. Stored on the overlay only — no I/O on
     /// the event-loop path.
     pub fn set_capture_problem(&mut self, problem: Option<String>) {
+        // A source that failed may come back by itself (a card plugged in
+        // again): that is no pick, so the wish ends here (T12b).
+        if problem.is_some() {
+            self.cancel_auto_wish();
+        }
         if let Some(ref mut overlay) = self.overlay {
             overlay.set_capture_problem(problem);
         }
@@ -2257,6 +2451,8 @@ impl WindowManager {
         if let Some(ref mut overlay) = self.overlay {
             overlay.set_picture_stopped(true);
         }
+        // Task D: a dimmed picture is not a picture to start control on.
+        self.picture_live = false;
     }
 
     pub fn active_feed(&self) -> usize { self.active_feed }
@@ -2377,9 +2573,12 @@ impl WindowManager {
         // switch does before it changes the target.
         self.flush_release_before_target_change();
         // A source-list change ends any wait to come back, and the network
-        // status it watched belonged to the old list (task D).
+        // status it watched belonged to the old list (task D). It also
+        // cancels the auto-control wish (task D2): the list the wish was
+        // armed against is gone.
         self.resume_until = None;
         self.network_streaming = None;
+        self.cancel_auto_wish();
         // The hook's queued records and the forwarded Windows keys belong
         // to the old list (task G): forget them before anything reaches
         // the new sources.
@@ -2421,10 +2620,16 @@ impl WindowManager {
             self.restart_frame_rate(Instant::now());
         }
         // The same name may now reach another computer: closing the settings
-        // must not take control of that one.
+        // must not take control of that one. A moved or replaced active
+        // source also drops the picture on screen (task D2): a picture of
+        // the old computer must never count for a later pick.
         let endpoint = |list: &[pouncelot_config::ConfigDevice], index: usize| list.get(index).and_then(|d| d.endpoint_key());
         if endpoint(old_rt, old_index) != endpoint(new_rt, new_active) {
             self.panel_resume_kvm = false;
+            self.picture_live = false;
+        }
+        if active_changed {
+            self.picture_live = false;
         }
 
         // KVM: rebuild the target list around the new sources. A removed
@@ -2503,6 +2708,8 @@ impl WindowManager {
         self.update_kvm_connection_status();
         if new_rt.is_empty() {
             self.last_frame = None;
+            // Task D: with no source there is no picture either.
+            self.picture_live = false;
         }
         // The renderer's conversion follows the new active source.
         if let (Some(renderer), Some(matrix), Some(range)) = (
@@ -2656,6 +2863,9 @@ impl WindowManager {
     pub fn switch_feed(&mut self, feed: usize) {
         // `feed` is a user-facing feed number (1-based). Convert to device index (0-based).
         let device_index = if feed >= 1 && feed <= self.device_count { feed - 1 } else { return };
+        // A plain switch (cycling, stdin) is not a pick and ends a pending
+        // one; `pick_feed` arms its own wish after this call (T12b).
+        self.cancel_auto_wish();
         if device_index != self.active_feed {
             self.change_feed_state(device_index);
             // Flash feed ID in overlay (display as 1-based number) — only for
@@ -2674,6 +2884,9 @@ impl WindowManager {
                 feed: device_index,
                 seq: 0,
             });
+            // Task D: the picture of this switch is only trusted from the
+            // seq this switch carried on.
+            self.feed_seq = self.switch_seq;
         } else {
             // Re-selecting the active feed: forward it anyway. The capture
             // thread ignores it unless the feed is a GameStream feed whose
@@ -2703,6 +2916,10 @@ impl WindowManager {
         // source (task D).
         self.resume_until = None;
         self.network_streaming = None;
+        // A wish belongs to the source it picked too (task D): the new
+        // source's picture is only trusted from its own switch on.
+        self.auto_wish = None;
+        self.feed_seq = 0;
         // The hook's queued records and the forwarded Windows keys belong
         // to the OLD source (task G): forget them before anything reaches
         // the new one.
@@ -2812,6 +3029,8 @@ impl WindowManager {
             );
             return false;
         }
+        // The latest switch failed: nothing was picked that could be shown.
+        self.cancel_auto_wish();
         if active >= self.device_count || active == self.active_feed {
             debug!(
                 "Switch rejected, but the window is already on feed {} (device index {})",
@@ -2950,6 +3169,10 @@ impl WindowManager {
         }
 
         self.last_frame = Some((frame.width, frame.height, frame.y_plane, frame.uv_plane));
+        // Task D: the picture's own switch number, and the fact that a
+        // picture is on screen at all.
+        self.picture_seq = frame.switch_seq;
+        self.picture_live = true;
     }
 
     /// Check if there is a stored frame to render.
@@ -3872,6 +4095,7 @@ impl WindowAppHandler {
             match click {
                 ListClick::Row(row) => self.wm.pick_list_row(row),
                 ListClick::NewWindow(row) => self.wm.pick_new_window_row(row),
+                ListClick::AutoControl(row) => self.wm.toggle_auto_control_row(row),
             }
             true
         } else if let Some(kind) = click_pos.and_then(|pos| bar_button_at(&self.wm.bar_hits, pos)) {
@@ -3941,6 +4165,10 @@ impl WindowAppHandler {
                 }
             }
             WindowCommand::SwitchFeed(feed) => { self.wm.switch_feed(feed); }
+            WindowCommand::PickFeed(feed) => { self.wm.pick_feed(feed, Instant::now()); }
+            WindowCommand::AutoControlSaveFailed { name, wanted, message } => {
+                self.wm.on_auto_control_save_failed(name, wanted, message);
+            }
             WindowCommand::SwitchRejected { active, seq, epoch } => {
                 if self.wm.on_switch_rejected(active, seq, epoch) {
                     // The feeds list and OSD state moved back: repaint.
@@ -4273,8 +4501,9 @@ impl WindowAppHandler {
                     if let Some(proxy) = &self.wm.event_loop_proxy {
                         match input_event {
                             InputEvent::FeedSwitch(index) => {
-                                // index is already a user-facing feed number (1-based)
-                                let _ = proxy.send_event(WindowCommand::SwitchFeed(index));
+                                // index is already a user-facing feed number (1-based).
+                                // A number key is a PICK (task D), not a plain switch.
+                                let _ = proxy.send_event(WindowCommand::PickFeed(index));
                             }
                             InputEvent::CycleNext => {
                                 // Cycle next device, convert to 1-based feed number.
@@ -4466,15 +4695,32 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     );
                 }
             }
-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
-                // Task G (6.2): the hook recorded every key; the swallowed
-                // ones recorded before this winit delivery go out first.
-                // Every event, repeats too, before anything else handles it.
-                if let Some(scan) = winit_scan(event.physical_key) {
-                    let pressed = event.state == winit::event::ElementState::Pressed;
-                    self.wm.forward_hook_keys_before(scan, pressed);
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                // Task D2: a real key press cancels the auto-control wish;
+                // repeats (the picking key still held) and synthetic events
+                // do not. The decision takes plain values because a winit
+                // KeyEvent cannot be built in a test.
+                if auto_control::key_cancels_wish(
+                    event.state == winit::event::ElementState::Pressed,
+                    event.repeat,
+                    *is_synthetic,
+                ) {
+                    self.wm.cancel_auto_wish();
                 }
-                self.handle_keyboard_input(&event);
+                // Synthetic events were never handled here before (they
+                // fell through to the catch-all arm), so they are still
+                // ignored below.
+                if !*is_synthetic {
+                    // Task G (6.2): the hook recorded every key; the
+                    // swallowed ones recorded before this winit delivery go
+                    // out first. Every event, repeats too, before anything
+                    // else handles it.
+                    if let Some(scan) = winit_scan(event.physical_key) {
+                        let pressed = event.state == winit::event::ElementState::Pressed;
+                        self.wm.forward_hook_keys_before(scan, pressed);
+                    }
+                    self.handle_keyboard_input(&event);
+                }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 // Update input manager's modifier state from winit's Modifiers event
@@ -4612,6 +4858,36 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::MouseInput { device_id: _, state, button, .. } => {
+                // Task D2: any button PRESS cancels the auto-control wish;
+                // releases and moves do not. The pick itself arrives later
+                // as a PickFeed command, so the click that made the pick
+                // does not cancel it.
+                if state.is_pressed() {
+                    self.wm.cancel_auto_wish();
+                }
+                // Item 6.8: while a list is open, a press outside its panel
+                // and off the top bar closes the list, and the click is used
+                // up — press AND release reach nothing else. last_mouse_pos
+                // is physical pixels (winit CursorMoved); egui works in
+                // logical points, like the PointerMoved path in render().
+                let scale = self
+                    .wm
+                    .window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(1.0);
+                let mouse_pos =
+                    self.wm.last_mouse_pos.map(|(x, y)| egui::pos2(x / scale, y / scale));
+                if let Some(egui_button) = egui_button_for(*button) {
+                    if self.wm.handle_list_mouse_button(egui_button, state.is_pressed(), mouse_pos)
+                    {
+                        self.frame_dirty = true;
+                        if let Some(window) = &self.wm.window {
+                            window.request_redraw();
+                        }
+                        return;
+                    }
+                }
                 // Hold gesture (both mouse buttons): every button feeds the
                 // detector, before anything else claims the event. The event
                 // is NOT consumed — it still goes to KVM or egui below.
@@ -4658,34 +4934,17 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     return;
                 }
 
-                // last_mouse_pos is stored in physical pixels (winit
-                // CursorMoved); egui works in logical points. Convert like the
-                // PointerMoved path in render() does, or clicks land at the
-                // wrong spot on HiDPI displays.
-                let scale = self
-                    .wm
-                    .window
-                    .as_ref()
-                    .map(|w| w.scale_factor() as f32)
-                    .unwrap_or(1.0);
                 // No CursorMoved yet: the pointer position is unknown, and
                 // guessing (0,0) would hit the bar's feeds button.
-                let Some((px, py)) = self.wm.last_mouse_pos else {
+                let Some(pos) = mouse_pos else {
                     return;
                 };
-                let pos = (px / scale, py / scale);
-                self.wm.track_bar_press(*button == winit::event::MouseButton::Left, state.is_pressed(), pos.into());
-                let button_map = match button {
-                    winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
-                    winit::event::MouseButton::Right => Some(egui::PointerButton::Secondary),
-                    winit::event::MouseButton::Middle => Some(egui::PointerButton::Middle),
-                    _ => None,
-                };
-                if let Some(egui_button) = button_map {
+                self.wm.track_bar_press(*button == winit::event::MouseButton::Left, state.is_pressed(), pos);
+                if let Some(egui_button) = egui_button_for(*button) {
                     // Queue for the next run_ui: render() builds a fresh
                     // RawInput each frame, so pushing into egui_ctx.input_mut
                     // here was overwritten before egui ever saw the click.
-                    if !self.wm.push_egui_button(egui_button, state.is_pressed(), pos.into()) {
+                    if !self.wm.push_egui_button(egui_button, state.is_pressed(), pos) {
                         return;
                     }
                     self.frame_dirty = true;
@@ -4695,6 +4954,9 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 }
             }
             WindowEvent::MouseWheel { device_id: _, delta, .. } => {
+                // Task D2: scrolling is the user doing something else: it
+                // cancels the auto-control wish.
+                self.wm.cancel_auto_wish();
                 // Scrolling ends any hold gesture; the event is not consumed.
                 self.wm.hold_gesture.on_wheel();
                 // KVM scroll wheel forwarding (when active — regardless of
@@ -4814,6 +5076,10 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         if self.wm.poll_save_result() {
             self.frame_dirty = true;
         }
+        // T12b task F: the auto-control writer's outcomes, if any.
+        if self.wm.poll_auto_control_saves() {
+            self.frame_dirty = true;
+        }
         // Story 9.2 review P: VNC password saves relayed to the capture
         // thread (un-park + retry a feed parked on the missing password).
         if self.wm.poll_vnc_password_saved() {
@@ -4833,6 +5099,8 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
         // one tick, and the wait may bring it back. Checked BEFORE the hold
         // gesture, so a loss is never answered by a new control hold.
         self.wm.poll_control_connection(Instant::now());
+        // Task D: a picked source's picture, when it arrives, starts control.
+        self.wm.poll_auto_control(Instant::now());
 
         // Task G (6.2): the leading swallowed keys the hook recorded,
         // which winit never delivered, go out here.
@@ -5084,6 +5352,41 @@ fn window_title(configured: &str) -> &str {
         device_manager::app_paths::APP_NAME
     } else {
         configured
+    }
+}
+
+/// The egui button a winit mouse button maps to; `None` for the wheel
+/// buttons and anything else egui does not hear of.
+fn egui_button_for(button: winit::event::MouseButton) -> Option<egui::PointerButton> {
+    match button {
+        winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
+        winit::event::MouseButton::Right => Some(egui::PointerButton::Secondary),
+        winit::event::MouseButton::Middle => Some(egui::PointerButton::Middle),
+        _ => None,
+    }
+}
+
+/// Where a press lands while a list is open (item 6.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressZone {
+    /// On the top bar: its buttons act at once with the click.
+    OnBar,
+    /// Inside the open list's panel: the list stays as it is.
+    InPanel,
+    /// Outside both: the press closes the list and is used up.
+    Outside,
+}
+
+/// Classify a press point (points) against the open list's panel rect and
+/// the top bar. Plain values, so tests drive it without a window. The bar
+/// wins where the two overlap; a `None` rect never contains a point.
+fn press_zone(pos: egui::Pos2, panel: Option<egui::Rect>, bar: Option<egui::Rect>) -> PressZone {
+    if bar.is_some_and(|r| r.contains(pos)) {
+        PressZone::OnBar
+    } else if panel.is_some_and(|r| r.contains(pos)) {
+        PressZone::InPanel
+    } else {
+        PressZone::Outside
     }
 }
 
@@ -5418,6 +5721,12 @@ fn active_edges_mask(edges: &HashSet<Edge>) -> u8 {
     }
     mask
 }
+
+#[path = "auto_control.rs"]
+mod auto_control;
+
+#[path = "auto_control_save.rs"]
+pub(crate) mod auto_control_save;
 
 #[path = "forward_flow.rs"]
 mod forward_flow;

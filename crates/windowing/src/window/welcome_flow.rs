@@ -5,6 +5,9 @@ impl WindowManager {
     /// Show the first-run welcome screen (started without a config file).
     pub fn show_welcome(&mut self) {
         self.welcome.open();
+        // Task D2: the welcome page is the user doing something else: it
+        // cancels the auto-control wish.
+        self.cancel_auto_wish();
         // A modal opening invalidates any in-flight clipboard reply (D5).
         self.modal_session += 1;
         // K4: pre-warm the copy worker (see open_settings_panel).

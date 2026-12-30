@@ -1167,6 +1167,21 @@ pub fn render_kvm_block(
         changed = true;
     }
 
+    // "Take control when I pick this source", right below the KVM checkbox,
+    // and only while the source as edited can take control (KVM on, and for a
+    // capture card a serial port). A watch-only source never sees it, and
+    // hiding it keeps the stored value: nothing here writes `auto_control`
+    // except the checkbox itself.
+    if dev.can_take_control() {
+        let toggled = ui.checkbox(
+            &mut dev.auto_control,
+            egui::RichText::new("Take control when I pick this source").size(20.0 * s),
+        );
+        if toggled.changed() {
+            changed = true;
+        }
+    }
+
     if !enabled {
         return warn_only(ui, s, warning, changed);
     }

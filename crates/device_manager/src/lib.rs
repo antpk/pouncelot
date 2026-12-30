@@ -7,6 +7,7 @@
 pub mod app_paths;
 #[cfg(target_os = "linux")]
 mod carry_over;
+pub mod auto_control;
 pub mod card_watch;
 pub mod claims;
 pub mod config;
@@ -49,6 +50,9 @@ pub use registry::DeviceRegistry;
 
 // Device claims (epic 8 ticket 10): one copy at a time per card / KVM port.
 pub use claims::{claimed_elsewhere, try_claim, ClaimError, DeviceClaim};
+
+// T12b task B: in-place `auto_control` edits under a config lock.
+pub use auto_control::{lock_config, set_auto_control, AutoControlSaved, ConfigLock};
 
 // Password store (story 9.4): system store / private file backends. The
 // SecretStoreKind selector lives in pouncelot-config.
