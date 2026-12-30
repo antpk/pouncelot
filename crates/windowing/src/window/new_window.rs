@@ -2,8 +2,10 @@
 //!
 //! A second Pouncelot copy is started by re-running the current program
 //! (the AppImage when one is running, else the executable itself) with
-//! `--source <name>`. The new copy opens on that source and does not
-//! write `state.yaml`, so the original window keeps the remembered feed.
+//! `--source <name> --picked`. The new copy opens on that source and does
+//! not write `state.yaml`, so the original window keeps the remembered
+//! feed. `--picked` marks the start-up as a pick (task G): the new copy
+//! arms the auto-control wish for the source once its picture is there.
 //!
 //! The child is spawned and reaped on a short-lived named thread: the
 //! winit event-loop callback must never block, and `child.wait()` on the
@@ -19,9 +21,11 @@ use log::{error, info};
 ///
 /// The program is `$APPIMAGE` when it is set and non-empty (running as an
 /// AppImage — relaunching the AppImage keeps the mount and the runtime
-/// consistent), otherwise `current_exe`. The child gets `--source <source>`,
-/// inherits the environment, and has its stdin/stdout nulled and stderr
-/// inherited so anything it prints still reaches the user's terminal.
+/// consistent), otherwise `current_exe`. The child gets `--source <source>`
+/// and `--picked` (task G: this start-up is a pick, so the child arms the
+/// auto-control wish for that source), inherits the environment, and has
+/// its stdin/stdout nulled and stderr inherited so anything it prints still
+/// reaches the user's terminal.
 pub fn new_window_command(appimage: Option<OsString>, current_exe: PathBuf, source: &str) -> Command {
     let program = match appimage {
         Some(path) if !path.is_empty() => path,
@@ -29,6 +33,7 @@ pub fn new_window_command(appimage: Option<OsString>, current_exe: PathBuf, sour
     };
     let mut cmd = Command::new(program);
     cmd.arg("--source").arg(source);
+    cmd.arg("--picked");
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::inherit());
@@ -121,18 +126,19 @@ mod tests {
     }
 
     // new_window_command(appimage, current_exe, source): the AppImage runs
-    // when set, else the current exe; the source is always one argument.
+    // when set, else the current exe; the source is always one argument, and
+    // the child is always marked as a pick (task G).
     #[test]
     fn new_window_command_table() {
         // (name, appimage, current_exe, source, expected program, expected args)
         let rows: &[(&str, Option<&str>, &str, &str, &str, &[&str])] = &[
-            ("AppImage set", Some("/opt/pouncelot.AppImage"), "/usr/bin/pouncelot", "Cam Link", "/opt/pouncelot.AppImage", &["--source", "Cam Link"]),
+            ("AppImage set", Some("/opt/pouncelot.AppImage"), "/usr/bin/pouncelot", "Cam Link", "/opt/pouncelot.AppImage", &["--source", "Cam Link", "--picked"]),
             // Not set.
-            ("falls back to current exe", None, "/usr/bin/pouncelot", "cam", "/usr/bin/pouncelot", &["--source", "cam"]),
+            ("falls back to current exe", None, "/usr/bin/pouncelot", "cam", "/usr/bin/pouncelot", &["--source", "cam", "--picked"]),
             // Set but empty: still the current exe.
-            ("empty AppImage falls back", Some(""), "/usr/bin/pouncelot", "cam", "/usr/bin/pouncelot", &["--source", "cam"]),
+            ("empty AppImage falls back", Some(""), "/usr/bin/pouncelot", "cam", "/usr/bin/pouncelot", &["--source", "cam", "--picked"]),
             // A source with spaces and a flag-looking word stays one argument.
-            ("source with spaces is one argument", None, "/x", "My --source Card", "/x", &["--source", "My --source Card"]),
+            ("source with spaces is one argument", None, "/x", "My --source Card", "/x", &["--source", "My --source Card", "--picked"]),
         ];
         for (name, appimage, exe, source, program, args) in rows {
             let cmd = new_window_command(

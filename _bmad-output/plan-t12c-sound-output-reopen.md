@@ -83,6 +83,8 @@ context: []
 ## Implementation Notes
 
 - 2026-12-29: the planning thread approved the fix and its points for the owner; this plan is that list. "Changing the source ends the tries" was one of the points. The player is shared by all sources, so a change of source must not end them: the new source needs the output as well. Only the ring is swapped (P5).
+- 2026-12-30, the owner's test in a Windows 11 VM: with Pouncelot running, the sound came back by itself in both directions between the VM's own console and RDP. From the log: RDP to console, "The requested audio device is not available", back after 9 s; console to RDP, "Failed to get current padding" (OS error -2004287484, the device was invalidated), back after 1 s.
+- **Not explained:** on the first start of the new build that morning there was no sound on the console, and none after connecting over RDP. After a restart it worked, and a repeat of the same steps worked. The restart replaced that run's log. Shortly before, an older copy had overloaded the VM (T12e); whether that was the cause is not known. Watched for in 1.6 and 1.7 of the initiative.
 - There is no volume or mute in the player, and switching sound off needs a restart, so neither needs a rule here.
 
 - 2026-12-30: built by Qwen (low thinking) in five tasks, one behaviour each: A1, A2, B1, B2, B3 (`plan-t12c-task-*.md`). Task B was split in three.
@@ -113,7 +115,7 @@ Adversarial (A) and edge-case (E) findings:
 | A10 | "Restart now" while a detached thread holds the device | false | Restart replaces the program; the system closes its devices. |
 | A11, E5 | The dead and the late stream are not paused before the drop, unlike `stop` | low | Patched, with two assertions that failed first. |
 | A12 | The late-stream test does not check that nothing was installed | low | Patched: assertion added. |
-| E10 | cpal's device enumerator is shared across threads in single-threaded COM apartments | maybe-false | Deferred, not verified: cpal itself uses it from its own threads, as its comments say; the owner's RDP check on a Windows computer settles it. |
+| E10 | cpal's device enumerator is shared across threads in single-threaded COM apartments | maybe-false | Settled 2026-12-30: the owner's test in a Windows 11 VM shows the output opened again from the new thread. |
 | E11 | No time limit on Windows' device activation, so a try could wait for ever | maybe-false | Deferred: Windows always calls the completion handler; passing a limit would also change ALSA's behaviour. `stop` waits 1 s at most either way. |
 
 Verification-gap (V) findings:

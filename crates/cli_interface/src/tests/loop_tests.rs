@@ -373,10 +373,10 @@ fn save_password(running: &TestLoop) {
 #[test]
 fn a_running_stream_shows_at_once_and_its_end_only_counts_down() {
     let running = start(vec![game()], |script| script.opens.push_back(Retry(VmStopped)));
-    let first = [Connecting, VmStopped, retrying(1, 1), Streaming];
+    let first = [Connecting, VmStopped, retrying(1, 1), Connecting, Streaming];
     wait_shown(&running, &first);
     script().video = Video::Ended;
-    wait_shown(&running, &[&first[..], &[retrying(1, 1), Streaming]].concat());
+    wait_shown(&running, &[&first[..], &[retrying(1, 1), Connecting, Streaming]].concat());
     assert_eq!(calls("game new"), 1);
     // No menu until the source opened, and it stays over the end.
     assert_eq!(apps(&running), [false, true, true]);
@@ -391,7 +391,7 @@ fn an_unpaired_host_is_not_tried_again_until_settings_change() {
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(calls("game open -"), 1);
     apply(&running, vec![game()]);
-    wait_shown(&running, &[Connecting, not_paired(), retrying(1, 1), Streaming]);
+    wait_shown(&running, &[Connecting, not_paired(), retrying(1, 1), Connecting, Streaming]);
     running.stop();
 }
 
@@ -455,7 +455,10 @@ fn a_session_can_settle_on_a_still_screen() {
     script().video = Video::Ended;
     wait_calls(&running, "desk open -", 3);
     let waits = shown(&running).into_iter().filter(|status| matches!(status, Reconnecting { .. }));
-    assert_eq!(waits.collect::<Vec<_>>(), [retrying(1, 1)], "the second wait starts over");
+    // Both waits start over at the first attempt: the settled session reset
+    // the backoff. The countdown now ends in "Connecting…", so the two waits
+    // are no longer collapsed into one by dedup (plan T12b item 6.7).
+    assert_eq!(waits.collect::<Vec<_>>(), [retrying(1, 1), retrying(1, 1)], "the second wait starts over");
     running.stop();
 }
 
@@ -467,7 +470,7 @@ fn a_driver_lives_until_the_source_is_chosen_again() {
     wait_calls(&running, "desk open -", 1);
     script().video = Video::Ended;
     wait_calls(&running, "desk open -", 2);
-    assert_eq!(shown(&running), [Connecting, VmStopped, retrying(1, 1)]);
+    assert_eq!(shown(&running), [Connecting, VmStopped, retrying(1, 1), Connecting]);
     assert_eq!(calls("desk new"), 1);
 
     {
@@ -553,7 +556,9 @@ fn a_saved_password_cuts_the_countdown_short() {
     wait_calls(&running, "desk open -", 5);
     let statuses = shown(&running);
     assert!(!statuses.contains(&retrying(4, 1)), "{statuses:?}");
-    assert_eq!(statuses.last(), Some(&retrying(1, 1)));
+    // The retries restart after the password save; "Connecting…" is the last
+    // thing shown while the new attempt runs (plan T12b item 6.7).
+    assert_eq!(statuses.last(), Some(&Connecting));
     running.stop();
 }
 
@@ -608,11 +613,11 @@ fn an_app_can_be_picked_while_the_source_is_away() {
 #[test]
 fn an_app_pick_does_not_stop_the_retries_of_a_source_without_apps() {
     let running = start(vec![desk()], |script| script.opens.push_back(Retry(VmStopped)));
-    wait_shown(&running, &[Connecting, VmStopped, retrying(1, 1)]);
+    wait_shown(&running, &[Connecting, VmStopped, retrying(1, 1), Connecting]);
     running.app_picks.send("Chess".to_string()).expect("the loop runs");
     wait_calls(&running, "desk open -", 2);
     assert_eq!(calls("desk cancel"), 0);
-    assert_eq!(shown(&running), [Connecting, VmStopped, retrying(1, 1)]);
+    assert_eq!(shown(&running), [Connecting, VmStopped, retrying(1, 1), Connecting]);
     running.stop();
 }
 
@@ -668,9 +673,29 @@ fn a_refusal_while_retrying_parks() {
     let running = start(vec![desk()], |script| {
         script.opens.extend([Retry(VmStopped), Park(LoginRefused)]);
     });
-    wait_shown(&running, &[Connecting, VmStopped, retrying(1, 1), LoginRefused]);
+    wait_shown(&running, &[Connecting, VmStopped, retrying(1, 1), Connecting, LoginRefused]);
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(calls("desk open -"), 2);
+    // The parked message is the last thing shown — "Connecting…" does not
+    // hide it (plan T12b item 6.7).
+    assert_eq!(shown(&running).last(), Some(&LoginRefused));
+    running.stop();
+}
+
+/// Item 6.7: the countdown ends in "Connecting…" while the attempt runs, and
+/// stays until the attempt's result replaces it.
+#[test]
+fn reconnect_shows_connecting_while_the_attempt_runs() {
+    // A source that does not stream at once: after the countdown, "Connecting…"
+    // is on screen for the whole attempt and after it — until the first
+    // picture proves the session.
+    let running = start(vec![desk()], |script| script.opens.push_back(Retry(VmStopped)));
+    wait_shown(&running, &[Connecting, VmStopped, retrying(1, 1), Connecting]);
+    settle();
+    assert_eq!(shown(&running), [Connecting, VmStopped, retrying(1, 1), Connecting]);
+    script().video = Video::Pictures;
+    wait("pictures", &running, || running.frames.try_iter().count() > 0);
+    wait("streaming", &running, || shown(&running).contains(&Streaming));
     running.stop();
 }
 
@@ -704,7 +729,8 @@ fn eleven_errors_in_a_row_end_the_session_of_a_network_source() {
     wait_calls(&running, "desk ended", 1);
     assert!(!running.thread.is_finished(), "the thread lives on");
     assert_eq!(calls("desk ended"), 1, "the driver decides once");
-    wait_shown(&running, &[Connecting, VmStopped, retrying(1, 1)]);
+    // The reopened source's first picture is the proof, so it shows too.
+    wait_shown(&running, &[Connecting, VmStopped, retrying(1, 1), Connecting, Streaming]);
     wait("it opens again by itself", &running, || calls("desk open -") >= 2);
     assert!(
         problems(&running).iter().all(|problem| problem.is_none()),
@@ -726,9 +752,12 @@ fn the_limit_follows_the_active_source() {
         wait("pictures", &running, || script().pictures >= before + count);
         began.elapsed()
     };
-    // VNC follows the general limit: three more pictures take 0.6 s.
+    // VNC follows the general limit: three more pictures take up to 0.6 s.
+    // The bound is well under that on purpose: when this thread is late, the
+    // first of the three can come at once, which leaves two gaps (0.4 s).
+    // At 60 a second they would take 0.05 s, so the limits stay apart.
     time_for(1);
-    assert!(time_for(3) > Duration::from_millis(400));
+    assert!(time_for(3) > Duration::from_millis(250));
 
     // GameStream asks for 60 itself. At 5 per second 20 would take 4 s.
     switch(&running, 1);
@@ -741,7 +770,8 @@ fn the_limit_follows_the_active_source() {
     apply(&running, vec![slow]);
     wait_calls(&running, "game open -", 2);
     time_for(1);
-    assert!(time_for(3) > Duration::from_millis(400));
+    // 250 ms: see above.
+    assert!(time_for(3) > Duration::from_millis(250));
     running.stop();
 }
 

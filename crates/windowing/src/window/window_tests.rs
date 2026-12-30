@@ -1759,6 +1759,7 @@ fn streaming_clears_the_latch_only_for_an_active_vnc_target() {
         name: "V".to_string(),
         id: None,
         enabled: true,
+        auto_control: false,
         by_id: String::new(),
         video_node: None,
         yuv_color_range: device_manager::YuvColorRange::default(),
@@ -1851,6 +1852,7 @@ fn streaming_keeps_the_latch_when_the_active_remote_sink_is_offline() {
         name: "V".to_string(),
         id: None,
         enabled: true,
+        auto_control: false,
         by_id: String::new(),
         video_node: None,
         yuv_color_range: device_manager::YuvColorRange::default(),
@@ -1945,6 +1947,7 @@ fn kvm_wheel_value_scales_driver_targets_in_whole_lines() {
         name: "V".to_string(),
         id: None,
         enabled: true,
+        auto_control: false,
         by_id: String::new(),
         video_node: None,
         yuv_color_range: device_manager::YuvColorRange::default(),
@@ -2035,6 +2038,7 @@ fn kvm_wheel_value_keeps_the_capture_card_formulas() {
         name: "C".to_string(),
         id: None,
         enabled: true,
+        auto_control: false,
         by_id: String::new(),
         video_node: None,
         yuv_color_range: device_manager::YuvColorRange::default(),
@@ -4664,7 +4668,7 @@ fn source_notice_follows_first_picture_and_switches() {
         wm.sync_top_bar();
         wm.overlay.as_ref().is_some_and(|o| o.needs_repaint())
     };
-    let frame = || crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new() };
+    let frame = || crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new(), switch_seq: 0 };
     let mut wm = wm_with_devices(2);
     wm.overlay = Some(crate::overlay::Overlay::default());
     assert!(!repaint(&mut wm), "nothing before the first picture");
@@ -4697,7 +4701,7 @@ fn picture_stopped_is_cleared_by_the_next_picture() {
         wm.overlay.as_ref().expect("overlay").picture_is_stopped(),
         "the command marks the picture as stopped"
     );
-    let frame = crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new() };
+    let frame = crate::window::IncomingFrame { width: 1, height: 1, y_plane: vec![0; 4], uv_plane: Vec::new(), switch_seq: 0 };
     wm.handle_frame(frame);
     assert!(
         !wm.overlay.as_ref().expect("overlay").picture_is_stopped(),
@@ -5794,6 +5798,21 @@ fn a_gamestream_like_sink_answers_through_the_network_status() {
 }
 
 #[test]
+fn connecting_is_treated_like_reconnecting_when_the_source_is_lost() {
+    let (mut wm, sink) = wm_controlled();
+    // GameStream cannot tell whether the source is connected itself.
+    sink.set_connected(None);
+
+    // The countdown and the attempt that follows it are the same "down" to
+    // the window: the lost-connection rule sees no difference (plan T12b 6.7).
+    wm.set_network_status(Some(NetworkFeedStatus::Reconnecting { attempt: 1, retry_in_secs: 1 }));
+    assert!(!wm.source_connected(), "a countdown means the source is down");
+    wm.set_network_status(Some(NetworkFeedStatus::Connecting));
+    assert!(!wm.source_connected(), "the attempt that follows is down too");
+    assert_eq!(wm.network_streaming, Some(false));
+}
+
+#[test]
 fn a_ch9329_like_sink_is_never_lost() {
     let t0 = Instant::now();
     let (mut wm, sink) = wm_controlled();
@@ -6012,4 +6031,1122 @@ fn a_disengaged_inhibitor_is_never_asked_to_collect() {
     wm.forward_hook_keys_before(0x38, true);
     wm.forward_hook_keys_idle(Instant::now());
     assert_eq!(hook.0.borrow().collect_calls, 0);
+}
+
+// ============================================================
+// Task D: auto-control on pick — the wish (first half).
+// ============================================================
+
+/// A two-source config where source `marked` asks for auto-control and has
+/// the serial KVM it needs to take control.
+fn auto_control_config(marked: usize) -> pouncelot_config::AppConfig {
+    let mut cfg = two_source_config();
+    let dev = &mut cfg.devices[marked];
+    dev.auto_control = true;
+    dev.kvm = Some(pouncelot_config::KvmConfig {
+        enabled: true,
+        serial_port: Some("/dev/ttyUSB0".to_string()),
+        ..pouncelot_config::KvmConfig::default()
+    });
+    cfg
+}
+
+/// A window with control off, focus on, and one source marked for
+/// auto-control: the wish is the only thing that can turn control on.
+fn wm_auto_control(marked: usize) -> (WindowManager, RecordingSink) {
+    let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    wm.set_app_config(auto_control_config(marked));
+    wm.focused = true;
+    (wm, sink)
+}
+
+/// A frame of the capture output carrying the given switch number.
+fn frame_of(switch_seq: u64) -> super::IncomingFrame {
+    super::IncomingFrame {
+        width: 1,
+        height: 1,
+        y_plane: vec![0; 4],
+        uv_plane: Vec::new(),
+        switch_seq,
+    }
+}
+
+#[test]
+fn pick_of_a_marked_source_starts_control_on_its_own_picture() {
+    let (mut wm, _sink) = wm_auto_control(1); // feed 2 is the marked one
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert_eq!(wm.active_feed(), 1);
+    assert!(wm.auto_wish.is_some(), "picking a marked source arms the wish");
+    assert!(!wm.kvm_active());
+
+    // A picture of the old switch is not a picture of the new source.
+    wm.handle_frame(frame_of(0));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "an old picture does not start control");
+    assert!(wm.auto_wish.is_some(), "the wish waits for the new picture");
+
+    // The picture of this switch starts control.
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "the source's own picture starts control");
+    assert!(wm.auto_wish.is_none(), "starting consumes the wish");
+}
+
+#[test]
+fn an_unmarked_source_never_starts_control() {
+    let (mut wm, _sink) = wm_auto_control(0); // feed 1 is the marked one
+    let now = Instant::now();
+    wm.pick_feed(2, now); // the unmarked source
+    assert!(wm.auto_wish.is_none(), "an unmarked pick arms nothing");
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "an unmarked source never starts control");
+
+    // Picking the marked source does arm — the difference is the config.
+    wm.pick_feed(1, now);
+    assert!(wm.auto_wish.is_some());
+}
+
+#[test]
+fn a_watch_only_source_never_starts_control() {
+    // auto_control without a usable input path: watched, never controlled.
+    let mut cfg = auto_control_config(1);
+    cfg.devices[1].kvm = None;
+    let (mut wm, _sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    wm.set_app_config(cfg);
+    wm.focused = true;
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert!(
+        wm.auto_wish.is_none(),
+        "a source that cannot take control arms nothing"
+    );
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active());
+}
+
+#[test]
+fn repicking_the_shown_source_starts_at_once_or_waits_for_a_picture() {
+    // Live picture: the re-pick starts control at the next poll.
+    let (mut wm, _sink) = wm_auto_control(0); // feed 1 is marked and shown
+    let now = Instant::now();
+    wm.handle_frame(frame_of(0));
+    wm.pick_feed(1, now);
+    assert!(wm.auto_wish.is_some());
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "a live picture starts the re-pick at once");
+
+    // Stopped picture: the same re-pick waits for a new picture.
+    let (mut wm, _sink) = wm_auto_control(0);
+    wm.handle_frame(frame_of(0));
+    wm.picture_stopped(); // the picture dims: not a picture to start on
+    wm.pick_feed(1, now);
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a stopped picture waits");
+    assert!(wm.auto_wish.is_some());
+    wm.handle_frame(frame_of(0));
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "the next picture starts it");
+}
+
+#[test]
+fn a_network_source_waits_for_its_stream() {
+    let mut cfg = auto_control_config(1);
+    cfg.devices[1].gamestream = Some(pouncelot_config::GameStreamConfig {
+        host: "pc".to_string(),
+        ..pouncelot_config::GameStreamConfig::default()
+    });
+    let (mut wm, _sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    wm.set_app_config(cfg);
+    wm.focused = true;
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some(), "a marked network source arms the wish");
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(
+        !wm.kvm_active(),
+        "a picture alone is not enough for a network source"
+    );
+    assert!(wm.auto_wish.is_some());
+    wm.set_network_status(Some(NetworkFeedStatus::Streaming));
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "the stream coming up starts control");
+}
+
+#[test]
+fn plain_switches_and_rejected_switches_never_start_control() {
+    let (mut wm, _sink) = wm_auto_control(1); // feed 2 is marked; feed 1 shown
+    let now = Instant::now();
+
+    // A pick of the marked source arms the wish…
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some());
+
+    // …but the capture thread refuses the switch: the window is really
+    // still on the unmarked feed, and the wish goes with the switch.
+    assert!(wm.on_switch_rejected(0, wm.switch_seq, wm.capture_epoch));
+    assert_eq!(wm.active_feed(), 0);
+    assert!(wm.auto_wish.is_none(), "a rejected switch clears the wish");
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a rejected switch never starts control");
+
+    // The cycling/stdin path is a plain switch even on a marked source:
+    // it arms nothing and never starts control.
+    wm.switch_feed(2);
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(wm.auto_wish.is_none(), "a plain switch arms nothing");
+    assert!(!wm.kvm_active(), "a plain switch never starts control");
+}
+
+#[test]
+fn the_wish_expires_after_the_wait_and_nothing_starts() {
+    use super::auto_control::AUTO_CONTROL_WAIT;
+    let (mut wm, _sink) = wm_auto_control(1);
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    wm.handle_frame(frame_of(1)); // picture ready — only the deadline holds it
+    wm.poll_auto_control(now + AUTO_CONTROL_WAIT + Duration::from_millis(1));
+    assert!(wm.auto_wish.is_none(), "the wish ran out");
+    assert!(!wm.kvm_active(), "nothing starts after the wait");
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now + AUTO_CONTROL_WAIT + Duration::from_millis(1));
+    assert!(!wm.kvm_active(), "a late picture does not resurrect the wish");
+}
+
+#[test]
+fn an_unfocused_window_waits_and_starts_after_focus() {
+    let (mut wm, _sink) = wm_auto_control(1);
+    wm.focused = false;
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some());
+    wm.handle_frame(frame_of(1));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "an unfocused window waits");
+    assert!(wm.auto_wish.is_some(), "the wish survives the wait");
+    wm.focused = true;
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "coming back to focus starts control");
+}
+
+#[test]
+fn stopped_control_stays_off_until_picked_again() {
+    let (mut wm, _sink) = wm_auto_control(0); // feed 1 is marked and shown
+    let now = Instant::now();
+    wm.handle_frame(frame_of(0));
+    wm.pick_feed(1, now);
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "the pick started control");
+
+    // The user stops control (the bar's Control button): it stays off.
+    wm.set_kvm_state(KvmState::Passive);
+    assert!(!wm.kvm_active());
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "control stays off without a new pick");
+    assert!(wm.auto_wish.is_none());
+
+    // Picking the shown source again starts it once more.
+    wm.pick_feed(1, now);
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "a new pick starts control again");
+}
+
+// ============================================================
+// Task G: `--picked` — a start-up that is a pick.
+// ============================================================
+
+#[test]
+fn a_picked_start_waits_for_focus_then_the_first_picture() {
+    let (mut wm, _sink) = wm_auto_control(1); // feed 2 is the marked one
+    wm.set_initial_feed(1);
+    wm.focused = false; // the new window is not in front yet
+    let now = Instant::now();
+    wm.arm_picked_start(now);
+    assert!(wm.auto_wish.is_some(), "a picked start-up arms the wish");
+    assert!(!wm.auto_wish.as_ref().unwrap().had_focus);
+
+    // The first picture of the start-up counts (feed_seq 0), but without
+    // focus the wish waits.
+    wm.handle_frame(frame_of(0));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "an unfocused window waits");
+    assert!(wm.auto_wish.is_some(), "the wish survives the wait");
+
+    // Focus comes back: the picture already there starts control.
+    wm.focused = true;
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "focus plus the first picture starts control");
+    assert!(wm.auto_wish.is_none(), "starting consumes the wish");
+}
+
+#[test]
+fn a_picked_start_of_an_unmarked_source_arms_nothing() {
+    let (mut wm, _sink) = wm_auto_control(0); // feed 1 is marked; the start is on feed 2
+    wm.set_initial_feed(1);
+    wm.focused = false;
+    wm.arm_picked_start(Instant::now());
+    assert!(wm.auto_wish.is_none(), "an unmarked source arms nothing");
+    wm.handle_frame(frame_of(0));
+    wm.poll_auto_control(Instant::now());
+    assert!(!wm.kvm_active(), "an unmarked source never starts control");
+}
+
+#[test]
+fn a_picked_start_with_the_welcome_open_leaves_no_wish() {
+    // A welcome page at start-up (first run) is the user doing something
+    // else: the wish must not survive it.
+    let (mut wm, _sink) = wm_auto_control(0);
+    wm.show_welcome();
+    wm.arm_picked_start(Instant::now());
+    assert!(wm.auto_wish.is_none(), "the welcome page leaves no wish");
+}
+
+#[test]
+fn number_keys_and_list_rows_send_a_pick_feed() {
+    use crate::feed_menu::{FeedInfo, FeedKind, ListKind};
+
+    // Number key: the digit becomes a FeedSwitch event — the event the
+    // keyboard handler sends as a PickFeed command (the same process_key
+    // seam the input-routing tests drive; the handler itself needs a winit
+    // KeyEvent, unreachable here).
+    let (mut wm, _sink) = wm_auto_control(1);
+    let mods = crate::input::ModifiersState::new(false, false, false, false);
+    assert_eq!(
+        wm.input_manager
+            .process_key(KeyCode::Digit2, mods, Some("2")),
+        Some(crate::input::InputEvent::FeedSwitch(2)),
+        "the number key must produce a feed switch"
+    );
+
+    // List row: a row of the feeds list resolves to a pick of its feed
+    // number — the number pick_list_row sends as a PickFeed command.
+    let feeds = ["A", "B"]
+        .iter()
+        .map(|n| FeedInfo {
+            name: n.to_string(),
+            kind: FeedKind::Capture,
+        })
+        .collect();
+    let (tx, rx) = crossbeam::channel::unbounded();
+    wm.set_feeds(feeds, tx, rx);
+    let sections = wm.list_sections(ListKind::Feeds);
+    assert!(
+        matches!(
+            crate::feed_menu::resolve_pick(ListKind::Feeds, &sections, 1),
+            Some(crate::feed_menu::Pick::Feed(2))
+        ),
+        "the second list row must resolve to feed 2"
+    );
+
+    // Both senders end at the same command: PickFeed switches to the feed
+    // and arms the wish (the marked source is feed 2).
+    let mut app = WindowAppHandler::new(wm);
+    app.handle_window_command(super::WindowCommand::PickFeed(2));
+    assert_eq!(app.wm.active_feed(), 1);
+    assert!(app.wm.auto_wish.is_some(), "PickFeed arms the wish");
+}
+
+// ============================================================
+// Task E: the auto-control toggle — the list button and the C key.
+// ============================================================
+
+/// A window with control off, focus on, both sources able to take control
+/// (each has its serial KVM) and only feed 1 marked for auto-control.
+/// Feeds are set, so the list has rows and feed numbers resolve.
+fn wm_two_control_sources() -> (WindowManager, RecordingSink) {
+    use crate::feed_menu::{FeedInfo, FeedKind};
+    let (mut wm, sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    let mut cfg = two_source_config();
+    for (i, dev) in cfg.devices.iter_mut().enumerate() {
+        dev.kvm = Some(pouncelot_config::KvmConfig {
+            enabled: true,
+            serial_port: Some(format!("/dev/ttyUSB{i}")),
+            ..pouncelot_config::KvmConfig::default()
+        });
+    }
+    cfg.devices[0].auto_control = true; // feed 1 (A) is marked; feed 2 (B) is not
+    wm.set_app_config(cfg);
+    wm.focused = true;
+    let feeds = ["A", "B"]
+        .iter()
+        .map(|n| FeedInfo {
+            name: n.to_string(),
+            kind: FeedKind::Capture,
+        })
+        .collect();
+    let (tx, rx) = crossbeam::channel::unbounded();
+    wm.set_feeds(feeds, tx, rx);
+    (wm, sink)
+}
+
+#[test]
+fn toggle_auto_control_flips_both_configs_and_marks_the_list_dirty() {
+    let (mut wm, _sink) = wm_two_control_sources();
+    // Feed 1 (A) starts marked, feed 2 (B) does not.
+    assert!(wm.running_config.devices[0].auto_control);
+    assert!(!wm.running_config.devices[1].auto_control);
+    wm.toggle_auto_control(1); // A: on -> off
+    assert!(!wm.running_config.devices[0].auto_control);
+    assert!(!wm.full_config.devices[0].auto_control, "the save config carries the flip");
+    wm.toggle_auto_control(2); // B: off -> on
+    assert!(wm.running_config.devices[1].auto_control);
+    assert!(wm.full_config.devices[1].auto_control, "the save config carries the flip");
+    assert!(wm.list_sections_dirty, "the list redraws its buttons");
+    // Zero and out-of-range numbers change nothing.
+    wm.toggle_auto_control(0);
+    wm.toggle_auto_control(99);
+    assert!(!wm.running_config.devices[0].auto_control);
+    assert!(wm.running_config.devices[1].auto_control);
+}
+
+#[test]
+fn the_c_key_toggles_the_selected_row_and_the_next_pick_arms_the_wish() {
+    use crate::feed_menu::{ListAction, ListKind};
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+    assert_eq!(wm.list_menu.open_kind(), Some(ListKind::Feeds));
+    // Row 2 is B, unmarked: it shows the button, off.
+    wm.apply_list_action(ListAction::Move(1));
+    assert_eq!(wm.list_menu.selected(), 1);
+    // The plain C toggles the selected row.
+    wm.apply_list_action(ListAction::ToggleAutoControl);
+    assert!(wm.running_config.devices[1].auto_control, "C flipped B in memory");
+    assert!(wm.full_config.devices[1].auto_control, "C flipped B for the save");
+    assert!(wm.running_config.devices[0].auto_control, "A kept its mark");
+    // The toggle does not pick and does not close the list.
+    assert_eq!(wm.list_menu.open_kind(), Some(ListKind::Feeds));
+    assert_eq!(wm.active_feed(), 0, "the toggle switched no source");
+    assert!(wm.auto_wish.is_none(), "the toggle armed no wish");
+    // The next pick sees the flip: picking B arms the wish.
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some(), "the toggled source arms on the next pick");
+}
+
+#[test]
+fn the_c_key_does_nothing_on_a_row_without_the_button() {
+    use crate::feed_menu::{ListAction, ListKind};
+    // B is watch-only (no input path): no button, and C does nothing.
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.running_config.devices[1].kvm = None;
+    wm.full_config.devices[1].kvm = None;
+    wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+    wm.apply_list_action(ListAction::Move(1));
+    wm.apply_list_action(ListAction::ToggleAutoControl);
+    assert!(!wm.running_config.devices[1].auto_control, "watch-only: C does nothing");
+    assert_eq!(wm.list_menu.open_kind(), Some(ListKind::Feeds), "the list stays open");
+    // Row 1 (A, marked and controllable) still toggles.
+    wm.apply_list_action(ListAction::Move(-1));
+    wm.apply_list_action(ListAction::ToggleAutoControl);
+    assert!(!wm.running_config.devices[0].auto_control, "A toggles off");
+}
+
+#[test]
+fn the_list_button_click_toggles_the_row_source() {
+    use crate::feed_menu::{ListAction, ListClick, ListKind};
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.apply_list_action(ListAction::Open(ListKind::Feeds));
+    let mut app = WindowAppHandler::new(wm);
+    // The button of row 2 (B, display order index 1).
+    app.handle_list_click(Some(ListClick::AutoControl(1)), None);
+    assert!(app.wm.running_config.devices[1].auto_control, "the button flipped B");
+    assert!(app.wm.full_config.devices[1].auto_control);
+    assert_eq!(app.wm.list_menu.open_kind(), Some(ListKind::Feeds), "the list stays open");
+    assert_eq!(app.wm.active_feed(), 0, "the button switched no source");
+    // An out-of-range row does nothing.
+    app.handle_list_click(Some(ListClick::AutoControl(9)), None);
+    assert!(
+        app.wm.running_config.devices[1].auto_control,
+        "an out-of-range row does nothing"
+    );
+}
+
+// ============================================================
+// Task D2: cancelling the wish — other actions stop auto-control.
+// ============================================================
+
+/// Arm the wish on the marked feed with its picture already ready: at the
+/// next poll control starts, unless something cancelled the wish.
+fn armed_with_picture(marked: usize) -> (WindowManager, RecordingSink, Instant) {
+    let (mut wm, sink) = wm_auto_control(marked);
+    let now = Instant::now();
+    wm.pick_feed(marked + 1, now);
+    assert!(wm.auto_wish.is_some(), "the setup must arm the wish");
+    wm.handle_frame(frame_of(wm.switch_seq));
+    (wm, sink, now)
+}
+
+/// After a cancel, the very same state starts control once more: the
+/// trigger was the only difference.
+fn repick_starts_control(wm: &mut WindowManager, now: Instant) {
+    wm.pick_feed(wm.active_feed + 1, now);
+    wm.poll_auto_control(now);
+    assert!(
+        wm.kvm_active(),
+        "without the trigger the same state starts control"
+    );
+}
+
+#[test]
+fn a_mouse_button_press_cancels_the_wish() {
+    // window_event calls cancel_auto_wish on every button PRESS (any
+    // button); the winit event itself cannot be built in a test.
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.cancel_auto_wish();
+    assert!(wm.auto_wish.is_none(), "the press cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn a_mouse_wheel_cancels_the_wish() {
+    // window_event calls cancel_auto_wish on every wheel event.
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.cancel_auto_wish();
+    assert!(wm.auto_wish.is_none(), "the wheel cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn only_a_real_key_press_cancels_the_wish() {
+    use super::auto_control::key_cancels_wish;
+    // A real press cancels; a repeat (the picking key still held), a
+    // synthetic event and a release do not.
+    assert!(key_cancels_wish(true, false, false));
+    assert!(!key_cancels_wish(true, true, false), "a repeat does not cancel");
+    assert!(!key_cancels_wish(true, false, true), "synthetic does not cancel");
+    assert!(!key_cancels_wish(false, false, false), "a release does not cancel");
+}
+
+#[test]
+fn losing_focus_after_having_it_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.set_focused(false);
+    assert!(wm.auto_wish.is_none(), "focus loss cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    // Back and a new pick: the same state starts control again.
+    wm.set_focused(true);
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn a_window_that_never_had_focus_survives_losing_focus() {
+    let (mut wm, _sink) = wm_auto_control(1);
+    wm.focused = false;
+    let now = Instant::now();
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some());
+    // A new window that never had focus keeps waiting.
+    wm.set_focused(false);
+    assert!(wm.auto_wish.is_some(), "it never had focus: the wish waits");
+    // Focus gained marks the wish, so losing it again cancels.
+    wm.set_focused(true);
+    assert!(
+        wm.auto_wish.as_ref().is_some_and(|wish| wish.had_focus),
+        "focus gained marks the wish"
+    );
+    wm.set_focused(false);
+    assert!(wm.auto_wish.is_none(), "focus gained and lost again cancels");
+    wm.handle_frame(frame_of(wm.switch_seq));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+}
+
+#[test]
+fn opening_a_list_cancels_the_wish() {
+    use crate::feed_menu::{ListAction, ListKind};
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    assert!(wm.apply_list_action(ListAction::Open(ListKind::Feeds)));
+    assert!(wm.auto_wish.is_none(), "opening the list cancels the wish");
+    wm.close_list();
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn opening_the_settings_panel_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.open_settings_panel(crate::settings_panel::Section::Sources);
+    assert!(wm.auto_wish.is_none(), "opening the panel cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    // Close the panel the way the app does (the request returns the action
+    // the window applies), then the same state starts control again.
+    let action = wm.settings_panel.request_close();
+    wm.apply_panel_action(action);
+    assert!(!wm.settings_panel_open(), "the panel must be closed for the re-pick");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn opening_the_welcome_page_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.show_welcome();
+    assert!(wm.welcome_open(), "the setup must open the welcome page");
+    assert!(wm.auto_wish.is_none(), "opening the welcome cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+}
+
+#[test]
+fn a_new_kvm_state_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    // The user takes control by hand while the wish waits: the wish goes.
+    wm.set_kvm_state(KvmState::Active);
+    assert!(wm.auto_wish.is_none(), "a new state cancels the wish");
+    // And stopping it keeps control off until a new pick.
+    wm.set_kvm_state(KvmState::Passive);
+    wm.handle_frame(frame_of(wm.switch_seq));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "staying off until picked again");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn apply_sources_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    let old_rt: Vec<pouncelot_config::ConfigDevice> =
+        crate::live_apply::runtime_devices(&wm.running_config)
+            .into_iter()
+            .cloned()
+            .collect();
+    // The same list: nothing about the sources changed, yet the apply
+    // still cancels the wish (task D2).
+    wm.apply_sources(&old_rt, &old_rt);
+    assert!(wm.auto_wish.is_none(), "an apply cancels the wish");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    repick_starts_control(&mut wm, now);
+}
+
+#[test]
+fn an_apply_that_moves_the_source_invalidates_its_picture() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    let old_rt: Vec<pouncelot_config::ConfigDevice> =
+        crate::live_apply::runtime_devices(&wm.running_config)
+            .into_iter()
+            .cloned()
+            .collect();
+    let mut new_rt = old_rt.clone();
+    // The same name now reaches another computer: the picture on screen
+    // belongs to the old one and must never count for a later pick.
+    new_rt[1].by_id = "/dev/v4l/by-id/other-computer".to_string();
+    wm.apply_sources(&old_rt, &new_rt);
+    assert!(
+        !wm.picture_live,
+        "a moved source drops the old picture"
+    );
+    // Re-pick the (marked) active source: the wish arms, but the old
+    // picture does not start control.
+    wm.pick_feed(2, now);
+    assert!(wm.auto_wish.is_some());
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "the old picture never starts control");
+    // A new frame of this switch starts it.
+    wm.handle_frame(frame_of(wm.switch_seq));
+    wm.poll_auto_control(now);
+    assert!(wm.kvm_active(), "a new picture starts control");
+}
+
+#[test]
+fn a_password_request_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.set_network_status(Some(NetworkFeedStatus::PasswordNeeded));
+    assert!(wm.auto_wish.is_none(), "the password request cancels at once");
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a cancelled wish never starts control");
+    // Even after the stream comes up, nothing starts without a new pick.
+    wm.set_network_status(Some(NetworkFeedStatus::Streaming));
+    wm.handle_frame(frame_of(wm.switch_seq));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "the password cancel is not undone");
+    repick_starts_control(&mut wm, now);
+}
+
+// ---- Review fixes: what else ends a wish ----
+
+#[test]
+fn every_question_that_needs_the_user_cancels_the_wish() {
+    let questions = [
+        NetworkFeedStatus::NotPaired { host: "h".to_string() },
+        NetworkFeedStatus::LoginRefused,
+        NetworkFeedStatus::PasswordLoginUnavailable { apple: false },
+        NetworkFeedStatus::CertificateNotTrusted,
+        NetworkFeedStatus::EncryptionRequired,
+        NetworkFeedStatus::Message {
+            text: "t".to_string(),
+            tone: crate::network_status::StatusTone::Waiting,
+            request: Some("do this".to_string()),
+        },
+    ];
+    for status in questions {
+        let (mut wm, _sink, _now) = armed_with_picture(1);
+        wm.set_network_status(Some(status.clone()));
+        assert!(wm.auto_wish.is_none(), "{status:?} must cancel");
+    }
+    // A state the capture thread gets past by itself keeps the wish.
+    let (mut wm, _sink, _now) = armed_with_picture(1);
+    wm.set_network_status(Some(NetworkFeedStatus::Connecting));
+    assert!(wm.auto_wish.is_some());
+}
+
+#[test]
+fn a_capture_problem_cancels_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.set_capture_problem(Some("no such device".to_string()));
+    wm.poll_auto_control(now);
+    assert!(!wm.kvm_active(), "a card that comes back later is not a pick");
+    assert!(wm.auto_wish.is_none());
+}
+
+#[test]
+fn a_plain_switch_to_the_source_on_screen_ends_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    wm.switch_feed(wm.active_feed + 1);
+    wm.poll_auto_control(now);
+    assert!(wm.auto_wish.is_none() && !wm.kvm_active());
+}
+
+#[test]
+fn a_config_change_from_outside_ends_the_wish() {
+    let (mut wm, _sink, now) = armed_with_picture(1);
+    let mut saved = wm.running_config.clone();
+    saved.devices[1].auto_control = false;
+    wm.apply_saved_config(&saved);
+    wm.poll_auto_control(now);
+    assert!(wm.auto_wish.is_none() && !wm.kvm_active());
+}
+
+#[test]
+fn a_rejected_restart_of_the_source_on_screen_ends_the_wish() {
+    let (mut wm, _sink, _now) = armed_with_picture(1);
+    let (seq, epoch, active) = (wm.switch_seq, wm.capture_epoch, wm.active_feed);
+    wm.on_switch_rejected(active, seq, epoch);
+    assert!(wm.auto_wish.is_none());
+}
+
+// ============================================================
+// Task F: the auto-control toggle is saved to config.yaml by one
+// writer thread; the event loop never does the disk I/O.
+// ============================================================
+
+/// A config file on disk with two sources (A and B), no `auto_control`
+/// keys, and a comment that must survive the edit.
+fn auto_control_save_config(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    let path = dir.path().join("config.yaml");
+    std::fs::write(
+        &path,
+        "# keep me\ndevices:\n  - name: \"A\"\n    by_id: \"/dev/v4l/by-id/a\"\n  - name: \"B\"\n    by_id: \"/dev/v4l/by-id/b\"\n",
+    )
+    .expect("write config");
+    path
+}
+
+#[test]
+fn a_toggle_reaches_the_file_and_only_that_source_changes() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = auto_control_save_config(&dir);
+    let fp = device_manager::fingerprint(&path);
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(path.clone(), Some(fp));
+
+    // Feed 2 (B) is unmarked: the toggle turns it on.
+    wm.toggle_auto_control(2);
+    // Join the writer through the saver (no sleeping): the channel is
+    // closed and the thread joined, so the file is final.
+    wm.auto_control_saver.join();
+
+    let text = std::fs::read_to_string(&path).expect("read config");
+    assert!(
+        text.contains("  - name: \"B\"\n    by_id: \"/dev/v4l/by-id/b\"\n    auto_control: true\n"),
+        "B must carry the new flag: {text}"
+    );
+    assert!(text.contains("# keep me"), "comments survive: {text}");
+    assert!(
+        !text.contains("A\"\n    by_id: \"/dev/v4l/by-id/a\"\n    auto_control"),
+        "A must not gain a flag: {text}"
+    );
+
+    // The writer thread already recorded the new fingerprint as known (it
+    // was current before); polling only drains the outcome.
+    assert!(wm.poll_auto_control_saves(), "the success outcome is handled");
+    let snap = wm.current_snapshot().expect("snapshot recorded");
+    assert_eq!(snap, device_manager::fingerprint(&path));
+}
+
+#[test]
+fn two_quick_toggles_end_with_the_second_value() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = auto_control_save_config(&dir);
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(path.clone(), None);
+
+    // Two toggles of the same source back to back: on, then off. The
+    // writer's channel is FIFO, so the file must end with the second.
+    wm.toggle_auto_control(2);
+    wm.toggle_auto_control(2);
+    wm.auto_control_saver.join();
+
+    let text = std::fs::read_to_string(&path).expect("read config");
+    assert!(
+        text.contains("auto_control: false"),
+        "the second toggle's value must win: {text}"
+    );
+    assert!(
+        !text.contains("auto_control: true"),
+        "the first toggle's value must not survive: {text}"
+    );
+    assert!(!wm.running_config.devices[1].auto_control);
+}
+
+#[test]
+fn the_known_fingerprint_follows_only_when_it_was_current_before() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = auto_control_save_config(&dir);
+    let fp = device_manager::fingerprint(&path);
+    // A fingerprint of something else: stands in for "somebody else edited
+    // the file and the watcher already applied it" — the snapshot must not
+    // be overwritten by our own save's fingerprint.
+    let other = dir.path().join("other.yaml");
+    std::fs::write(&other, "devices: []\n").expect("write other");
+    let other_fp = device_manager::fingerprint(&other);
+
+    // Case 1: the snapshot was current before the save — it follows.
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(path.clone(), Some(fp.clone()));
+    wm.toggle_auto_control(2);
+    wm.auto_control_saver.join();
+    wm.poll_auto_control_saves();
+    assert_eq!(
+        wm.current_snapshot(),
+        Some(device_manager::fingerprint(&path)),
+        "a current snapshot follows the save"
+    );
+
+    // Case 2: the snapshot moved on before the save landed — it stays.
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(path.clone(), Some(other_fp.clone()));
+    wm.toggle_auto_control(2);
+    wm.auto_control_saver.join();
+    wm.poll_auto_control_saves();
+    assert_eq!(
+        wm.current_snapshot(),
+        Some(other_fp),
+        "a snapshot that moved on is left alone, so the watcher still sees the file"
+    );
+}
+
+#[test]
+fn a_failed_save_is_reported_and_puts_the_flag_back() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    // A path whose parent does not exist: the writer cannot even take the
+    // lock, so the save fails.
+    let bad = dir.path().join("nope").join("config.yaml");
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(bad, None);
+
+    // Feed 2 (B) off -> on in memory; the save of `true` will fail.
+    wm.toggle_auto_control(2);
+    assert!(wm.running_config.devices[1].auto_control, "the flip lands in memory first");
+    wm.auto_control_saver.join();
+    let outcomes = wm.auto_control_saver.drain();
+    assert_eq!(outcomes.len(), 1, "exactly one outcome");
+    match &outcomes[0] {
+        crate::window::auto_control_save::AutoControlOutcome::Failed { source, wanted, .. } => {
+            assert_eq!(source, "B");
+            assert!(*wanted, "the failed value is the one it tried to write");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+
+    // The event loop's handler (what the WindowCommand reaches) puts the
+    // flag back and marks the list dirty.
+    let mut app = WindowAppHandler::new(wm);
+    app.handle_window_command(super::WindowCommand::AutoControlSaveFailed {
+        name: "B".to_string(),
+        wanted: true,
+        message: "test failure".to_string(),
+    });
+    assert!(
+        !app.wm.running_config.devices[1].auto_control,
+        "the flag goes back in the running config"
+    );
+    assert!(
+        !app.wm.full_config.devices[1].auto_control,
+        "the flag goes back in the save config"
+    );
+    assert!(app.wm.list_sections_dirty, "the list rows are marked dirty");
+
+    // A later toggle wins: with the flag already back, a stale failure for
+    // `wanted: true` changes nothing.
+    app.wm.running_config.devices[1].auto_control = false;
+    app.handle_window_command(super::WindowCommand::AutoControlSaveFailed {
+        name: "B".to_string(),
+        wanted: true,
+        message: "stale".to_string(),
+    });
+    assert!(!app.wm.running_config.devices[1].auto_control);
+}
+
+/// Task H: a flag flipped in the list is what the settings show when they
+/// open afterwards, and saving the settings keeps it instead of putting an
+/// old copy of the file back.
+#[test]
+fn a_list_toggle_shows_in_the_settings_and_a_save_keeps_it() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let path = auto_control_save_config(&dir);
+    let fp = device_manager::fingerprint(&path);
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.set_config_path(path.clone(), Some(fp));
+
+    // Feed 2 (B) off -> on: the list writes the one line, in memory at once.
+    wm.toggle_auto_control(2);
+    wm.auto_control_saver.join();
+    wm.poll_auto_control_saves();
+
+    // The settings open from the running config, so they must show the flip.
+    wm.open_settings_panel(Section::Sources);
+    assert!(
+        wm.settings_panel.working().devices[1].auto_control,
+        "the settings must show the value the list toggle saved"
+    );
+
+    wm.apply_panel_action(crate::settings_panel::PanelAction::SaveRequested);
+    wait_for_save(&mut wm, "settings save after a list toggle");
+    wm.poll_auto_control_saves();
+
+    let after = std::fs::read_to_string(&path).expect("read config");
+    let parsed: pouncelot_config::AppConfig = serde_yaml_ng::from_str(&after).expect("parse");
+    assert!(parsed.devices[1].auto_control, "the settings save must keep the flag:\n{after}");
+    assert!(parsed.devices[0].auto_control, "the other source keeps its own flag:\n{after}");
+}
+
+#[test]
+fn no_config_path_means_memory_only() {
+    let (mut wm, _sink) = wm_two_control_sources();
+    // No set_config_path: the flip stays in memory, no thread starts.
+    wm.toggle_auto_control(2);
+    assert!(wm.running_config.devices[1].auto_control);
+    assert!(wm.full_config.devices[1].auto_control);
+    assert!(!wm.auto_control_saver.is_running(), "no writer thread without a config path");
+    // Dropping the window manager must not hang or panic.
+    drop(wm);
+}
+
+// ============================================================
+// Item 6.8: a click outside an open list closes it.
+// ============================================================
+
+/// Draw the open list headlessly (three passes, like an Area needs) so
+/// `panel_rect` holds the rect as drawn; presses are then classified
+/// against the real geometry.
+fn draw_list(wm: &mut WindowManager) {
+    let ctx = crate::egui_look::new_context();
+    let sections = wm.list_sections_cache.clone();
+    for n in 0..3u32 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1920.0, 1080.0),
+            )),
+            time: Some(n as f64 * 0.1),
+            ..Default::default()
+        };
+        let _ = crate::egui_look::run_frame(&ctx, raw, |ui| {
+            wm.list_menu.render(ui.ctx(), &sections);
+        });
+    }
+}
+
+/// A window with the feeds list open and drawn, and a bar rect standing in
+/// for the top bar: everything at y < 64 is the bar, the panel starts below
+/// it. Returns the window and the drawn panel rect.
+fn wm_list_open_drawn() -> (WindowManager, egui::Rect) {
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+    draw_list(&mut wm);
+    let panel = wm.list_menu.panel_rect().expect("the list drew a panel");
+    wm.bar_hits.bar = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::Vec2::new(1920.0, panel.min.y - 6.0),
+    ));
+    (wm, panel)
+}
+
+/// A point clearly outside the panel and off the bar: right of and below
+/// it, still inside the 1920x1080 screen.
+fn point_outside(panel: egui::Rect) -> egui::Pos2 {
+    egui::pos2(
+        (panel.max.x + 60.0).min(1900.0),
+        (panel.max.y + 30.0).min(1070.0),
+    )
+}
+
+const ALL_BUTTONS: [egui::PointerButton; 3] = [
+    egui::PointerButton::Primary,
+    egui::PointerButton::Secondary,
+    egui::PointerButton::Middle,
+];
+
+#[test]
+fn press_zone_classifies_bar_panel_and_outside() {
+    use super::{press_zone, PressZone};
+    let panel = Some(egui::Rect::from_min_size(egui::pos2(16.0, 70.0), egui::vec2(556.0, 900.0)));
+    let bar = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 64.0)));
+    assert_eq!(press_zone(egui::pos2(300.0, 30.0), panel, bar), PressZone::OnBar);
+    assert_eq!(press_zone(egui::pos2(300.0, 200.0), panel, bar), PressZone::InPanel);
+    assert_eq!(press_zone(egui::pos2(1500.0, 200.0), panel, bar), PressZone::Outside);
+    assert_eq!(press_zone(egui::pos2(300.0, 1000.0), panel, bar), PressZone::Outside);
+    // Boundaries: a point on the panel's edge is inside; one past it, out.
+    assert_eq!(press_zone(egui::pos2(16.0, 70.0), panel, bar), PressZone::InPanel);
+    assert_eq!(press_zone(egui::pos2(15.9, 70.0), panel, bar), PressZone::Outside);
+    assert_eq!(press_zone(egui::pos2(300.0, 64.0), panel, bar), PressZone::OnBar);
+    assert_eq!(press_zone(egui::pos2(300.0, 64.1), panel, bar), PressZone::Outside);
+    // No rects: nothing contains a point; the bar wins an overlap.
+    assert_eq!(press_zone(egui::pos2(300.0, 30.0), None, None), PressZone::Outside);
+    assert_eq!(press_zone(egui::pos2(300.0, 200.0), panel, None), PressZone::InPanel);
+    let overlap = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 200.0)));
+    assert_eq!(press_zone(egui::pos2(300.0, 100.0), panel, overlap), PressZone::OnBar);
+}
+
+#[test]
+fn a_press_outside_the_list_closes_it_for_every_button() {
+    for button in ALL_BUTTONS {
+        let (mut wm, _sink) = wm_list_open_drawn();
+        let outside = point_outside(wm.list_menu.panel_rect().unwrap());
+        // The press closes the list and is used up.
+        assert!(
+            wm.handle_list_mouse_button(button, true, Some(outside)),
+            "the press is used up"
+        );
+        assert!(!wm.list_menu.is_open(), "the list closed");
+        assert!(wm.dismiss_pending[button as usize], "the release owes a swallow");
+        // The release is swallowed even though the list is already closed,
+        // and wherever it lands.
+        assert!(wm.handle_list_mouse_button(button, false, Some(egui::pos2(5.0, 5.0))));
+        assert!(!wm.dismiss_pending[button as usize], "the swallow is spent");
+        // A later release follows the normal path.
+        assert!(!wm.handle_list_mouse_button(button, false, Some(outside)));
+    }
+}
+
+#[test]
+fn a_press_inside_the_panel_or_on_the_bar_keeps_the_list() {
+    for button in ALL_BUTTONS {
+        let (mut wm, _sink) = wm_list_open_drawn();
+        let panel = wm.list_menu.panel_rect().unwrap();
+        // Inside the panel where no row is (the title row): stays open and
+        // the event follows the normal path.
+        let inside = egui::pos2(panel.center().x, panel.min.y + 8.0);
+        assert!(!wm.handle_list_mouse_button(button, true, Some(inside)));
+        assert_eq!(wm.list_menu.open_kind(), Some(crate::feed_menu::ListKind::Feeds));
+        // On the top bar: its buttons act at once with the click; the
+        // dismissal keeps out of the way.
+        let on_bar = egui::pos2(panel.center().x, 30.0);
+        assert!(!wm.handle_list_mouse_button(button, true, Some(on_bar)));
+        assert_eq!(wm.list_menu.open_kind(), Some(crate::feed_menu::ListKind::Feeds));
+    }
+}
+
+#[test]
+fn a_drag_from_inside_to_outside_does_not_close_the_list() {
+    let (mut wm, _sink) = wm_list_open_drawn();
+    let panel = wm.list_menu.panel_rect().unwrap();
+    let inside = egui::pos2(panel.center().x, panel.center().y);
+    let outside = point_outside(panel);
+    // The press starts inside: normal path, the list stays open.
+    assert!(!wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(inside)));
+    assert!(wm.list_menu.is_open());
+    // The release ends outside: still open, and nothing is swallowed.
+    assert!(!wm.handle_list_mouse_button(egui::PointerButton::Primary, false, Some(outside)));
+    assert!(wm.list_menu.is_open());
+    assert!(!wm.dismiss_pending[egui::PointerButton::Primary as usize]);
+}
+
+#[test]
+fn closing_by_a_click_outside_is_no_pick() {
+    let (mut wm, _sink) = wm_list_open_drawn();
+    let outside = point_outside(wm.list_menu.panel_rect().unwrap());
+    let before = wm.active_feed();
+    assert!(wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(outside)));
+    assert!(!wm.list_menu.is_open());
+    assert_eq!(wm.active_feed(), before, "no source switched");
+    assert!(wm.auto_wish.is_none(), "the dismissal armed no wish");
+}
+
+#[test]
+fn with_no_list_open_the_dismissal_touches_nothing() {
+    let (mut wm, _sink) = wm_two_control_sources();
+    // No list open: every event follows the normal path.
+    for button in ALL_BUTTONS {
+        for pressed in [true, false] {
+            assert!(!wm.handle_list_mouse_button(button, pressed, Some(egui::pos2(1500.0, 500.0))));
+        }
+    }
+    // An unknown pointer position never closes anything.
+    wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+    draw_list(&mut wm);
+    for button in ALL_BUTTONS {
+        assert!(!wm.handle_list_mouse_button(button, true, None));
+    }
+    assert!(wm.list_menu.is_open());
+    // A closed list leaves no panel rect: a stale rect never closes a press.
+    wm.close_list();
+    assert!(wm.list_menu.panel_rect().is_none());
+    for button in ALL_BUTTONS {
+        assert!(!wm.handle_list_mouse_button(button, true, Some(egui::pos2(1500.0, 500.0))));
+    }
+}
+
+#[test]
+fn a_stale_swallow_does_not_eat_a_later_press_release() {
+    let (mut wm, _sink) = wm_list_open_drawn();
+    let outside = point_outside(wm.list_menu.panel_rect().unwrap());
+    // The dismissing press is used up; its release never arrives (focus
+    // lost, the window gone for good).
+    assert!(wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(outside)));
+    // A later press of the same button drops the stale swallow ...
+    wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+    draw_list(&mut wm);
+    let inside = egui::pos2(wm.list_menu.panel_rect().unwrap().center().x, 100.0);
+    assert!(!wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(inside)));
+    // ... and its release goes through, not into the stale swallow.
+    assert!(!wm.handle_list_mouse_button(egui::PointerButton::Primary, false, Some(inside)));
+    assert!(!wm.dismiss_pending[egui::PointerButton::Primary as usize]);
+    assert!(wm.list_menu.is_open());
+}
+
+#[test]
+fn focus_loss_between_press_and_release_leaves_no_button_held() {
+    let (mut wm, _sink) = wm_list_open_drawn();
+    let outside = point_outside(wm.list_menu.panel_rect().unwrap());
+    // Focus loss mid-click ends every held state, the swallow flag aside:
+    // the used-up press's release is still swallowed when it arrives.
+    wm.hold_gesture.on_mouse_button(
+        winit::event::MouseButton::Right,
+        true,
+        None,
+        true,
+        Instant::now(),
+    );
+    assert!(wm.hold_gesture.right_button_down(), "the setup holds a button");
+    assert!(wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(outside)));
+    wm.set_focused(false);
+    assert!(!wm.hold_gesture.right_button_down(), "no button held");
+    assert!(wm.handle_list_mouse_button(egui::PointerButton::Primary, false, Some(outside)));
+    assert!(!wm.dismiss_pending[egui::PointerButton::Primary as usize]);
 }

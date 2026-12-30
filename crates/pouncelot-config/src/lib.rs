@@ -283,6 +283,12 @@ pub struct ConfigDevice {
     /// their settings. Default: true; omitted from serialized YAML when true.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
+    /// Take control automatically when the user picks this source (T12b).
+    /// Off by default; skipped while off so older versions — which refuse
+    /// unknown fields — never see it. Only the setting lives here; the
+    /// behaviour is added by a later task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_control: bool,
     /// V4L2 stable device path from /dev/v4l/by-id/ (empty for gamestream devices).
     #[serde(default)]
     pub by_id: String,
@@ -365,6 +371,7 @@ impl ConfigDevice {
             name: name.to_string(),
             id: None,
             enabled: true,
+            auto_control: false,
             by_id: by_id.to_string(),
             video_node: None,
             yuv_color_range: YuvColorRange::default(),
@@ -3610,5 +3617,32 @@ kvm:
         assert_eq!(config.input.fullscreen_key_taken_by(), Some("input.feed_menu_key"));
         config.input.fullscreen_key = "G".to_string();
         assert_eq!(config.validate_all()[0].path, "input.fullscreen_key");
+    }
+
+    // T12b task A: the per-source "take control automatically" flag.
+    #[test]
+    fn auto_control_defaults_to_false_and_is_skipped_when_false() {
+        let dev = ConfigDevice::with_defaults("PC", "/dev/v4l/by-id/a");
+        assert!(!dev.auto_control);
+        let yaml = serde_yaml_ng::to_string(&dev).unwrap();
+        assert!(!yaml.contains("auto_control"), "{yaml}");
+    }
+
+    #[test]
+    fn auto_control_absent_from_yaml_reads_as_false() {
+        let dev: ConfigDevice =
+            serde_yaml_ng::from_str("name: PC\nby_id: /dev/v4l/by-id/a\n").unwrap();
+        assert!(!dev.auto_control);
+    }
+
+    #[test]
+    fn auto_control_true_round_trips() {
+        let mut dev = ConfigDevice::with_defaults("PC", "/dev/v4l/by-id/a");
+        dev.auto_control = true;
+        let yaml = serde_yaml_ng::to_string(&dev).unwrap();
+        assert!(yaml.contains("auto_control: true"), "{yaml}");
+        let back: ConfigDevice = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert!(back.auto_control);
+        assert_eq!(back, dev);
     }
 }

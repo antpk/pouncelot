@@ -12,7 +12,7 @@ Pouncelot — say "pounce a lot" — shows your other computers in one window an
 | GameStream (streaming from a PC that runs Sunshine) | yes | yes, sound not tested | yes |
 | SPICE virtual machines | yes | not tested | yes |
 | Incus virtual machines | yes | yes | yes |
-| Windows machines over Remote Desktop (RDP) | yes (sound not tried on a real machine yet) | not tested | not tested |
+| Windows machines over Remote Desktop (RDP) | yes | not tested | not tested |
 | Capture cards and webcams | yes | no | no |
 
 A computer on a capture card is controlled through a CH9329 USB keyboard and mouse adapter (alpha, Linux only). Pouncelot only sends input and leaves the adapter's own settings alone.
@@ -88,13 +88,16 @@ While control (KVM) is active, keys go to the remote machine instead of Pouncelo
 | Hold `Right Ctrl` (default) | Start/stop controlling the active source (`input.kvm_gesture`: `hold_right_ctrl`, `hold_mouse_buttons`, or `triple_right_ctrl`). Hold time is `input.kvm_hold_seconds` (default `1.0` s). |
 | Hold `Esc` or `Q`, then let go | Quit after the countdown (`input.kvm_hold_seconds`). A tap only shows the hint — or leaves full screen (`Esc`). |
 | `F` | Toggle full screen (`input.fullscreen_key`). Double-clicking an empty part of the top bar also toggles it. |
-| `F2` | Toggle the feeds list (also lets you open a source in a new window). |
+| `F2` | Toggle the feeds list (also lets you open a source in a new window). A click outside the list closes it. |
+| `C` in the feeds list | Take control by itself when you pick the selected source (on or off). |
 | `F3` | Toggle the apps list (GameStream feeds only). |
 | `F12` | Toggle the settings panel. |
 | `1`–`9` | Switch to that source. Which key does what can be changed in `input.numeric_keys`. |
 | `Tab` / `Shift+Tab` | Next / previous feed. |
 | `Ctrl+S` | Save a screenshot as `pouncelot-screenshot-<timestamp>.png`. |
 | `Ctrl+C` | Quit immediately (when the window has focus and control is off). |
+
+**Take control on a pick:** mark a source with the keyboard-and-mouse button in the feeds list, with `C`, or with **Take control when I pick this source** in its settings. Picking it then starts control as soon as its picture is there. [Details](docs/configuration.md#taking-control-on-a-pick).
 
 **Top bar buttons:** active feed name (`F2`), **Apps** (`F3`, GameStream only), **Settings** (`F12`), **Control** (with gesture hint; only on controllable sources), **Full screen** (`F`), and **Quit**.
 

@@ -74,6 +74,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T11 | `feat/rdp-sound` | 5.8, 5.9, RDP part of 5.10 | The owner hears a Windows machine |
 | T11b | `fix/rdp-sound-rdpdr` | 5.12 | The owner hears a Windows machine |
 | T12 | `feat/windows-system-keys` | 6.2, 6.5 | Alt+Tab reaches the source and no key ever stays stuck; a lost connection gives the pointer back at once and ends control after the waiting time |
+| T12b | `feat/auto-control` | 6.6 to 6.8 | A source that is marked in the list takes control by itself when the user picks it, and never otherwise; the countdown gives way to "Connecting…"; a click outside closes a list |
 | T12c | `fix/sound-output-reopen` | 5.13 | The sound comes back by itself when the sound output was gone, for example after connecting over RDP |
 | T12d | `feat/right-ctrl-alone` | 6.9 | Holding Right Ctrl takes or leaves control only if no other key was already down. Starts after T12b is merged |
 | T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection. **Done; tried by the owner on 2026-12-29** (6.3) |
@@ -139,7 +140,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - `audio_enabled: false` on the source: silent, and no playback channel.
     - A VM without a sound device works as before.
     - In a native Linux build with a guest agent, check that the desktop shows no microphone in use when the VM connects.
-  - A real Windows machine over RDP (5.8, 5.9, 5.10, 5.12). Tried on 2026-12-29 with T11: the picture works, no sound. T11b announces the missing channel; not tried yet:
+  - A real Windows machine over RDP (5.8, 5.9, 5.10, 5.12). Tried on 2026-12-29 with T11: the picture works, no sound. T11b announces the missing channel. **On 2026-12-29 the owner heard sound from a real Windows 11 machine, and login works.** The checks below are still open.
     - It has sound at all. If it stays silent, start with `RUST_LOG=info` (Linux) or look in `pouncelot.log` (Windows, Mac) for the lines that begin with "RDP sound" and "RDP device channel": they say how far it got.
     - The first connection works with sound on. If the login breaks off only with sound on, switch `audio_enabled` off and report it.
     - A tone of known pitch, for example 440 Hz: right pitch, left and right the right way round, heard once.
@@ -150,6 +151,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - Cut the connection and let it come back: the sound returns without old sound.
     - Change the screen resolution on the machine while sound plays: the session stays and the sound goes on.
     - Stop the sound and start it again after a minute; change the machine's default sound format while it plays.
+  - Watch for, not explained (owner, 2026-12-30, Windows 11 VM, T12c): on the first start of a new build there was no sound on the VM's console, and none after connecting over RDP. After a restart it worked, and so did the same steps again. That run's log was replaced by the restart. Shortly before, an older copy had overloaded the VM (T12e); whether that was the cause is not known. If it happens again, copy `pouncelot.log` before restarting. The same goes for Incus on Windows (1.7).
   - A card whose sound appears later than its picture gets its sound within a few seconds. A card whose sound is never found stays silent, and the log says so once.
   - System keys on a real Windows computer (6.2, T12 tested it only as plain code on Linux). During control:
     - Alt+Tab, held and tapped several times, switches windows on the source and never here; Alt is not left down on either side.
@@ -169,6 +171,7 @@ Not saved on: the thread's own agent still checks Qwen's diffs and every importa
     - On a Mac: check where the pointer goes during control (it is hidden but not held in the window).
 - 1.7 Incus on Windows (6.3). T13 and the owner (2026-12-29) tried it only in a Windows 11 VM:
   - A real Windows computer, and Windows 10: picture, pointer, keys, sound, ending the source, closing Pouncelot. Windows Firewall asks nothing.
+  - No sound from the first start on: seen once in a Windows 11 VM, not explained (1.6).
   - A program of another Windows user cannot get into the connection. T13 tried it only with a program of the same user, which can do more.
   - A computer with a security program that looks into connections: the VM opens, or the message "Windows gave no private connection inside this computer" comes, and nothing hangs.
 
@@ -249,15 +252,15 @@ Left alone: Ubuntu 22.04 as base image (keeps the AppImage running on older syst
 - 5.5 Convert mono and other rates to 48 kHz stereo; also used when a device cannot play 48 kHz. 180 lines. **Done 2026-12-29.**
 - 5.6 SPICE: collect the sound. Turn it on, keep the playback channel, connect the data signal by hand (the Rust library leaves it out). 200 lines. Check that spice-gtk does not also play it itself. **Done 2026-12-29.** spice-gtk could also open the microphone by itself (found by reading, not reproduced); that is blocked now.
 - 5.7 SPICE and Incus: connect it to the player. 80 lines. **Done 2026-12-29.** Tried on a real VM on 2026-12-29: the owner hears a Windows VM through SPICE/Incus. The detailed checks in 1.6 are still open.
-- 5.8 RDP: add `ironrdp-rdpsnd` 0.12, whose requirements match our pinned versions, uncompressed sound only. 200 lines. **Done 2026-12-29.**
-- 5.9 RDP: connect it to the player; silence on switch and reconnect. 100 lines. **Done 2026-12-29.** Not tried on a real Windows machine yet (1.6).
+- 5.8 RDP: add `ironrdp-rdpsnd` 0.12, whose requirements match our pinned versions, uncompressed sound only. 200 lines. **Done 2026-12-29.** Heard on a real Windows 11 machine on 2026-12-29 (login works too).
+- 5.9 RDP: connect it to the player; silence on switch and reconnect. 100 lines. **Done 2026-12-29.** Heard on a real Windows 11 machine on 2026-12-29; the checks in 1.6 are still open.
 - 5.10 One hour of sound from each kind: does the delay grow, does it click? Only then decide whether clock correction is needed.
   - SPICE, in made-up time (`sound_feed.rs` tests): a source whose clock is fast makes the delay grow until the ring is full (about 190 to 200 ms) and then loses the excess; a slow one keeps no delay and leaves short gaps. At 0.01 % difference that is 360 ms of drift per hour. Open until a real VM was listened to (1.6).
   - RDP: the same ring, and nothing differs. Pouncelot confirms every block at once, so Windows is never slowed down. Open until a real machine was listened to (1.6).
 - 5.11 A capture card that was missing when Pouncelot started, or whose sound was, gets its sound when it is plugged in, without a restart. Built in T9 before 5.1 (`plan-t9-sound-player.md`). **Done 2026-12-29.**
   - Decided by the owner on 2026-12-28: Pouncelot never opens the computer's default input for a card, because that can be a microphone. When a card's sound is not found, it stays silent, and one line in the log names the card and says how to set its sound by hand. Names set by hand (`audio_input_device`) that work today keep working. Someone who got a card's sound through the default input has to set the device once.
-- 5.12 RDP sound was silent on a real Windows 11 machine (owner, 2026-12-29; the picture works). Windows sends no sound unless the device redirection channel `rdpdr` is announced as well ([MS-RDPEA] Appendix A, note 1). The owner decided on 2026-12-29 to announce it with nothing shared: no drives, printers, ports, smart cards or clipboard, every device request is refused, and a test keeps it so. Only with sound on. A few log lines say how far the sound got. Built in T11b (`plan-t11b-rdp-sound-rdpdr.md`). **Done 2026-12-29**; not tried on a real Windows machine yet (1.6).
-- 5.13 The sound stays off after the system took the sound output away, until Pouncelot is restarted (owner, 2026-12-29: after connecting to the Windows VM over RDP again). The player opens its output again by itself, on all three systems. Plan: `plan-t12c-sound-output-reopen.md`. **Done 2026-12-30**; not tried on a real computer yet. Owner check: start Pouncelot in the Windows VM, connect over RDP; the sound comes by itself within a few seconds.
+- 5.12 RDP sound was silent on a real Windows 11 machine (owner, 2026-12-29; the picture works). Windows sends no sound unless the device redirection channel `rdpdr` is announced as well ([MS-RDPEA] Appendix A, note 1). The owner decided on 2026-12-29 to announce it with nothing shared: no drives, printers, ports, smart cards or clipboard, every device request is refused, and a test keeps it so. Only with sound on. A few log lines say how far the sound got. Built in T11b (`plan-t11b-rdp-sound-rdpdr.md`). **Done 2026-12-29**; heard on a real Windows 11 machine on 2026-12-29 (login works too).
+- 5.13 The sound stays off after the system took the sound output away, until Pouncelot is restarted (owner, 2026-12-29: after connecting to the Windows VM over RDP again). The player opens its output again by itself, on all three systems. Plan: `plan-t12c-sound-output-reopen.md`. **Done 2026-12-30**; tried by the owner the same day in a Windows 11 VM: with Pouncelot running, the sound came back by itself in both directions between the VM's own console and RDP (after 9 s going to the console, 1 s going to RDP). Once, on the first start of the new build, there was no sound at all, and that is not explained (1.6).
 
 Not now: VNC sound (neither `vnc-rs` nor basic VNC carries it), microphones, surround sound.
 
@@ -276,6 +279,9 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
   - Four smaller findings of T5c, each checked first and fixed only if real: control can start behind an open feeds or apps list; the settings take control again of a source whose address changed under the same name; the pointer shows over the picture at a screen edge while controlling (Linux, macOS); after losing and regaining focus the pointer may be free while control is on.
   - Two facts from the review of T5c (4.13, `review-t3-t4-t5c.md`): on macOS the pointer is hidden but never held in the window, because winit 0.30 does not support `Confined` there, only `Locked`, and `capture_pointer` ignores the error; and the pointer can be captured while the window does not have the focus (`feed N` or a changed settings file that lands on a controlled source, closing the settings).
   - **Done 2026-12-29** (`plan-t12-system-keys.md`). The default is 5 seconds, 0 means control does not come back. All findings but one are fixed; the macOS pointer stays as it is, because `Locked` stops the pointer position from changing, which our absolute positions need. Not tried on a real computer yet (1.6).
+- 6.6 Take control automatically when the user picks a source (owner, 2026-12-29: "i'd like to indicate that it should auto connect the controls"). A button per source in the sources list, next to "open in new window", with a shortcut key and the same switch in the source's settings; off by default and remembered. Control starts once the picture is there and the source accepts input. Only a choice by the user starts it: never a start of Pouncelot, never a source that comes back. Watch-only sources have no button. Plan: `plan-t12b-auto-control.md`.
+- 6.7 "Connecting…" after the countdown (owner, 2026-12-29: "when the countdown hits 1s, it actually tries to connect but that message is there for more than 2-3 seconds"). Each new attempt shows that it is connecting, for network sources and capture cards; a clear message such as a wrong password stays.
+- 6.8 A click outside closes the list (owner, 2026-12-29). That click does nothing else; the bar's buttons work at once; the settings page and questions stay as they are.
 - 6.9 Holding Right Ctrl alone (owner, 2026-12-29). Only after T12b is merged.
   - Holding Right Ctrl takes or leaves control only if no other key was already down.
   - If a full hold was blocked for that reason, Pouncelot forgets the other keys when Right Ctrl is let go. So the second try works, and a missed key release cannot lock anyone in.
