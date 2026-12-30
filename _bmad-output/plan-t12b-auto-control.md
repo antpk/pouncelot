@@ -93,7 +93,7 @@ Each task: failing test first, then code.
 - [x] H. `source_editor.rs`, snapshot tests -- switch "Take control when I pick this source".
 - [x] I. `README.md`, `docs/configuration.md`.
 - [x] J. `capture_loop.rs` and drivers -- item 6.7, own commit.
-- [ ] K. `feed_menu.rs`, `window.rs` -- item 6.8, own commit.
+- [x] K. `feed_menu.rs`, `window.rs` -- item 6.8, own commit.
 
 **Acceptance Criteria:**
 - WHEN the user picks a marked, controllable source, the system shall turn control on only after a live picture of that source arrived and it accepts input, within 15 s.
