@@ -24,6 +24,7 @@ The files are not signed, so Windows and macOS warn the first time. [How to open
 - **Link and Emma are in the app.** Link keeps you company while it connects or waits, Emma when something went wrong: a big cat in the middle while there is no picture, a small one in the corner over the last picture. Pages that ask you for something have no cat.
 - **Sound from SPICE and Incus virtual machines.**
 - **Incus virtual machines on Windows.**
+- **The welcome screen offers Incus virtual machines**, so a new install can start with one.
 - **Take control when you pick a source.** Switch it on per source in the list (`F2`), with `C`, or in the source's settings.
 - **A lost connection gives your pointer back at once.** If the source returns within 5 seconds, control goes on. You can change the time.
 - **Windows keys and Alt+Tab go to the source** while you control it (on Windows).
@@ -44,13 +45,11 @@ The files are not signed, so Windows and macOS warn the first time. [How to open
 
 ## Good to know
 
-- **Not tried on a real Apple-processor Mac.** GitHub builds that version and runs its tests; an Intel Mac was tried by hand, without RDP.
-- **Windows:** VNC and GameStream pictures were tried on a real computer, Incus only in a Windows 11 virtual machine. SPICE and GameStream sound were not tried on a real Windows computer, and Pouncelot on Windows was not tried with an RDP source.
-- **The Windows keys and a lost connection** were not tried on a real computer. Neither was the new Right Ctrl rule or taking control on a pick.
-- **The memory fix** was measured in a Windows 11 virtual machine, not on a real computer.
-- **Sound** from virtual machines and over RDP was heard by a person, but the detailed checks (pitch, left and right, lip sync, an hour of play) are still open.
-- **Capture cards** work only on Linux. Losing a card and getting it back was tested with a scripted card, not by pulling a real one.
-- **Capture card sound:** Pouncelot no longer uses the computer's default input, which can be a microphone. If your card is silent now, set `audio_input_device` once.
+- **Not tried by a person on a real computer:** the Link and Emma messages, the Incus list on the welcome screen, what happens on a lost connection, the Windows keys, the new Right Ctrl rule, and taking control when you pick a source.
+- **Apple processors:** GitHub builds that version and runs its tests, but it was not tried on a real Mac. An Intel Mac was tried by hand, without RDP.
+- **Windows:** VNC and GameStream pictures were tried on a real computer. Incus and the memory fix were tried only in a Windows 11 virtual machine. SPICE, GameStream sound and RDP sources were not tried with Pouncelot on a real Windows computer.
+- **Sound** from virtual machines and over RDP was heard by a person, but detailed checks (pitch, left and right, lip sync, an hour of play) are still open.
+- **Capture cards** work only on Linux. Losing one and getting it back was tested with a scripted card, not by pulling a real one. Pouncelot no longer uses the computer's default input, which can be a microphone: if your card is silent now, set `audio_input_device` once.
 - **RDP** needs Remote Desktop switched on, which Windows Home editions do not have. While you are connected, that machine's screen is locked, and with sound on its speakers stay quiet.
 - **SPICE and RDP:** connect only to machines you trust.
 
