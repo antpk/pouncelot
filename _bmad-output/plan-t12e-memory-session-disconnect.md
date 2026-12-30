@@ -3,16 +3,17 @@ title: 'T12e: memory, handles and processor after a Windows session disconnect'
 type: bugfix
 ticket: ''
 created: '2026-12-30'
-status: in-progress
+status: built
 baseline_revision: '6ee7099'
 route: full
 route_source: auto
 risk: 'medium'
-review: ''
-review_source: ''
+review: none
+review_source: pinned
 lenses_ran: []
 review_loop_iteration: 0
 context: []
+followup_review_recommended: false
 ---
 
 <frozen-after-approval reason="human-owned intent — do not modify unless human renegotiates">
@@ -66,7 +67,7 @@ This fits C1 and C7 better than C2, C3 and C5. It does not prove them. In the wg
 
 **Source off not noticed (c):** after the source went off, no SPICE session was created (no spice_glib lines after 09:18:32), so the Incus opener was waiting for the VM to run. It waits without any log line and shows the status in the window (`incus_wait.rs`, `spice_feed.rs` `on_idle`). Requests have a 10 s limit. Same code on Linux. Not shown: what the window showed; ask in the next run.
 
-**Continuous drawing (b):** `render()` gives egui a `PointerMoved` on every draw once the pointer was ever over the window. Input events make egui ask for another draw at once, so it never stops. To be proven by the new test.
+**Continuous drawing (b):** `render()` gives egui a `PointerMoved` on every draw once the pointer was ever over the window. Input events make egui ask for another draw at once, so it never stops. **Proven 2026-12-30** by `the_same_pointer_moved_every_pass_never_stops_repainting`: with the same `PointerMoved` on every pass, egui's `repaint_delay` stays `Duration::ZERO`.
 
 **Wanted by the owner:** closing works at once; coming back leaves no old drawing work.
 
@@ -81,8 +82,8 @@ This fits C1 and C7 better than C2, C3 and C5. It does not prove them. In the wg
 Approved by the hub thread, which gave the order; each is its own commit.
 
 - [x] (a) new `crates/windowing/src/render/in_flight.rs`, `renderer.rs`, `window.rs` -- count submitted and finished; with 2 unfinished, `render()` returns before the upload, leaving `frame_dirty` and `new_frame_pending` set; poll the device without blocking first
-- [ ] (b) `window.rs` -- give egui the pointer position only when it changed (and again to a new egui context)
-- [ ] (c) `incus_feed.rs` -- one log line each time the waiting status changes
+- [x] (b) `window.rs` -- give egui the pointer position only when it changed (and again to a new egui context)
+- [x] (c) `incus_feed.rs` -- one log line each time the waiting status changes
 
 **Acceptance Criteria:**
 - While 2 submitted pictures are unfinished, the window shall not upload or submit another one, and shall not block.
@@ -119,6 +120,50 @@ Decisions and checks:
 - No new dependencies; no `cargo fmt` run.
 
 Verification run: `make native-check` clean (only the pre-existing `Rejected` dead-code warning in `cli_interface`); `cargo test -p windowing -- --test-threads=1` with `DISPLAY=:99` — 1010 lib + 7 + 4 + 7 + 23 + 3 + 1 tests, all passing, including the four new `in_flight` tests and both overlay render snapshot suites; `make check-windows` and `make check-macos` both finish clean. The in-VM disconnect measurement (source off, RDP closed, close by hand) is still outstanding — it needs the Windows VM.
+
+**Tasks (b) and (c) implemented 2026-12-30** (branch `fix/memory-session-disconnect`, on top of task (a)'s commit `252008d`; not committed, per the dispatch order).
+
+Files touched:
+
+- `crates/windowing/src/window/pointer_forward.rs` (new, 195 lines) — `PointerForward`: remembers the pointer position (points) last given to the current egui context and pushes `Event::PointerMoved` only when it changed (`forward`), forgets it when a queued `PointerMoved`/`PointerButton` moved egui's pointer elsewhere (`note_queued`) or the egui context is new (`reset`). Five tests in the same file, no window needed.
+- `crates/windowing/src/window/window.rs` (+24/−4) — field `pointer_forward` on `WindowAppHandler`, initialised in `new()`; `reset()` where `egui_ctx` is made anew (surface-format change); `render()` forwards through `forward()` instead of pushing every draw, and calls `note_queued()` before appending `pending_egui_events`; module declared `#[path = "pointer_forward.rs"] pub(crate) mod pointer_forward;`.
+- `crates/cli_interface/src/feeds/incus_feed.rs` (+22/−1) — `Opener::run` keeps `last_wait_status` and emits one `log::info!("incus {vm}: waiting, {words}")` when the waiting status is first set and each time it changes, not on every retry; new `wait_words()` maps the four wait statuses (`VmStopped`, `VmPaused`, `ConsoleInUse`, `Connecting`) to plain words, anything else to "waiting". No password or address in the line; no new test (the existing opener tests cover the wait path).
+
+Decisions and checks:
+
+- **The bug, proved:** egui 0.38 `InputState::wants_repaint_after` returns `Some(ZERO)` whenever `!events.is_empty()`, so any event — even a `PointerMoved` to the position egui already holds — makes `repaint_delay` zero and `about_to_wait` obey it. Test `the_same_pointer_moved_every_pass_never_stops_repainting` shows five passes with the same position all ending at `Duration::ZERO`.
+- **The fix, proved:** with the gate, the first pass sends the position (`repaint_delay` zero), the passes after send nothing, and from the second empty pass on `repaint_delay` is idle (≥ 5 s, the threshold `render()` already reads as idle). One quirk measured: the FIRST empty pass still reports zero, because egui settles each immediate repaint request over two passes; the test allows exactly that one pass.
+- **A changed position is passed on**, even by 0.5 points (`a_changed_position_is_passed_on`) — hover and clicks follow the pointer; a scale-factor change alters the position in points, so it goes through too.
+- **Queued events checked:** `pending_egui_events` carries `Key`, `Text`, `PointerButton { pos }`, `PointerMoved(FAR_AWAY)` (from `release_egui_buttons`) and `MouseWheel`. Only the button and the far-away move change egui's pointer, so `note_queued` forgets the remembered position for exactly those; without it, egui would stay at `FAR_AWAY` after a cancelled release while the gate kept believing the real position. Keys, text and wheel do not reset. `last_mouse_pos` is never set back to `None`, so the gate cannot go stale that way.
+- **Nothing else relied on the per-draw event:** hover in lists and the settings panel reads egui's remembered pointer position; clicks arrive as `PointerButton` events with their own position; both overlay snapshot suites and all 1015 windowing lib tests pass unchanged.
+- No new dependencies; no `cargo fmt` run; the stray untracked `moonlight_sys/` folder at the repo root is a leftover from before the crates move (`crates/moonlight_sys` is the real one) and was left alone.
+
+Verification run for (b)+(c): `make native-check` clean (only the pre-existing `Rejected` warning); `CARGO_TARGET_DIR=target/host DISPLAY=:99 cargo test -p windowing -- --test-threads=1` — 1015 lib (1010 + 5 new) + 7 + 4 + 7 + 23 + 3 + 1, all passing; `cargo test -p cli_interface -- --test-threads=1` — 223 + 2 + 3, all passing; `make check-windows` and `make check-macos` clean. The in-VM disconnect measurement is still outstanding.
+
+## Auto Run Result
+
+Status: built
+
+Tasks (b) and (c) of T12e implemented on top of task (a) (commit `252008d`), left uncommitted per the dispatch order ("Commit nothing, stash nothing, push nothing").
+
+**Summary of implemented change:** (b) the window no longer feeds egui the same `PointerMoved` on every draw — a new `PointerForward` type forwards the pointer position only when it changed (in points), forgets it for a new egui context or when a queued button/far-away move took egui's pointer elsewhere; this stops the endless redraw loop proved in the measurement. (c) the Incus opener logs one `log::info!` line when it starts waiting and each time the waiting reason changes, naming the VM and the reason in plain words, nothing else.
+
+**Files changed:**
+
+- `crates/windowing/src/window/pointer_forward.rs` (new) — the change-only pointer gate, five tests.
+- `crates/windowing/src/window/window.rs` — gate wired into `render()`, reset on egui-context recreation.
+- `crates/cli_interface/src/feeds/incus_feed.rs` — one log line per waiting-status change in `Opener::run`, `wait_words()` helper.
+- `_bmad-output/plan-t12e-memory-session-disconnect.md` — this file.
+
+**Review:** none, no lenses launched (dispatch order).
+
+**Verification performed:** `make native-check` clean (pre-existing `Rejected` dead-code warning only); windowing tests single-threaded with `DISPLAY=:99`: 1015 lib + 7 + 4 + 7 + 23 + 3 + 1 all passing (includes the 5 new gate tests and both overlay snapshot suites); cli_interface tests single-threaded: 223 + 2 + 3 all passing; `make check-windows` and `make check-macos` clean. Diff since baseline `6ee7099` read in full (includes task (a)'s committed work).
+
+**Residual risks:**
+
+- The in-VM disconnect measurement (source off, RDP closed 2–3 min, connected again, close by hand) is still outstanding — it needs the Windows VM; it covers task (a) mainly, and (b) reduces the redraw load it measures.
+- After an immediate repaint request egui settles over two passes, so one extra draw can follow the last pointer move; that is egui's own logic, bounded, and the window's 5 s idle threshold absorbs it.
+- Tasks (b) and (c) are uncommitted; the plan asks for each task as its own commit, which the dispatch order left to the hub.
 
 ## Plan Change Log
 
