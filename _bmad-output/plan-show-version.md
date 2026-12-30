@@ -8,8 +8,9 @@ baseline_revision: '727f2a4a96fc216948ad72e4cfede78009de656b'
 route: oneshot
 route_source: pinned
 risk: low
-review: ''
-review_source: ''
+review: none
+review_source: pinned
+followup_review_recommended: false
 lenses_ran: []
 review_loop_iteration: 0
 context: []
@@ -50,3 +51,34 @@ Files touched: `crates/cli_interface/src/main.rs`, `crates/cli_interface/src/sta
 ## Plan Change Log
 
 ## Review Triage Log
+
+## Auto Run Result
+
+Status: built
+
+**Summary of implemented change.** The program version now appears in three places: the first log line (`Pouncelot <version> (<system>)`, plain ASCII, replacing the old long-dash line), `--version` / `-V` (prints `pouncelot <version>` and exits 0 before any config, device or window work), and the last row of the Advanced settings page (`Version` label, dimmed value, same look as the Config file row). The number comes only from `CARGO_PKG_VERSION` of `crates/cli_interface`; `window_start::create` hands it to `WindowManager::set_version`, which the settings panel holds, so it survives closing and reopening the panel.
+
+**Files changed.**
+
+- `crates/cli_interface/src/main.rs`: first log line names version and system, plain ASCII.
+- `crates/cli_interface/src/startup/cli_commands.rs`: `--version` / `-V` handling, help text row, `test_wants_version` (expected text built from `env!`, never a fixed number).
+- `crates/cli_interface/src/startup/windows_start.rs`: `--version` and `-V` added to `TERMINAL_ARGS` and its test, so the console shows the answer on Windows.
+- `crates/cli_interface/src/startup/window_start.rs`: calls `wm.set_version(env!("CARGO_PKG_VERSION"))`.
+- `crates/windowing/src/settings/settings_sections.rs`: `render_advanced` takes `version: Option<&str>`; the row is last in the grid; existing test updated with `None`.
+- `crates/windowing/src/settings/settings_panel.rs`: `version: String` field (empty = no row) with `set_version`; `no_text_in_the_settings_is_too_small` sets `9.9.9-test` on the Advanced page and checks it is painted.
+- `crates/windowing/src/settings/settings_snapshot_tests.rs`: new `advanced_version` test draws the page wide and narrow with `0.0.0-test`.
+- `crates/windowing/src/window/window.rs`: `set_version` forwards to the settings panel.
+- `docs/command-line.md`: one row for `-V`, `--version`.
+- `README.md`: one line at the `pouncelot.log` paragraph saying its first line names the version.
+- `_bmad-output/plan-show-version.md`: this plan.
+
+**Review:** none, no lenses launched.
+
+**Verification performed.**
+
+- Container test run: `podman run ... pouncelot-build-t8 bash -ec "xvfb-run -a -s '-screen 0 1024x768x24' cargo test --locked -p cli_interface -p windowing -- --test-threads=1"` — exit 0; every suite ok: windowing lib 1036 passed / 0 failed (12 ignored), cli_interface lib 224 passed / 0 failed, plus all integration and doc-test suites, 0 failures in total.
+- `make check-windows` — links everything for Windows, including the changed `windows_start.rs`.
+- Snapshot run with `OVERLAY_SNAPSHOT_DIR=/app/target/container/version-shots` and `cargo test --locked -p windowing --lib snapshot_tests -- --test-threads=1` — 8 passed / 0 failed; pictures `settings-advanced-version.png` (1920x1080) and `settings-advanced-version-narrow.png` (768x1024) show the Version row as the last grid row.
+- Diff read against `baseline_revision` 727f2a4: no Cargo.toml touched, no fixed version number in any test, log line and `--version` output plain ASCII.
+
+**Residual risks.** None known. The version row hides itself when no version is set, so the panel's default look is unchanged.
