@@ -968,7 +968,7 @@ fn render_pair_state(
     }
 }
 
-/// Resolution, fps, bitrate and codec.
+/// Resolution, fps, bitrate, codec and the sound switch.
 fn render_stream_settings(
     ui: &mut egui::Ui,
     s: f32,

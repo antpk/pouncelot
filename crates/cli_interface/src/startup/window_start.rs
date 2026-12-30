@@ -214,7 +214,11 @@ mod tests {
             let mut device = device_manager::ConfigDevice::with_defaults(name, "/dev/v4l/by-id/x");
             device.brightness_offset = Some(value);
             device.contrast = Some(1.0 + value);
-            device.yuv_color_range = device_manager::YuvColorRange::Limited;
+            device.yuv_color_range = if name == "Off" {
+                device_manager::YuvColorRange::Full
+            } else {
+                device_manager::YuvColorRange::Limited
+            };
             device.kvm = Some(pouncelot_config::KvmConfig {
                 toggle_window: f64::from(value) * 4.0,
                 ..Default::default()

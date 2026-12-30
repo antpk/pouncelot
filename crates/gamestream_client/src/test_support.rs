@@ -1,4 +1,5 @@
-//! Loopback HTTP and rustls servers for unit tests. Never contacts real hosts.
+//! Loopback HTTP and rustls servers for tests, also those of other crates
+//! (feature `test-support`). Never contacts real hosts.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

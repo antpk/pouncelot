@@ -526,8 +526,9 @@ impl NetworkFeed {
                 .map_err(|e| NetworkFeedError::Launch(format!("launch: {e}")))?
         };
 
+        let session_config = session_config(gs, app.id, sound);
         let mut session =
-            Session::start(&server_info, &gs.host, &session_url, &session_config(gs, app.id, sound), &rikey)
+            Session::start(&server_info, &gs.host, &session_url, &session_config, &rikey)
                 .map_err(|e| NetworkFeedError::SessionStart(e.to_string()))?;
 
         // R3-i: pump thread — log every event and forward it to the status
@@ -584,7 +585,7 @@ impl NetworkFeed {
             name: device_name.to_string(),
             apps,
             app,
-            sound,
+            sound: session_config.audio,
             identity,
             host: gs.host.clone(),
             port: gs.port,
@@ -730,7 +731,9 @@ mod tests {
             bitrate_kbps: 15000,
             ..Default::default()
         };
+        assert!(!session_config(&gs, 42, false).audio);
         let cfg = session_config(&gs, 42, true);
+        assert!(cfg.audio);
         assert_eq!(cfg.width, 2560);
         assert_eq!(cfg.height, 1440);
         assert_eq!(cfg.fps, 120);

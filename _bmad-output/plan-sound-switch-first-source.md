@@ -10,7 +10,7 @@ route_source: pinned
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 review_loop_iteration: 0
 context: ['{project-root}/AGENTS.md']
 ---
@@ -74,6 +74,33 @@ context: ['{project-root}/AGENTS.md']
 ## Plan Change Log
 
 ## Review Triage Log
+
+### Pass 1: Gemini Helium (four BMad lenses)
+
+Verdicts: high 0, medium 0, low 15, false 5, maybe-false 0.
+
+| # | Lens | Finding | Verdict | Route | Evidence |
+|---|---|---|---|---|---|
+| 1 | blind, gaps | Both test sources have the same colour range | low | patch | Now `Full` on the switched-off one |
+| 2 | blind, gaps | `SessionConfig::audio` never asserted | low | patch | Asserted for true and false |
+| 3 | blind, gaps | Tests read `NetworkFeed::sound`, which was stored apart from the session config | low | patch | Now taken from the config given to `Session::start` |
+| 4 | gaps | No test that `Session::start` passes the null pointer | low | reject | Needs a new seam or a real stream; the line is one `map_or` |
+| 5 | blind | No check for `None` between stop and reopen | low | reject | `stop` and `ended` take the feed, so `audio()` cannot give any |
+| 6 | blind | Test writes its config into the identity folder, uses port 1 | false | reject | Temporary folder and a refused loopback port; no bad outcome |
+| 7 | blind | No log line when sound is off | low | reject | SPICE and RDP log none either |
+| 8 | blind | Audio channel still made, stereo still asked for | false | reject | The plan keeps the request as it was; an unused channel costs nothing |
+| 9 | blind, edge | Checkbox shows on while `audio.per_device` or `audio.enabled` mutes | low | reject | Same as the capture card's box; hand-edited files or the global switch |
+| 10 | blind | No restart or host speaker hint beside the box | low | reject | The settings page already lists what needs a restart |
+| 11 | blind | Doc comment of `render_stream_settings` | low | patch | Updated |
+| 12 | blind | Checkbox test covers one path | low | reject | Both directions are clicked; more cases add little |
+| 13 | blind | `yuv_color_range` row lacks "switched on" | false | reject | Each source has its own range (`set_device_ranges`); it is not read from the first only |
+| 14 | blind | `audio_enabled` row does not repeat the override and rename rules | low | reject | The `audio` section states the override; the rename case is in deferred work |
+| 15 | blind | `rcgen` and `tempfile` listed twice | false | reject | The crate's own tests need them without the feature |
+| 16 | blind | `test_support` comment says unit tests only | low | patch | Updated |
+| 17 | edge | Sound tests would clash when run in parallel | low | reject | The project runs tests single-threaded |
+| 18 | intent | No test of a settings save with a muted GameStream source | low | reject | A save keeps the running sound value for every source kind; `audio_edits_restart` covers it |
+| 19 | intent | Tests do not watch picture or host | false | reject | Neither path is changed; a real host is out of reach here |
+| 20 | intent | `first_source` also takes the colour range | false | reject | It was read from the same first source before |
 
 ## Design Notes
 
