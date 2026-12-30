@@ -6884,3 +6884,200 @@ fn no_config_path_means_memory_only() {
     // Dropping the window manager must not hang or panic.
     drop(wm);
 }
+
+// ============================================================
+// Item 6.8: a click outside an open list closes it.
+// ============================================================
+
+/// Draw the open list headlessly (three passes, like an Area needs) so
+/// `panel_rect` holds the rect as drawn; presses are then classified
+/// against the real geometry.
+fn draw_list(wm: &mut WindowManager) {
+    let ctx = crate::egui_look::new_context();
+    let sections = wm.list_sections_cache.clone();
+    for n in 0..3u32 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1920.0, 1080.0),
+            )),
+            time: Some(n as f64 * 0.1),
+            ..Default::default()
+        };
+        let _ = crate::egui_look::run_frame(&ctx, raw, |ui| {
+            wm.list_menu.render(ui.ctx(), &sections);
+        });
+    }
+}
+
+/// A window with the feeds list open and drawn, and a bar rect standing in
+/// for the top bar: everything at y < 64 is the bar, the panel starts below
+/// it. Returns the window and the drawn panel rect.
+fn wm_list_open_drawn() -> (WindowManager, egui::Rect) {
+    let (mut wm, _sink) = wm_two_control_sources();
+    wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+    draw_list(&mut wm);
+    let panel = wm.list_menu.panel_rect().expect("the list drew a panel");
+    wm.bar_hits.bar = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::Vec2::new(1920.0, panel.min.y - 6.0),
+    ));
+    (wm, panel)
+}
+
+/// A point clearly outside the panel and off the bar: right of and below
+/// it, still inside the 1920x1080 screen.
+fn point_outside(panel: egui::Rect) -> egui::Pos2 {
+    egui::pos2(
+        (panel.max.x + 60.0).min(1900.0),
+        (panel.max.y + 30.0).min(1070.0),
+    )
+}
+
+const ALL_BUTTONS: [egui::PointerButton; 3] = [
+    egui::PointerButton::Primary,
+    egui::PointerButton::Secondary,
+    egui::PointerButton::Middle,
+];
+
+#[test]
+fn press_zone_classifies_bar_panel_and_outside() {
+    use super::{press_zone, PressZone};
+    let panel = Some(egui::Rect::from_min_size(egui::pos2(16.0, 70.0), egui::vec2(556.0, 900.0)));
+    let bar = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 64.0)));
+    assert_eq!(press_zone(egui::pos2(300.0, 30.0), panel, bar), PressZone::OnBar);
+    assert_eq!(press_zone(egui::pos2(300.0, 200.0), panel, bar), PressZone::InPanel);
+    assert_eq!(press_zone(egui::pos2(1500.0, 200.0), panel, bar), PressZone::Outside);
+    assert_eq!(press_zone(egui::pos2(300.0, 1000.0), panel, bar), PressZone::Outside);
+    // Boundaries: a point on the panel's edge is inside; one past it, out.
+    assert_eq!(press_zone(egui::pos2(16.0, 70.0), panel, bar), PressZone::InPanel);
+    assert_eq!(press_zone(egui::pos2(15.9, 70.0), panel, bar), PressZone::Outside);
+    assert_eq!(press_zone(egui::pos2(300.0, 64.0), panel, bar), PressZone::OnBar);
+    assert_eq!(press_zone(egui::pos2(300.0, 64.1), panel, bar), PressZone::Outside);
+    // No rects: nothing contains a point; the bar wins an overlap.
+    assert_eq!(press_zone(egui::pos2(300.0, 30.0), None, None), PressZone::Outside);
+    assert_eq!(press_zone(egui::pos2(300.0, 200.0), panel, None), PressZone::InPanel);
+    let overlap = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 200.0)));
+    assert_eq!(press_zone(egui::pos2(300.0, 100.0), panel, overlap), PressZone::OnBar);
+}
+
+#[test]
+fn a_press_outside_the_list_closes_it_for_every_button() {
+    for button in ALL_BUTTONS {
+        let (mut wm, _sink) = wm_list_open_drawn();
+        let outside = point_outside(wm.list_menu.panel_rect().unwrap());
+        // The press closes the list and is used up.
+        assert!(
+            wm.handle_list_mouse_button(button, true, Some(outside)),
+            "the press is used up"
+        );
+        assert!(!wm.list_menu.is_open(), "the list closed");
+        assert!(wm.dismiss_pending[button as usize], "the release owes a swallow");
+        // The release is swallowed even though the list is already closed,
+        // and wherever it lands.
+        assert!(wm.handle_list_mouse_button(button, false, Some(egui::pos2(5.0, 5.0))));
+        assert!(!wm.dismiss_pending[button as usize], "the swallow is spent");
+        // A later release follows the normal path.
+        assert!(!wm.handle_list_mouse_button(button, false, Some(outside)));
+    }
+}
+
+#[test]
+fn a_press_inside_the_panel_or_on_the_bar_keeps_the_list() {
+    for button in ALL_BUTTONS {
+        let (mut wm, _sink) = wm_list_open_drawn();
+        let panel = wm.list_menu.panel_rect().unwrap();
+        // Inside the panel where no row is (the title row): stays open and
+        // the event follows the normal path.
+        let inside = egui::pos2(panel.center().x, panel.min.y + 8.0);
+        assert!(!wm.handle_list_mouse_button(button, true, Some(inside)));
+        assert_eq!(wm.list_menu.open_kind(), Some(crate::feed_menu::ListKind::Feeds));
+        // On the top bar: its buttons act at once with the click; the
+        // dismissal keeps out of the way.
+        let on_bar = egui::pos2(panel.center().x, 30.0);
+        assert!(!wm.handle_list_mouse_button(button, true, Some(on_bar)));
+        assert_eq!(wm.list_menu.open_kind(), Some(crate::feed_menu::ListKind::Feeds));
+    }
+}
+
+#[test]
+fn a_drag_from_inside_to_outside_does_not_close_the_list() {
+    let (mut wm, _sink) = wm_list_open_drawn();
+    let panel = wm.list_menu.panel_rect().unwrap();
+    let inside = egui::pos2(panel.center().x, panel.center().y);
+    let outside = point_outside(panel);
+    // The press starts inside: normal path, the list stays open.
+    assert!(!wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(inside)));
+    assert!(wm.list_menu.is_open());
+    // The release ends outside: still open, and nothing is swallowed.
+    assert!(!wm.handle_list_mouse_button(egui::PointerButton::Primary, false, Some(outside)));
+    assert!(wm.list_menu.is_open());
+    assert!(!wm.dismiss_pending[egui::PointerButton::Primary as usize]);
+}
+
+#[test]
+fn closing_by_a_click_outside_is_no_pick() {
+    let (mut wm, _sink) = wm_list_open_drawn();
+    let outside = point_outside(wm.list_menu.panel_rect().unwrap());
+    let before = wm.active_feed();
+    assert!(wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(outside)));
+    assert!(!wm.list_menu.is_open());
+    assert_eq!(wm.active_feed(), before, "no source switched");
+    assert!(wm.auto_wish.is_none(), "the dismissal armed no wish");
+}
+
+#[test]
+fn with_no_list_open_the_dismissal_touches_nothing() {
+    let (mut wm, _sink) = wm_two_control_sources();
+    // No list open: every event follows the normal path.
+    for button in ALL_BUTTONS {
+        for pressed in [true, false] {
+            assert!(!wm.handle_list_mouse_button(button, pressed, Some(egui::pos2(1500.0, 500.0))));
+        }
+    }
+    // An unknown pointer position never closes anything.
+    wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+    draw_list(&mut wm);
+    for button in ALL_BUTTONS {
+        assert!(!wm.handle_list_mouse_button(button, true, None));
+    }
+    assert!(wm.list_menu.is_open());
+    // A closed list leaves no panel rect: a stale rect never closes a press.
+    wm.close_list();
+    assert!(wm.list_menu.panel_rect().is_none());
+    for button in ALL_BUTTONS {
+        assert!(!wm.handle_list_mouse_button(button, true, Some(egui::pos2(1500.0, 500.0))));
+    }
+}
+
+#[test]
+fn a_stale_swallow_does_not_eat_a_later_press_release() {
+    let (mut wm, _sink) = wm_list_open_drawn();
+    let outside = point_outside(wm.list_menu.panel_rect().unwrap());
+    // The dismissing press is used up; its release never arrives (focus
+    // lost, the window gone for good).
+    assert!(wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(outside)));
+    // A later press of the same button drops the stale swallow ...
+    wm.apply_list_action(crate::feed_menu::ListAction::Open(crate::feed_menu::ListKind::Feeds));
+    draw_list(&mut wm);
+    let inside = egui::pos2(wm.list_menu.panel_rect().unwrap().center().x, 100.0);
+    assert!(!wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(inside)));
+    // ... and its release goes through, not into the stale swallow.
+    assert!(!wm.handle_list_mouse_button(egui::PointerButton::Primary, false, Some(inside)));
+    assert!(!wm.dismiss_pending[egui::PointerButton::Primary as usize]);
+    assert!(wm.list_menu.is_open());
+}
+
+#[test]
+fn focus_loss_between_press_and_release_leaves_no_button_held() {
+    let (mut wm, _sink) = wm_list_open_drawn();
+    let outside = point_outside(wm.list_menu.panel_rect().unwrap());
+    // Focus loss mid-click ends every held state, the swallow flag aside:
+    // the used-up press's release is still swallowed when it arrives.
+    wm.set_focused(false);
+    assert!(wm.handle_list_mouse_button(egui::PointerButton::Primary, true, Some(outside)));
+    wm.set_focused(false);
+    assert!(!wm.hold_gesture.right_button_down(), "no button held");
+    assert!(wm.handle_list_mouse_button(egui::PointerButton::Primary, false, Some(outside)));
+    assert!(!wm.dismiss_pending[egui::PointerButton::Primary as usize]);
+}

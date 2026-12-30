@@ -273,6 +273,10 @@ pub struct WindowManager {
     /// configured from `input.kvm_gesture` and `input.kvm_hold_seconds`.
     /// Polled from the event loop's ~16 ms wake-up.
     hold_gesture: HoldGesture,
+    /// Item 6.8: a press outside an open list was used up to close it; its
+    /// release is swallowed instead of going anywhere. One flag per egui
+    /// mouse button, like [`Self::egui_buttons_down`].
+    dismiss_pending: [bool; 3],
     /// Whether the Pouncelot window currently has focus.
     /// The toggle gesture only fires when this is true.
     focused: bool,
@@ -502,6 +506,7 @@ impl WindowManager {
             kvm_target_unavailable: false,
             gesture_detector: CtrlGestureDetector::new(toggle_window),
             hold_gesture: HoldGesture::new(kvm_gesture, kvm_hold_seconds),
+            dismiss_pending: [false; 3],
             focused: false,
             shortcut_inhibit: ShortcutInhibit::default(),
             key_order: KeyOrder::default(),
@@ -1438,6 +1443,56 @@ impl WindowManager {
         self.claims_stop_tx = None;
         // Let the cursor auto-hide again after the usual timeout.
         self.last_edge_time = Some(Instant::now());
+    }
+
+    /// Item 6.8: what a mouse button event does to an open list. A press
+    /// outside the list's panel and off the top bar closes the list and is
+    /// used up; its release is swallowed too, wherever it lands, even though
+    /// the list is closed by then. A fresh press drops any stale swallow of
+    /// its own release. Presses on the bar or inside the panel, events with
+    /// no list open, and events with an unknown pointer position follow the
+    /// normal path. Returns true when the event was consumed and must reach
+    /// nowhere else. `pos` is in points.
+    fn handle_list_mouse_button(
+        &mut self,
+        button: egui::PointerButton,
+        pressed: bool,
+        pos: Option<egui::Pos2>,
+    ) -> bool {
+        let slot = button as usize;
+        if pressed {
+            // A fresh press: an older swallow of this button's release is
+            // lost for good; this press's release must not be eaten.
+            self.dismiss_pending[slot] = false;
+        } else if std::mem::take(&mut self.dismiss_pending[slot]) {
+            // The release of a press used up above: swallowed here.
+            return true;
+        } else {
+            // A release of no used-up press: the normal path, and a
+            // release never closes a list — only a press does.
+            return false;
+        }
+        if !self.list_menu.is_open() {
+            return false;
+        }
+        // Without a drawn panel there is nothing to hit-test against: the
+        // event follows the normal path.
+        let Some(panel) = self.list_menu.panel_rect() else {
+            return false;
+        };
+        // No CursorMoved yet: the pointer position is unknown, and guessing
+        // would close the list on a press that may be inside it.
+        let Some(pos) = pos else {
+            return false;
+        };
+        if press_zone(pos, Some(panel), self.bar_hits.bar) != PressZone::Outside {
+            return false;
+        }
+        self.close_list();
+        if pressed {
+            self.dismiss_pending[slot] = true;
+        }
+        true
     }
 
     /// Start (or restart) the claims worker for the open feeds list
@@ -4796,6 +4851,29 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                 if state.is_pressed() {
                     self.wm.cancel_auto_wish();
                 }
+                // Item 6.8: while a list is open, a press outside its panel
+                // and off the top bar closes the list, and the click is used
+                // up — press AND release reach nothing else. last_mouse_pos
+                // is physical pixels (winit CursorMoved); egui works in
+                // logical points, like the PointerMoved path in render().
+                let scale = self
+                    .wm
+                    .window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(1.0);
+                let mouse_pos =
+                    self.wm.last_mouse_pos.map(|(x, y)| egui::pos2(x / scale, y / scale));
+                if let Some(egui_button) = egui_button_for(*button) {
+                    if self.wm.handle_list_mouse_button(egui_button, state.is_pressed(), mouse_pos)
+                    {
+                        self.frame_dirty = true;
+                        if let Some(window) = &self.wm.window {
+                            window.request_redraw();
+                        }
+                        return;
+                    }
+                }
                 // Hold gesture (both mouse buttons): every button feeds the
                 // detector, before anything else claims the event. The event
                 // is NOT consumed — it still goes to KVM or egui below.
@@ -4842,34 +4920,17 @@ impl ApplicationHandler<WindowCommand> for WindowAppHandler {
                     return;
                 }
 
-                // last_mouse_pos is stored in physical pixels (winit
-                // CursorMoved); egui works in logical points. Convert like the
-                // PointerMoved path in render() does, or clicks land at the
-                // wrong spot on HiDPI displays.
-                let scale = self
-                    .wm
-                    .window
-                    .as_ref()
-                    .map(|w| w.scale_factor() as f32)
-                    .unwrap_or(1.0);
                 // No CursorMoved yet: the pointer position is unknown, and
                 // guessing (0,0) would hit the bar's feeds button.
-                let Some((px, py)) = self.wm.last_mouse_pos else {
+                let Some(pos) = mouse_pos else {
                     return;
                 };
-                let pos = (px / scale, py / scale);
-                self.wm.track_bar_press(*button == winit::event::MouseButton::Left, state.is_pressed(), pos.into());
-                let button_map = match button {
-                    winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
-                    winit::event::MouseButton::Right => Some(egui::PointerButton::Secondary),
-                    winit::event::MouseButton::Middle => Some(egui::PointerButton::Middle),
-                    _ => None,
-                };
-                if let Some(egui_button) = button_map {
+                self.wm.track_bar_press(*button == winit::event::MouseButton::Left, state.is_pressed(), pos);
+                if let Some(egui_button) = egui_button_for(*button) {
                     // Queue for the next run_ui: render() builds a fresh
                     // RawInput each frame, so pushing into egui_ctx.input_mut
                     // here was overwritten before egui ever saw the click.
-                    if !self.wm.push_egui_button(egui_button, state.is_pressed(), pos.into()) {
+                    if !self.wm.push_egui_button(egui_button, state.is_pressed(), pos) {
                         return;
                     }
                     self.frame_dirty = true;
@@ -5277,6 +5338,41 @@ fn window_title(configured: &str) -> &str {
         device_manager::app_paths::APP_NAME
     } else {
         configured
+    }
+}
+
+/// The egui button a winit mouse button maps to; `None` for the wheel
+/// buttons and anything else egui does not hear of.
+fn egui_button_for(button: winit::event::MouseButton) -> Option<egui::PointerButton> {
+    match button {
+        winit::event::MouseButton::Left => Some(egui::PointerButton::Primary),
+        winit::event::MouseButton::Right => Some(egui::PointerButton::Secondary),
+        winit::event::MouseButton::Middle => Some(egui::PointerButton::Middle),
+        _ => None,
+    }
+}
+
+/// Where a press lands while a list is open (item 6.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressZone {
+    /// On the top bar: its buttons act at once with the click.
+    OnBar,
+    /// Inside the open list's panel: the list stays as it is.
+    InPanel,
+    /// Outside both: the press closes the list and is used up.
+    Outside,
+}
+
+/// Classify a press point (points) against the open list's panel rect and
+/// the top bar. Plain values, so tests drive it without a window. The bar
+/// wins where the two overlap; a `None` rect never contains a point.
+fn press_zone(pos: egui::Pos2, panel: Option<egui::Rect>, bar: Option<egui::Rect>) -> PressZone {
+    if bar.is_some_and(|r| r.contains(pos)) {
+        PressZone::OnBar
+    } else if panel.is_some_and(|r| r.contains(pos)) {
+        PressZone::InPanel
+    } else {
+        PressZone::Outside
     }
 }
 

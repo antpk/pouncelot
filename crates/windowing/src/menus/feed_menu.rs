@@ -768,6 +768,10 @@ pub struct ListMenu {
     scroll_to_selected: bool,
     /// Right end of the bar's "Apps" button; `None`: the right end of the bar.
     apps_right: Option<f32>,
+    /// The panel's outer rect (points) as the last frame drew it; `None`
+    /// while the list is closed or not drawn yet. Item 6.8: a press outside
+    /// it closes the list.
+    panel_rect: Option<Rect>,
 }
 
 impl ListMenu {
@@ -791,6 +795,9 @@ impl ListMenu {
     /// Open `kind` (closing the other list), with the active row selected.
     pub fn open(&mut self, kind: ListKind, sections: &[ListSection]) {
         self.open = Some(kind);
+        // The new list has no panel drawn yet; a stale rect must not
+        // classify presses until the next frame.
+        self.panel_rect = None;
         self.selected = sections
             .iter()
             .flat_map(|s| s.rows.iter())
@@ -803,6 +810,13 @@ impl ListMenu {
         self.open = None;
         self.selected = 0;
         self.scroll_to_selected = false;
+        self.panel_rect = None;
+    }
+
+    /// The panel's outer rect (points) as the last frame drew it, or `None`
+    /// while the list is closed or not drawn yet (item 6.8).
+    pub fn panel_rect(&self) -> Option<Rect> {
+        self.panel_rect
     }
 
     /// Move the selection, wrapping at both ends.
@@ -824,7 +838,10 @@ impl ListMenu {
         // The list may have shrunk under the selection (new app list).
         self.selected = self.selected.min(row_count(sections).saturating_sub(1));
         let scroll = std::mem::take(&mut self.scroll_to_selected);
-        render_list(ctx, kind, sections, self.selected, scroll, self.apps_right)
+        let (clicked, panel_rect) =
+            render_list(ctx, kind, sections, self.selected, scroll, self.apps_right);
+        self.panel_rect = Some(panel_rect);
+        clicked
     }
 }
 
@@ -849,7 +866,8 @@ fn dot_color(dot: Availability) -> Color32 {
 /// Paint list `kind` as a drop-down under its button in the top bar: feeds on
 /// the left, apps ending at `apps_right`. Returns what the user clicked (display
 /// order, headers not counted): a row, or that row's "open in new window"
-/// button (ticket 11).
+/// button (ticket 11) — and the panel's outer rect (points), which item 6.8
+/// hit-tests presses against.
 pub fn render_list(
     ctx: &egui::Context,
     kind: ListKind,
@@ -857,7 +875,7 @@ pub fn render_list(
     selected: usize,
     scroll_to_selected: bool,
     apps_right: Option<f32>,
-) -> Option<ListClick> {
+) -> (Option<ListClick>, Rect) {
     let viewport = ctx.content_rect();
     let s = overlay::ui_scale(viewport);
     let margin = overlay::OVERLAY_MARGIN;
@@ -897,6 +915,25 @@ pub fn render_list(
             ("apps-list", egui::Align2::RIGHT_TOP, x)
         }
     };
+
+    // The panel's outer rect (item 6.8): the Area wraps its Frame exactly,
+    // and the Frame is its content plus the inner margin. The content is
+    // the title row, the scroll area (exactly `list_height`: its min and max
+    // scrolled height are the same) and the hint row, with the frame's item
+    // spacing between them.
+    let panel_w = width + 2.0 * pad;
+    let panel_h = 2.0 * pad
+        + title_h
+        + hint_h
+        + list_height
+        + if title_h > 0.0 { spacing } else { 0.0 }
+        + if hint_h > 0.0 { spacing } else { 0.0 };
+    let panel_min = match kind {
+        ListKind::Feeds => Pos2::new(x, top),
+        // RIGHT_TOP pivot: the panel ends at `x`.
+        ListKind::Apps => Pos2::new(x - panel_w, top),
+    };
+    let panel_rect = Rect::from_min_size(panel_min, Vec2::new(panel_w, panel_h));
 
     let mut clicked = None;
     egui::Area::new(egui::Id::unique(id))
@@ -1043,7 +1080,7 @@ pub fn render_list(
                     }
                 });
         });
-    clicked
+    (clicked, panel_rect)
 }
 
 /// The feeds panel's title row: "Round Table" with the plain word
@@ -1863,6 +1900,61 @@ mod tests {
         menu.open(ListKind::Apps, &sections);
         let third_row = Pos2::new(1920.0 - 120.0, 70.0 + 8.0 + 2.0 * 50.0 + 24.0);
         assert_eq!(click_at(&mut menu, &sections, third_row), Some(ListClick::Row(2)));
+    }
+
+    /// Draws `menu` headlessly (three passes, like [`click_at`]) and returns
+    /// the panel rect it ended with.
+    fn drawn_panel(menu: &mut ListMenu, sections: &[ListSection]) -> Rect {
+        let ctx = crate::egui_look::new_context();
+        for n in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0))),
+                time: Some(n as f64 * 0.1),
+                ..Default::default()
+            };
+            let _ = crate::egui_look::run_frame(&ctx, raw, |ui| {
+                menu.render(ui.ctx(), sections);
+            });
+        }
+        menu.panel_rect().expect("the list drew a panel")
+    }
+
+    // Item 6.8: the drawn panel rect covers the rows and stops at the
+    // panel's edges, so a press hit-test against it agrees with what is
+    // painted.
+    #[test]
+    fn the_drawn_panel_rect_covers_the_rows_and_stops_at_its_edges() {
+        let sections = feed_sections(&[card("A"), card("B")], &[], &[], 0, None);
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Feeds, &sections);
+        let panel = drawn_panel(&mut menu, &sections);
+        // The feeds panel starts under the bar at the left margin (12):
+        // top 70, 540 points of content plus 8 points of padding each side.
+        assert_eq!(panel.min, Pos2::new(12.0, 70.0));
+        assert_eq!(panel.max.x, 12.0 + 8.0 + 540.0 + 8.0);
+        // The panel reaches the bottom margin but not past it.
+        assert!(panel.max.y <= 1080.0);
+        // Row 1's centre (the click point of click_on_a_feed_row_reports_that_row)
+        // and the title row are inside; points past the edges are outside.
+        assert!(panel.contains(Pos2::new(120.0, 226.0)));
+        assert!(panel.contains(Pos2::new(120.0, 78.0)), "the title row is inside");
+        assert!(!panel.contains(Pos2::new(11.0, 200.0)), "left of the panel");
+        assert!(!panel.contains(Pos2::new(panel.max.x + 1.0, 200.0)), "right of the panel");
+        assert!(!panel.contains(Pos2::new(120.0, panel.max.y + 1.0)), "below the panel");
+
+        // The apps list ends at its button: the rect stops at `apps_right`.
+        let apps = app_sections(&apps(&["Steam"], ""));
+        let mut menu = ListMenu::default();
+        menu.open(ListKind::Apps, &apps);
+        menu.set_apps_right(Some(1400.0));
+        let panel = drawn_panel(&mut menu, &apps);
+        assert_eq!(panel.max.x, 1400.0);
+        assert!(panel.contains(Pos2::new(1400.0 - 120.0, 70.0 + 8.0 + 24.0)));
+        assert!(!panel.contains(Pos2::new(1400.0 + 1.0, 100.0)));
+
+        // Closing the list clears the rect; a stale rect never hit-tests.
+        menu.close();
+        assert!(menu.panel_rect().is_none());
     }
 
     /// Runs `render_list` headlessly and returns every drawn text, joined.
