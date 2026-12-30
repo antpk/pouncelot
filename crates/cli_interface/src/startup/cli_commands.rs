@@ -187,35 +187,50 @@ pub(crate) fn picked_flag(args: &[String]) -> bool {
     args.iter().any(|a| a == "--picked")
 }
 
+/// The text `--help` prints. `config_path` is this system's default settings
+/// file, from [`app_paths`].
+fn help_text(config_path: &Path) -> String {
+    format!(
+        "pouncelot - see and control your other computers in one window\n\
+         \n\
+         Usage:\n\
+         \x20 pouncelot [OPTIONS]\n\
+         \n\
+         Options:\n\
+         \x20 --list-devices        List detected capture cards and exit (Linux)\n\
+         \x20 --generate-config     Write a commented sample config (if none exists) and exit\n\
+         \x20 --source <name|number> Start on this source; feed switches are not\n\
+         \x20                        remembered (used for windows opened from\n\
+         \x20                        another window's feeds list)\n\
+         \x20 --benchmark           Run a pipeline latency benchmark and exit\n\
+         \x20 --fps <N>             Benchmark target frames per second (default: 30)\n\
+         \x20 --duration <N>        Benchmark duration in seconds (default: 5.0)\n\
+         \x20 -h, --help            Print this help and exit\n\
+         \x20 -V, --version         Print the program version and exit\n\
+         \n\
+         Commands:\n\
+         \x20 pair <host[:port]>    Pair with a Sunshine host and exit\n\
+         \n\
+         Settings file:\n\
+         \x20 {}\n\
+         \n\
+         Environment:\n\
+         \x20 POUNCELOT_CONFIG      Use another settings file\n\
+         \x20 POUNCELOT_HOME        Folder for settings and log (Windows and macOS)\n\
+         \x20 POUNCELOT_MOCK        Made-up pictures, no devices or network needed\n\
+         \x20 INCUS_CONF            Folder of the Incus client settings\n\
+         \x20 RUST_LOG              How much to log, for example info or debug\n\
+         \n\
+         More: https://github.com/antpk/pouncelot/tree/main/docs\n",
+        config_path.display()
+    )
+}
+
 /// Print a short usage summary and exit. Runs before any device or window
 /// initialization so `--help` never touches hardware or the config file.
 fn handle_help_if_requested(args: &[String]) {
     if wants_help(args) {
-        print!(
-            "pouncelot — GPU-accelerated V4L2 capture pipeline\n\
-             \n\
-             Usage:\n\
-             \x20 pouncelot [OPTIONS]\n\
-             \n\
-             Options:\n\
-             \x20 --list-devices        List detected V4L2 capture devices and exit\n\
-             \x20 --generate-config     Write a commented sample config (if none exists) and exit\n\
-             \x20 --source <name|number> Start on this source; feed switches are not\n\
-             \x20                        remembered (used for windows opened from\n\
-             \x20                        another window's feeds list)\n\
-             \x20 --benchmark           Run a pipeline latency benchmark and exit\n\
-             \x20 --fps <N>             Benchmark target frames per second (default: 30)\n\
-             \x20 --duration <N>        Benchmark duration in seconds (default: 5.0)\n\
-             \x20 -h, --help            Print this help and exit\n\
-             \x20 -V, --version         Print the program version and exit\n\
-             \n\
-             Commands:\n\
-             \x20 pair <host[:port]>    Pair with a Sunshine host and exit\n\
-             \n\
-             Environment:\n\
-             \x20 POUNCELOT_CONFIG      Config file path (default: ~/.config/pouncelot/config.yaml)\n\
-             \x20 POUNCELOT_MOCK        Use a mock capture source instead of real devices\n"
-        );
+        print!("{}", help_text(&app_paths::default_config_path()));
         std::process::exit(0);
     }
 }
@@ -321,6 +336,12 @@ mod tests {
         // Flags that merely contain "help" must not trigger usage output.
         assert!(wants_help(&s("--list-devices")) == false);
         assert!(wants_help(&s("-hacked")) == false);
+    }
+
+    #[test]
+    fn help_names_this_systems_settings_file() {
+        let path = app_paths::default_config_path();
+        assert!(help_text(&path).contains(&format!("\n  {}\n", path.display())));
     }
 
     #[test]
