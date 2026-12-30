@@ -1713,6 +1713,13 @@ impl AppConfig {
         true
     }
 
+    /// The first source that is switched on. What is read from one source
+    /// only comes from it: brightness, contrast, the starting colour range
+    /// and the triple Right Ctrl time.
+    pub fn first_enabled_device(&self) -> Option<&ConfigDevice> {
+        self.devices.iter().find(|d| d.enabled)
+    }
+
     /// Collect every configuration problem at once. Never panics and never
     /// stops at the first error — a settings panel needs the full list to
     /// mark every offending field.
@@ -2209,6 +2216,22 @@ mod tests {
             audio_input_device: None,
             sample_rate: None,
         }
+    }
+
+    #[test]
+    fn first_enabled_device_skips_switched_off_sources() {
+        let mut config = AppConfig::default();
+        config.devices.clear();
+        assert!(config.first_enabled_device().is_none());
+        for name in ["Off", "On", "Also on"] {
+            config.devices.push(ConfigDevice::with_defaults(name, "/dev/v4l/by-id/cam"));
+        }
+        config.devices[0].enabled = false;
+        assert_eq!(config.first_enabled_device().map(|d| d.name.as_str()), Some("On"));
+        for device in &mut config.devices {
+            device.enabled = false;
+        }
+        assert!(config.first_enabled_device().is_none());
     }
 
     #[test]

@@ -55,7 +55,7 @@ Common fields:
 | `enabled` | bool | `true` | `false` hides the source from `F2`, number keys and cycling while keeping its settings |
 | `kvm` | object | none | Input forwarding settings (omitted = view-only) |
 | `auto_control` | bool | `false` | **Take control when I pick this source** in the settings; see [Taking control on a pick](#taking-control-on-a-pick). Applies without a restart |
-| `audio_enabled` | bool | none (treated as `true`) | Sound on or off for this source (capture cards, SPICE, Incus and RDP; no effect on GameStream) |
+| `audio_enabled` | bool | none (treated as `true`) | Sound on or off for this source (capture cards, GameStream, SPICE, Incus and RDP). A change needs a restart. A GameStream host is asked for the same stream either way, and Pouncelot drops the sound when it arrives, so what the host's own speakers do does not change |
 
 **Capture card (`by_id`, Linux only):**
 
@@ -68,8 +68,8 @@ Common fields:
 | `target_fps` | int | none | `1`–`240`; the rate the card is asked for (60 when not set). If set and higher than `pipeline.fps`, it lifts the frame-rate limit for this card |
 | `yuv_color_range` | enum | `full` | `full` or `limited` |
 | `yuv_color_matrix` | enum | `bt601` | `bt601` or `bt709` |
-| `brightness_offset` | float | none | Brightness correction, read from the first source in the list only |
-| `contrast` | float | none | Contrast correction (`0.0`–`4.0`), read from the first source in the list only |
+| `brightness_offset` | float | none | Brightness correction, read from the first source in the list that is switched on, only |
+| `contrast` | float | none | Contrast correction (`0.0`–`4.0`), read from the first source in the list that is switched on, only |
 | `audio_input_device` | string | none | ALSA device name (auto-detected if omitted) |
 | `controls` | object | none | Optional `brightness`, `contrast`, `saturation`, `hue` (integers) |
 
@@ -141,7 +141,7 @@ A source can be marked so that keyboard and mouse control starts by itself when 
 | `enabled` | bool | `false` | **Keyboard and mouse control** in the settings. Sources of a network kind that are added in the settings or on the welcome screen get `true`; capture cards do not |
 | `serial_port` | string | none | CH9329 serial path (CH9329 support is alpha, Linux capture cards only). Without it, `/dev/ttyUSB<number of the source, from 0>` is tried |
 | `baud_rate` | int | `9600` | `9600`, `19200`, `38400`, `57600`, `115200` |
-| `toggle_window` | float | `1.0` | `0.1`–`10.0` seconds (alias `toggle_window_sec`); used only by `triple_right_ctrl`, read from the first source in the list only |
+| `toggle_window` | float | `1.0` | `0.1`–`10.0` seconds (alias `toggle_window_sec`); used only by `triple_right_ctrl`, read from the first source in the list that is switched on, only |
 | `default_mode` | string | `"relative"` | `"relative"` or `"absolute"` |
 | `keyboard_release_delay_ms` | int | `1` | No effect any more; kept so that old files still load |
 

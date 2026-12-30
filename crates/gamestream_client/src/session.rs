@@ -33,6 +33,10 @@ pub struct SessionConfig {
     /// Codecs to offer the host, as a `VIDEO_FORMAT_*` bitmask
     /// (see [`VIDEO_FORMATS_AUTO`], [`VIDEO_FORMAT_H264`], [`VIDEO_FORMAT_H265`]).
     pub video_formats: i32,
+    /// Take the host's sound. A GameStream host sends it either way; without
+    /// this, moonlight throws the packets away and none reach
+    /// [`Session::audio_receiver`].
+    pub audio: bool,
 }
 
 /// `VIDEO_FORMAT_H264` from Limelight.h (H.264 High profile).
@@ -274,13 +278,12 @@ impl Session {
             // SAFETY: callback structs are POD; zeroing then initializing via
             // the LiInitialize* helpers is sound.
             let mut dr_callbacks = unsafe { std::mem::zeroed::<moonlight_sys::DECODER_RENDERER_CALLBACKS>() };
-            let mut ar_callbacks = unsafe { std::mem::zeroed::<moonlight_sys::AUDIO_RENDERER_CALLBACKS>() };
+            let mut ar_callbacks = audio_callbacks(config_clone.audio);
             let mut cl_callbacks =
                 unsafe { std::mem::zeroed::<moonlight_sys::CONNECTION_LISTENER_CALLBACKS>() };
             // SAFETY: LiInitialize* zero the structs and set function pointers.
             unsafe {
                 moonlight_sys::LiInitializeVideoCallbacks(&mut dr_callbacks);
-                moonlight_sys::LiInitializeAudioCallbacks(&mut ar_callbacks);
                 moonlight_sys::LiInitializeConnectionCallbacks(&mut cl_callbacks);
             }
 
@@ -290,11 +293,6 @@ impl Session {
             dr_callbacks.stop = Some(dr_stop);
             dr_callbacks.cleanup = Some(dr_cleanup);
             dr_callbacks.submitDecodeUnit = Some(dr_submit_decode_unit);
-            ar_callbacks.init = Some(ar_init);
-            ar_callbacks.start = Some(ar_start);
-            ar_callbacks.stop = Some(ar_stop);
-            ar_callbacks.cleanup = Some(ar_cleanup);
-            ar_callbacks.decodeAndPlaySample = Some(ar_decode_and_play_sample);
             cl_callbacks.stageStarting = Some(cl_stage_starting);
             cl_callbacks.stageComplete = Some(cl_stage_complete);
             cl_callbacks.stageFailed = Some(cl_stage_failed);
@@ -316,7 +314,11 @@ impl Session {
                     &mut stream_config,
                     &mut cl_callbacks,
                     &mut dr_callbacks,
-                    &mut ar_callbacks,
+                    // Null: moonlight puts its own callbacks there, which
+                    // do nothing.
+                    ar_callbacks
+                        .as_mut()
+                        .map_or(std::ptr::null_mut(), std::ptr::from_mut),
                     std::ptr::null_mut(), // renderContext
                     0,                    // drFlags
                     std::ptr::null_mut(), // audioContext
@@ -528,6 +530,22 @@ extern "C" fn dr_submit_decode_unit(decode_unit: moonlight_sys::PDECODE_UNIT) ->
         -1
     }));
     result.unwrap_or(-1)
+}
+
+/// Our audio callbacks, or `None` when the sound is not wanted.
+fn audio_callbacks(wanted: bool) -> Option<moonlight_sys::AUDIO_RENDERER_CALLBACKS> {
+    wanted.then(|| {
+        // SAFETY: a POD struct, zeroed and then initialized by its helper.
+        let mut callbacks =
+            unsafe { std::mem::zeroed::<moonlight_sys::AUDIO_RENDERER_CALLBACKS>() };
+        unsafe { moonlight_sys::LiInitializeAudioCallbacks(&mut callbacks) };
+        callbacks.init = Some(ar_init);
+        callbacks.start = Some(ar_start);
+        callbacks.stop = Some(ar_stop);
+        callbacks.cleanup = Some(ar_cleanup);
+        callbacks.decodeAndPlaySample = Some(ar_decode_and_play_sample);
+        callbacks
+    })
 }
 
 /// Audio renderer init callback.
@@ -742,6 +760,7 @@ mod tests {
             bitrate_kbps: 10_000,
             app_id: 1,
             video_formats: VIDEO_FORMATS_AUTO,
+            audio: true,
         }
     }
 
@@ -946,6 +965,14 @@ mod tests {
 }
 #[cfg(test)]
 mod audio_config_tests {
+    #[test]
+    fn audio_callbacks_only_when_the_sound_is_wanted() {
+        assert!(super::audio_callbacks(false).is_none());
+        let callbacks = super::audio_callbacks(true).expect("callbacks");
+        assert!(callbacks.init.is_some());
+        assert!(callbacks.decodeAndPlaySample.is_some());
+    }
+
     #[test]
     fn stereo_audio_configuration_has_magic_low_byte() {
         // LiStartConnection rejects any audioConfiguration whose low byte is

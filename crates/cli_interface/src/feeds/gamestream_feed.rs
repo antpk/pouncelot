@@ -55,13 +55,14 @@ impl GameStreamDriver {
         gs: &GameStreamConfig,
         name: &str,
         app: Option<&str>,
+        sound: bool,
     ) -> Result<Session, NetworkFeedError> {
         let identity_dir = self.identity_dir.as_ref().ok_or_else(|| {
             NetworkFeedError::Identity(
                 "no config directory available — cannot load client identity".to_string(),
             )
         })?;
-        let feed = NetworkFeed::start(gs, name, identity_dir, self.events.0.clone(), app)?;
+        let feed = NetworkFeed::start(gs, name, identity_dir, self.events.0.clone(), app, sound)?;
         let apps = app_list(name, gs, &feed);
         let pool = FramePool::new(DEFAULT_POOL_CAPACITY);
         let provider = GameStreamProvider::new(
@@ -113,7 +114,10 @@ impl SourceDriver for GameStreamDriver {
         let SourceKind::GameStream(gs) = device.kind() else {
             return Err(cannot_open(format!("device '{}' has no gamestream config", device.name)));
         };
-        self.start(gs, &device.name, ctx.app).map_err(|error| {
+        // The same question SPICE and RDP ask. Without the `audio` feature
+        // nothing could play the sound.
+        let sound = cfg!(feature = "audio") && ctx.config.audio_enabled_for(device);
+        self.start(gs, &device.name, ctx.app, sound).map_err(|error| {
             error!("GameStream feed '{}' setup failed: {error}", device.name);
             open_failed(&error)
         })
@@ -168,7 +172,7 @@ impl SourceDriver for GameStreamDriver {
 
     #[cfg(feature = "audio")]
     fn audio(&self) -> Option<crate::network_feed::StreamAudio<'_>> {
-        let feed = self.feed.as_ref()?;
+        let feed = self.feed.as_ref().filter(|feed| feed.sound)?;
         Some(crate::network_feed::StreamAudio {
             name: &feed.name,
             sound: crate::network_feed::StreamSound::Opus {
@@ -199,6 +203,155 @@ mod tests {
             NetworkFeedError::SessionStart("pump died".into()),
         ] {
             assert!(!open_failed(&error).parks(), "{error}");
+        }
+    }
+
+    /// The sound switch of a GameStream source. The host is the fake one on
+    /// loopback: it answers the HTTP requests, the stream itself then fails
+    /// on the session's own thread, which is none of this's business.
+    mod sound {
+        #[cfg(feature = "audio")]
+        use std::time::Instant;
+
+        use gamestream_client::test_support::{self as support, TestCert, TestServer};
+        #[cfg(feature = "audio")]
+        use pouncelot_config::DeviceAudioSettings;
+        use remote_input::InputRegistry;
+
+        use super::super::GameStreamDriver;
+        use crate::source_driver::{OpenContext, Session, SourceDriver};
+
+        const SERVER_INFO: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<root status_code="200">
+  <hostname>fake</hostname>
+  <appversion>7.1.431.-1</appversion>
+  <GfeVersion>3.23.0.74</GfeVersion>
+  <HttpsPort>TLS_PORT</HttpsPort>
+  <ServerCodecModeSupport>3843</ServerCodecModeSupport>
+  <PairStatus>1</PairStatus>
+  <currentgame>0</currentgame>
+  <state>SUNSHINE_SERVER_FREE</state>
+</root>"#;
+        const APPS: &str = r#"<root status_code="200"><App><AppTitle>Desktop</AppTitle><ID>1</ID></App></root>"#;
+        const LAUNCH: &str =
+            r#"<root status_code="200"><sessionUrl0>rtsp://127.0.0.1:1/fake</sessionUrl0></root>"#;
+
+        /// A paired host on loopback and the driver that knows it.
+        struct Fake {
+            _identity: tempfile::TempDir,
+            _servers: [TestServer; 2],
+            driver: GameStreamDriver,
+            config: device_manager::AppConfig,
+        }
+
+        impl Fake {
+            fn new() -> Self {
+                let (dir, identity) = support::identity().expect("identity");
+                let cert = TestCert::generate().expect("certificate");
+                identity.save_pinned_cert("127.0.0.1", cert.pem.as_bytes()).expect("pin");
+                let tls = support::tls_server_routed(
+                    &cert,
+                    &identity,
+                    &rustls::version::TLS13,
+                    vec![
+                        ("/applist".to_string(), APPS.to_string()),
+                        ("/serverinfo".to_string(), SERVER_INFO.replace("TLS_PORT", "1")),
+                        ("/launch".to_string(), LAUNCH.to_string()),
+                    ],
+                )
+                .expect("TLS server");
+                let info = SERVER_INFO.replace("TLS_PORT", &tls.port.to_string());
+                let plain = support::http_server("200 OK", "", &info).expect("HTTP server");
+                let yaml = format!(
+                    "devices:\n  - name: Fake GameStream\n    gamestream:\n      host: 127.0.0.1\n      port: {}\n",
+                    plain.port
+                );
+                let file = dir.path().join("config.yaml");
+                std::fs::write(&file, yaml).expect("write config");
+                let config = device_manager::load_config(file.to_str().expect("utf-8 path"))
+                    .expect("the config loads");
+                let driver = GameStreamDriver {
+                    identity_dir: Some(dir.path().to_path_buf()),
+                    ..GameStreamDriver::default()
+                };
+                Self { _identity: dir, _servers: [tls, plain], driver, config }
+            }
+
+            /// Opens the source, as the capture loop does.
+            fn open(&mut self) -> Session {
+                let ctx = OpenContext {
+                    config: &self.config,
+                    index: 0,
+                    input: &InputRegistry::new(),
+                    app: None,
+                };
+                self.driver.open(&ctx).expect("the source opens")
+            }
+
+            /// Whether the driver hands out sound, after the first open, a
+            /// switch away and back, and a lost session.
+            #[cfg(feature = "audio")]
+            fn sound_through_its_life(&mut self) -> [bool; 3] {
+                let session = self.open();
+                let first = self.driver.audio().is_some();
+                drop(session);
+                self.driver.stop();
+                let session = self.open();
+                let back = self.driver.audio().is_some();
+                drop(session);
+                let _end = self.driver.ended(Instant::now());
+                let _session = self.open();
+                [first, back, self.driver.audio().is_some()]
+            }
+        }
+
+        /// Without the `audio` feature the session asks for no sound, so
+        /// none piles up unread.
+        #[cfg(not(feature = "audio"))]
+        #[test]
+        fn a_build_without_audio_takes_no_sound() {
+            let mut fake = Fake::new();
+            let _session = fake.open();
+            assert!(!fake.driver.feed.as_ref().expect("a session").sound);
+        }
+
+        #[cfg(feature = "audio")]
+        #[test]
+        fn sound_on_is_handed_out_under_the_source_name() {
+            let mut fake = Fake::new();
+            assert_eq!(fake.sound_through_its_life(), [true; 3]);
+            assert_eq!(fake.driver.audio().expect("sound").name, "Fake GameStream");
+        }
+
+        #[cfg(feature = "audio")]
+        #[test]
+        fn the_sources_own_switch_silences_it() {
+            let mut fake = Fake::new();
+            fake.config.devices[0].audio_enabled = Some(false);
+            assert_eq!(fake.sound_through_its_life(), [false; 3]);
+        }
+
+        #[cfg(feature = "audio")]
+        #[test]
+        fn the_per_device_setting_silences_it() {
+            let mut fake = Fake::new();
+            fake.config.audio.per_device.insert(
+                "Fake GameStream".to_string(),
+                DeviceAudioSettings {
+                    audio_enabled: Some(false),
+                    audio_input_device: None,
+                    sample_rate: None,
+                },
+            );
+            assert_eq!(fake.sound_through_its_life(), [false; 3]);
+        }
+
+        #[cfg(feature = "audio")]
+        #[test]
+        fn the_global_switch_silences_it() {
+            let mut fake = Fake::new();
+            fake.config.audio.enabled = false;
+            assert_eq!(fake.sound_through_its_life(), [false; 3]);
         }
     }
 }

@@ -26,17 +26,36 @@ fn to_windowing_config(config: &device_manager::WindowConfig) -> windowing::Wind
     }
 }
 
+/// What the window takes from one source only: the first one switched on.
+#[derive(Debug, PartialEq)]
+struct FirstSource {
+    yuv_color_range: device_manager::YuvColorRange,
+    brightness_offset: f32,
+    contrast: f32,
+    /// The triple Right Ctrl time, in seconds.
+    toggle_window: f64,
+}
+
+/// The defaults when no source is switched on.
+fn first_source(config: &AppConfig) -> FirstSource {
+    let first = config.first_enabled_device();
+    FirstSource {
+        yuv_color_range: first
+            .map(|d| d.yuv_color_range)
+            .unwrap_or(device_manager::YuvColorRange::Full),
+        brightness_offset: first.and_then(|d| d.brightness_offset).unwrap_or(0.0),
+        contrast: first.and_then(|d| d.contrast).unwrap_or(1.0),
+        toggle_window: first.and_then(|d| d.kvm.as_ref()).map_or(1.0, |k| k.toggle_window),
+    }
+}
+
 /// Create the window manager and give it the settings it works with. The
 /// window itself opens only in `WindowManager::run`.
 pub(crate) fn create(config: &AppConfig, seed: SettingsSeed, choice: &FeedChoice) -> WindowManager {
     // Create window manager
     let window_config = to_windowing_config(&config.window);
-    // Get per-device settings from the first (active) device.
-    let yuv_color_range = config
-        .devices
-        .first()
-        .map(|d| d.yuv_color_range)
-        .unwrap_or(device_manager::YuvColorRange::Full);
+    let FirstSource { yuv_color_range, brightness_offset, contrast, toggle_window } =
+        first_source(config);
     // Load per-device YUV color matrices for dynamic shader switching.
     let device_matrices: Vec<device_manager::YuvColorMatrix> = config
         .devices
@@ -44,16 +63,6 @@ pub(crate) fn create(config: &AppConfig, seed: SettingsSeed, choice: &FeedChoice
         .map(|d| network_feed::feed_color_override(d).0)
         .collect();
     info!("YUV conversion: range={:?}, matrices=[{:?}]", yuv_color_range, device_matrices);
-    let brightness_offset = config
-        .devices
-        .first()
-        .and_then(|d| d.brightness_offset)
-        .unwrap_or(0.0);
-    let contrast = config
-        .devices
-        .first()
-        .and_then(|d| d.contrast)
-        .unwrap_or(1.0);
     // Convert device_manager::InputConfig to windowing::config::InputConfig
     // (they have identical structure but are distinct types)
     let input_config = windowing::config::InputConfig {
@@ -94,11 +103,6 @@ pub(crate) fn create(config: &AppConfig, seed: SettingsSeed, choice: &FeedChoice
     };
     let device_count = config.devices.len();
 
-    // Extract KVM toggle_window from first device's config (default: 1.0s).
-    let toggle_window = config.devices.first()
-        .and_then(|d| d.kvm.as_ref())
-        .map(|kvm| kvm.toggle_window)
-        .unwrap_or(1.0);
     info!("KVM gesture toggle window: {:.2}s", toggle_window);
 
     let mut wm = WindowManager::new_with_toggle_window(window_config, input_config, yuv_color_range, brightness_offset, contrast, device_count, Duration::from_secs_f64(toggle_window));
@@ -189,4 +193,57 @@ pub(crate) fn install_kvm(
         }
     }
     wm.set_kvm_manager(kvm_manager);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEFAULTS: FirstSource = FirstSource {
+        yuv_color_range: device_manager::YuvColorRange::Full,
+        brightness_offset: 0.0,
+        contrast: 1.0,
+        toggle_window: 1.0,
+    };
+
+    /// Two sources with their own values; the first is switched off.
+    fn config() -> AppConfig {
+        let mut config = AppConfig::default();
+        config.devices.clear();
+        for (name, value) in [("Off", 0.25_f32), ("On", 0.5)] {
+            let mut device = device_manager::ConfigDevice::with_defaults(name, "/dev/v4l/by-id/x");
+            device.brightness_offset = Some(value);
+            device.contrast = Some(1.0 + value);
+            device.yuv_color_range = device_manager::YuvColorRange::Limited;
+            device.kvm = Some(pouncelot_config::KvmConfig {
+                toggle_window: f64::from(value) * 4.0,
+                ..Default::default()
+            });
+            config.devices.push(device);
+        }
+        config.devices[0].enabled = false;
+        config
+    }
+
+    #[test]
+    fn values_come_from_the_first_source_that_is_on() {
+        assert_eq!(
+            first_source(&config()),
+            FirstSource {
+                yuv_color_range: device_manager::YuvColorRange::Limited,
+                brightness_offset: 0.5,
+                contrast: 1.5,
+                toggle_window: 2.0,
+            }
+        );
+    }
+
+    #[test]
+    fn without_a_source_that_is_on_the_defaults_hold() {
+        let mut config = config();
+        config.devices[1].enabled = false;
+        assert_eq!(first_source(&config), DEFAULTS);
+        config.devices.clear();
+        assert_eq!(first_source(&config), DEFAULTS);
+    }
 }
