@@ -98,7 +98,9 @@ mod tests {
 
     /// A time `secs` after the moment the test starts from. No test sleeps.
     fn at(secs: u64) -> Instant {
-        std::time::Instant::now() + Duration::from_secs(secs)
+        // One start for all calls, so the gaps between two times are exact.
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *START.get_or_init(Instant::now) + Duration::from_secs(secs)
     }
 
     #[test]
