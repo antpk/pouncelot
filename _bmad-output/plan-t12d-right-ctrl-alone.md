@@ -3,7 +3,7 @@ title: 'Holding Right Ctrl takes control only when pressed alone (T12d, 6.9)'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: done
+status: built
 baseline_revision: '20a44e633f985044b0a202b68bc961d38676161f'
 route: full
 route_source: auto
