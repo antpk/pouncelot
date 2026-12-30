@@ -21,8 +21,8 @@ The files are not signed, so Windows and macOS warn the first time. [How to open
 ## What is new
 
 - **Start VM:** a stopped Incus virtual machine now has a button that starts it. You can also press Ctrl+Enter.
-- **Resume VM:** the same for a paused one.
-- These two happen only when you ask. Pouncelot never starts or resumes a machine by itself.
+- **Resume VM:** the same for a paused virtual machine.
+- Both happen only when you ask. Pouncelot never starts or resumes a machine by itself.
 - **Paused while you watch:** after a few seconds Pouncelot says that the machine is paused, instead of showing a frozen picture. If you were controlling it, you get your pointer back.
 - **GameStream sound:** a source with its sound switched off is now silent. Its settings have a new **Enable audio** box. A change needs a restart.
 
@@ -30,7 +30,7 @@ The files are not signed, so Windows and macOS warn the first time. [How to open
 
 - **Tried by a person**, from a Linux computer with a real Incus server: Start VM on a Linux and a Windows 11 virtual machine, Resume VM and the pause while watching on a Linux virtual machine. Link's message was also seen on a real computer.
 - **Not tried:** the GameStream sound switch with a real Sunshine computer, the new buttons from Windows or macOS, and an Incus login that may not start machines.
-- **Your Incus login** needs the right to change a machine's state. See [configuration](https://github.com/antpk/pouncelot/blob/v0.2.1/docs/configuration.md).
+- **Your Incus login** needs the right to change a machine's state for the two new buttons. See [configuration](https://github.com/antpk/pouncelot/blob/v0.2.1/docs/configuration.md).
 - Everything else is as in 0.2.0, so please read the [0.2.0 notes](https://github.com/antpk/pouncelot/releases/tag/v0.2.0) too.
 
 If something goes wrong, please [open an issue](https://github.com/antpk/pouncelot/issues) and add `pouncelot.log` (Windows and macOS; copy it before you start Pouncelot again) or, on Linux, what it prints in a terminal. Look through it first: it can contain names and addresses of your computers.
