@@ -364,6 +364,10 @@ impl Opener {
     where
         O: FnMut() -> Result<Box<dyn OpenConsole>, ApiError>,
     {
+        // The waiting status goes to the log once when it is first set and
+        // each time it changes, not on every retry (T12e, item c): a wait
+        // that lasts hours is otherwise silent.
+        let mut last_wait_status: Option<NetworkFeedStatus> = None;
         loop {
             let hold = Hold::new(&self.vm);
             let error = match open() {
@@ -373,6 +377,9 @@ impl Opener {
                         _hold: hold,
                     };
                     lock(&self.handle.0).status = None;
+                    if last_wait_status.is_some() {
+                        log::info!("incus {}: console open, no longer waiting", self.vm);
+                    }
                     // With the provider gone, the console is closed here.
                     let _ = tx.send(console);
                     return;
@@ -385,7 +392,15 @@ impl Opener {
                     {
                         let mut state = lock(&self.handle.0);
                         state.waited |= status != NetworkFeedStatus::Connecting;
-                        state.status = Some(status);
+                        state.status = Some(status.clone());
+                    }
+                    if last_wait_status.as_ref() != Some(&status) {
+                        log::info!(
+                            "incus {}: waiting, {}",
+                            self.vm,
+                            wait_words(&status)
+                        );
+                        last_wait_status = Some(status);
                     }
                     let woken = stopped.recv_timeout(delay / self.speedup);
                     if woken != Err(RecvTimeoutError::Timeout) {
@@ -399,6 +414,18 @@ impl Opener {
                 }
             }
         }
+    }
+}
+
+/// The waiting status in plain words for the log. Nothing else goes in the
+/// line: no password, no address — the VM name is enough to find it.
+fn wait_words(status: &NetworkFeedStatus) -> &'static str {
+    match status {
+        NetworkFeedStatus::VmStopped => "the virtual machine is stopped",
+        NetworkFeedStatus::VmPaused => "the virtual machine is paused",
+        NetworkFeedStatus::ConsoleInUse => "another viewer holds the console",
+        NetworkFeedStatus::Connecting => "the console is not up yet",
+        _ => "waiting",
     }
 }
 

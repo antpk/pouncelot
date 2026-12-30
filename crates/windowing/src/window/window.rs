@@ -26,6 +26,7 @@ use crate::clipboard::{system_backend_factory, ClipboardWorker};
 use crate::cursor_dot::CursorDot;
 use crate::network_status::NetworkFeedStatus;
 use crate::input::{InputEvent, InputManager, ParsedKey};
+use crate::window::pointer_forward::PointerForward;
 use crate::input_sink::{key_text, InputSink, KeyText, SinkError};
 use crate::kvm_gesture::{sanitize_hold_seconds, CtrlGestureDetector, Held, HoldGesture, KvmState, LetGo, QuitKey};
 use crate::kvm_manager::KvmManager;
@@ -3264,6 +3265,12 @@ struct WindowAppHandler {
     wm: WindowManager,
     /// egui context for processing keyboard events (Tab cycling, number keys).
     egui_ctx: egui::Context,
+    /// The pointer position (points) last forwarded to `egui_ctx` as
+    /// `PointerMoved`. Forwarding the same position on every draw made egui
+    /// ask for another draw at once, for ever (T12e, item b); see
+    /// [`pointer_forward::PointerForward`]. Forgotten when `egui_ctx` is made
+    /// anew, and when a queued event moved egui's pointer elsewhere.
+    pointer_forward: PointerForward,
     /// egui-wgpu renderer for painting the egui overlay output. Created lazily
     /// on the first frame (needs the actual surface format) and recreated only
     /// if the surface format changes (compositor switch).
@@ -3319,6 +3326,7 @@ impl WindowAppHandler {
         Self {
             wm,
             egui_ctx,
+            pointer_forward: PointerForward::default(),
             egui_renderer: None,
             egui_renderer_format: None,
             egui_start: Instant::now(),
@@ -3509,6 +3517,19 @@ impl WindowAppHandler {
                 return;
             }
 
+            // T12e task (a): never let more than MAX_IN_FLIGHT pictures be
+            // submitted and unfinished. Poll WITHOUT waiting so finished
+            // pictures release their slot, then refuse to draw another when
+            // the limit is reached. Nothing is written to the queue for a
+            // skipped picture: frame_dirty and new_frame_pending stay set,
+            // and about_to_wait's present_owed path re-requests a redraw at
+            // the throttled rate until one is drawn, so the newest picture
+            // follows without a new event from the source.
+            renderer.run_finished_callbacks();
+            if !renderer.in_flight.may_submit() {
+                return;
+            }
+
             // Update persistent frame texture(s) if new frame available.
             // YUV path: uv_plane non-empty → two-plane upload + GPU-side conversion.
             // RGBA fallback: uv_plane empty → existing single-texture upload.
@@ -3607,6 +3628,9 @@ impl WindowAppHandler {
                 ));
                 self.egui_renderer_format = Some(surface_format);
                 self.egui_ctx = crate::egui_look::new_context();
+                // The new context holds no pointer yet: the next position
+                // must go to it however close it is to the old one.
+                self.pointer_forward.reset();
             }
 
             {
@@ -3624,14 +3648,23 @@ impl WindowAppHandler {
                 raw_input.time = Some(self.egui_start.elapsed().as_secs_f64());
                 // Forward mouse position from winit (physical pixels) → egui
                 // (logical points). egui's MouseMoved is a RELATIVE delta, so
-                // feed the absolute position via PointerMoved instead.
+                // feed the absolute position via PointerMoved instead — but
+                // only when it changed: egui keeps the last pointer position
+                // by itself, and an event on every draw made it ask for
+                // another draw at once, for ever (T12e, item b).
                 if let Some((mx, my)) = self.wm.last_mouse_pos {
-                    raw_input.events.push(egui::Event::PointerMoved(egui::pos2(mx / ppp, my / ppp)));
+                    self.pointer_forward
+                        .forward(egui::pos2(mx / ppp, my / ppp), &mut raw_input.events);
                 }
                 // Pointer buttons (and list scrolling) queued since the last
                 // frame are delivered to egui here; the Vec's capacity is
-                // reused — no steady-state allocation.
+                // reused — no steady-state allocation. A queued button or
+                // move carries its own position, so egui's pointer can differ
+                // from the one last forwarded: remember theirs, and the real
+                // position goes out on the next draw if it differs.
                 if !self.wm.pending_egui_events.is_empty() {
+                    self.pointer_forward
+                        .note_queued(&self.wm.pending_egui_events);
                     raw_input.events.append(&mut self.wm.pending_egui_events);
                 }
                 let active_edges = self.wm.input_manager.active_edges();
@@ -3873,6 +3906,12 @@ impl WindowAppHandler {
                 let encode_elapsed = t_encode.elapsed();
                 let t_submit = std::time::Instant::now();
                 renderer.queue.submit(encoders.into_iter());
+
+                // T12e task (a): release this picture's in-flight slot when
+                // the GPU has finished it. The callback runs during a later
+                // device.poll, on the window thread.
+                let work_done = renderer.in_flight.submit();
+                renderer.queue.on_submitted_work_done(work_done);
 
                 // Release textures egui no longer needs AFTER the submit: the
                 // command buffers referencing them may still be in flight.
@@ -5746,6 +5785,9 @@ mod clipboard_flow;
 
 #[path = "welcome_flow.rs"]
 mod welcome_flow;
+
+#[path = "pointer_forward.rs"]
+pub(crate) mod pointer_forward;
 
 #[cfg(test)]
 #[path = "window_tests.rs"]
