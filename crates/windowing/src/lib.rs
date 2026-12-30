@@ -42,6 +42,8 @@ mod mac_gl;
 #[cfg(target_os = "macos")]
 #[path = "platform/mac_quit.rs"]
 mod mac_quit;
+#[path = "menus/cats.rs"]
+mod cats;
 #[path = "menus/overlay.rs"]
 pub mod overlay;
 #[path = "menus/network_status.rs"]
@@ -87,6 +89,8 @@ pub mod spice_editor;
 pub mod rdp_editor;
 #[path = "settings/certificate_check.rs"]
 pub mod certificate_check;
+#[path = "settings/incus_list.rs"]
+pub mod incus_list;
 #[path = "settings/incus_picker.rs"]
 pub mod incus_picker;
 #[path = "input/vnc_keysym.rs"]

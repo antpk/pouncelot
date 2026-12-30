@@ -73,7 +73,7 @@ If something goes wrong, `pouncelot.log` helps. Its first line names the version
 
 ## First steps
 
-1. Start Pouncelot. The welcome screen lets you tick the capture cards it found and add other computers (Sunshine, VNC, SPICE or Windows).
+1. Start Pouncelot. The welcome screen lets you tick the capture cards it found and add other computers (Sunshine, VNC, SPICE or Windows) and Incus virtual machines.
 2. Choose **Save and start**.
 3. Press `F12`, or click **Settings** in the top bar, to add or change sources later.
 
@@ -153,7 +153,7 @@ These steps are for Linux. [Building and developing](docs/building.md) covers na
 | **Woodsy** | **Link** | **Emma** |
 | Says hello, and pounces from one machine to the next. Always dressed for work. | Makes the connection. Will sit on the cable until it works. | Turns up when something goes wrong. Was nowhere near it. |
 
-All three are real cats. Woodsy is already in the app; Link and Emma are waiting for their turn.
+All three are real cats, and all three are in the app.
 
 ## How it was built
 

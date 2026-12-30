@@ -4,7 +4,7 @@
 
 The easiest way to configure Pouncelot is in the app itself:
 
-1. Start Pouncelot with no config file. The **welcome screen** lets you tick detected capture cards and add remote PCs (Sunshine/GameStream, VNC, SPICE or Windows). Click **Save and start** to write `config.yaml` and restart.
+1. Start Pouncelot with no config file. The **welcome screen** lets you tick detected capture cards and add remote PCs (Sunshine/GameStream, VNC, SPICE or Windows) and Incus virtual machines. Click **Save and start** to write `config.yaml` and restart.
 2. Press **`F12`** (or click **Settings** on the top bar) anytime to add, edit, disable or remove sources and adjust global options.
 
 If you prefer editing YAML by hand:

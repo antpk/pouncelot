@@ -320,3 +320,38 @@ fn sizes_and_scales() {
         picture_with(&gpu, name, &shot, &mut vnc());
     }
 }
+
+/// The welcome screen with the Incus kind chosen: it needs a fake list, so it
+/// is drawn here and not in `tests/`.
+#[test]
+fn welcome_incus() {
+    use crate::incus_picker::{fake_listing, fake_listing_no_vms, fake_listing_unreachable, IncusPicker};
+    use crate::welcome::{WelcomeRemoteKind, WelcomeScreen};
+    let Some(gpu) = gpu() else { return };
+    let small = Shot { size: [832, 512], scale: 1.5, ..Shot::default() };
+    let pages = [
+        ("filled", IncusPicker::with_lister(Arc::new(fake_listing)), Shot::default()),
+        ("added", IncusPicker::with_lister(Arc::new(fake_listing)), Shot::default()),
+        ("empty", IncusPicker::with_lister(Arc::new(fake_listing_no_vms)), Shot::default()),
+        ("error", IncusPicker::with_lister(Arc::new(fake_listing_unreachable)), Shot::default()),
+        ("small", IncusPicker::with_lister(Arc::new(fake_listing)), small),
+    ];
+    for (name, picker, shot) in pages {
+        let mut screen = WelcomeScreen::default();
+        screen.incus_picker = picker;
+        screen.open();
+        // This computer's capture cards stay out of the picture.
+        screen.refresh_without_cards();
+        screen.set_remote_kind(WelcomeRemoteKind::Incus);
+        wait(|| {
+            screen.poll();
+            !screen.incus_picker.is_loading()
+        });
+        if name == "added" {
+            assert!(screen.add_incus_vm("lab", "default", "app"));
+        }
+        snapshot(&gpu, &format!("welcome-incus-{name}"), &shot, &mut |ctx| {
+            screen.render(ctx);
+        });
+    }
+}
