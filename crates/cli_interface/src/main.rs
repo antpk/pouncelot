@@ -149,7 +149,8 @@ fn main() {
     let os = match std::env::consts::OS {
         "macos" => "macOS",
         "windows" => "Windows",
-        _ => "Linux",
+        "linux" => "Linux",
+        other => other,
     };
     info!("Pouncelot {} ({})", env!("CARGO_PKG_VERSION"), os);
 

@@ -3794,7 +3794,13 @@ mod tests {
         // The Advanced page names the program version in its last row.
         let mut panel = opened_abc();
         panel.select_section(Section::Advanced);
+        assert!(!painted(&mut panel).iter().any(|(t, _)| t == "Version"), "no version, no row");
         panel.set_version("9.9.9-test".to_string());
+        check(&mut panel, "Advanced", "9.9.9-test");
+        // The version stays when the panel is closed and opened again.
+        let _ = panel.request_close();
+        panel.open(&config_abc(), Section::Advanced);
+        check(&mut panel, "Advanced", "Version");
         check(&mut panel, "Advanced", "9.9.9-test");
 
         for tab in AddChooserTab::ALL {

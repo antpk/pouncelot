@@ -5,6 +5,7 @@ use device_manager::app_paths;
 #[cfg(feature = "benchmark")]
 use log::error;
 use log::{info, warn};
+use std::io::Write;
 use std::path::Path;
 
 /// Run the commands that answer in the terminal; each of them ends the
@@ -148,7 +149,7 @@ fn wants_help(args: &[String]) -> bool {
 
 /// Returns true when the command line asks for the version.
 fn wants_version(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--version" || a == "-V")
+    args.iter().skip(1).any(|a| a == "--version" || a == "-V")
 }
 
 /// The text `--version` prints: the program name and its version, plain
@@ -161,7 +162,8 @@ fn version_line() -> String {
 /// initialization, like `--help`.
 fn handle_version_if_requested(args: &[String]) {
     if wants_version(args) {
-        println!("{}", version_line());
+        // A closed pipe is not worth a panic (release builds abort on one).
+        let _ = writeln!(std::io::stdout(), "{}", version_line());
         std::process::exit(0);
     }
 }

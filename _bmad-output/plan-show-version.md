@@ -8,10 +8,10 @@ baseline_revision: '727f2a4a96fc216948ad72e4cfede78009de656b'
 route: oneshot
 route_source: pinned
 risk: low
-review: none
+review: thorough
 review_source: pinned
 followup_review_recommended: false
-lenses_ran: []
+lenses_ran: [adversarial-general, edge-case-hunter, verification-gap]
 review_loop_iteration: 0
 context: []
 ---
@@ -51,6 +51,22 @@ Files touched: `crates/cli_interface/src/main.rs`, `crates/cli_interface/src/sta
 ## Plan Change Log
 
 ## Review Triage Log
+
+First pass, three lenses on another model (adversarial, edge cases, verification gaps).
+
+- medium, patched: no test ran the built program with `--version` / `-V` or looked at the first log line (new `tests/version_start.rs`).
+- low, patched: no test for the hidden row with an empty version, or for the version staying after closing and reopening the panel.
+- low, patched: `--version | head -n 0` would panic on the closed pipe (release aborts).
+- low, patched: `wants_version` also looked at the program name, unlike the Windows check.
+- low, patched: other systems such as BSD were logged as "Linux".
+- low, deferred: on macOS, `--version` run from inside the app with redirected error output empties `pouncelot.log`; `--help` already does.
+- rejected: `--source --version` prints the version. `--help` behaves the same and no source is named like that.
+- false: the first log line is missing at stricter log levels. `pouncelot.log` is written on Windows and macOS only, where a start without a terminal logs at info; a user's own RUST_LOG is their choice.
+- false: the long dash left in the help text breaks on a Windows console. Rust writes console output as Unicode there.
+- rejected: empty or blank version text given directly to `render_advanced` / `set_version`. The only caller passes the package version.
+- rejected: order of `--help` against `--version`, and `pair --version`. Either answer is harmless.
+- rejected: no test for the call in `window_start.rs`; it needs a real window.
+- false: the snapshot test asserts nothing. It draws pictures for people; the text is asserted in `no_text_in_the_settings_is_too_small`.
 
 ## Auto Run Result
 
