@@ -6073,6 +6073,27 @@ fn collect_reporting_lost_keys_releases_everything() {
     assert_eq!(sink.take(), vec![]);
 }
 
+// T12d review gap V1: when the hook reports keys lost, the counted keys
+// go with them, so the next Right Ctrl hold switches.
+#[test]
+fn lost_hook_keys_are_forgotten_and_the_next_hold_switches() {
+    let (mut wm, _sink, hook) = wm_with_hook_backend();
+    // The hook counted a swallowed Windows key down.
+    hook.0.borrow_mut().scripted = vec![hook_rec(0xE05B, true, true)];
+    wm.forward_hook_keys_idle(Instant::now());
+    let t = Instant::now();
+    // Right Ctrl is blocked by it.
+    press_right_ctrl(&mut wm, t);
+    assert!(!hold_fires(&mut wm, t + HOLD));
+    assert_eq!(wm.kvm_state(), KvmState::Active, "control did not switch");
+    // The next collect reports keys lost: the counted key is forgotten.
+    hook.0.borrow_mut().lost = true;
+    wm.forward_hook_keys_idle(Instant::now());
+    press_right_ctrl(&mut wm, t + HOLD);
+    assert!(hold_fires(&mut wm, t + HOLD + HOLD));
+    assert_eq!(wm.kvm_state(), KvmState::Passive, "control switched");
+}
+
 #[test]
 fn an_open_list_does_not_forward_hook_records() {
     let (mut wm, sink, hook) = wm_with_hook_backend();
@@ -6081,6 +6102,34 @@ fn an_open_list_does_not_forward_hook_records() {
     wm.forward_hook_keys_before(0x38, true);
     wm.forward_hook_keys_idle(Instant::now());
     assert_eq!(sink.take(), vec![]);
+}
+
+// T12d review gap V2: the hook path counts keys even while a list is
+// open; its release record counts out the same way.
+#[test]
+fn hook_keys_are_counted_while_a_list_is_open() {
+    let (mut wm, sink, hook) = wm_with_hook_backend();
+    // The feeds list is open: nothing is forwarded, but the swallowed
+    // Windows key down is still counted.
+    wm.list_menu.open(crate::feed_menu::ListKind::Feeds, &[]);
+    hook.0.borrow_mut().scripted = vec![hook_rec(0xE05B, true, true)];
+    wm.forward_hook_keys_idle(Instant::now());
+    assert_eq!(sink.take(), vec![], "the record was swallowed, not forwarded");
+    // With the list closed, Right Ctrl is blocked by the counted key.
+    wm.list_menu.close();
+    let t = Instant::now();
+    press_right_ctrl(&mut wm, t);
+    assert!(!hold_fires(&mut wm, t + HOLD));
+    assert_eq!(wm.kvm_state(), KvmState::Active, "control did not switch");
+    // The release record arrives while the list is open again: it stops
+    // counting the key.
+    wm.list_menu.open(crate::feed_menu::ListKind::Feeds, &[]);
+    hook.0.borrow_mut().scripted = vec![hook_rec(0xE05B, false, true)];
+    wm.forward_hook_keys_idle(Instant::now());
+    wm.list_menu.close();
+    press_right_ctrl(&mut wm, t + HOLD);
+    assert!(hold_fires(&mut wm, t + HOLD + HOLD));
+    assert_eq!(wm.kvm_state(), KvmState::Passive, "control switched");
 }
 
 #[test]

@@ -686,6 +686,91 @@ mod tests {
         assert!(fires(&mut d, t + Duration::from_secs(1)));
     }
 
+    // ---- Review gaps (Helium, T12d): V3, V4, V5, V7 ----
+
+    #[test]
+    fn right_ctrl_already_noted_down_does_not_block_its_own_hold() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        // A repeated Right Ctrl press may be noted down before the hold
+        // press: it must not count as "another key".
+        d.note_key(pk(KeyCode::ControlRight), true);
+        press_ctrl(&mut d, true, t);
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn an_unnamed_physical_key_counts_as_down() {
+        // winit cannot name some keys; their physical key still blocks.
+        let unnamed = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Xkb(99));
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        d.note_key(unnamed, true);
+        press_ctrl(&mut d, true, t);
+        assert_eq!(d.running(), None, "no hold while the unnamed key is down");
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn repeated_notes_of_one_key_are_counted_once() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        // Repeats and duplicates note the key once; one release removes it.
+        d.note_key(pk(KeyCode::KeyA), true);
+        d.note_key(pk(KeyCode::KeyA), true);
+        d.note_key(pk(KeyCode::KeyA), true);
+        d.note_key(pk(KeyCode::KeyA), false);
+        press_ctrl(&mut d, true, t);
+        assert!(fires(&mut d, t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_press_that_could_not_start_needs_no_forgetting() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        d.note_key(pk(KeyCode::KeyA), true);
+        // may_start false: no hold and no block mark, so the late release
+        // must not forget the counted keys.
+        press_ctrl(&mut d, false, t);
+        release_ctrl(&mut d, t + Duration::from_secs(2));
+        press_ctrl(&mut d, true, t + Duration::from_secs(3));
+        assert_eq!(d.running(), None, "KeyA still blocks the next hold");
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_second_release_after_a_short_tap_forgets_nothing() {
+        let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+        let t = base();
+        d.note_key(pk(KeyCode::KeyA), true);
+        press_ctrl(&mut d, true, t);
+        release_ctrl(&mut d, t + Duration::from_millis(500)); // short tap
+        // The first release consumed the block mark; this late second one
+        // must not forget the counted keys.
+        release_ctrl(&mut d, t + Duration::from_secs(2));
+        press_ctrl(&mut d, true, t + Duration::from_secs(3));
+        assert_eq!(d.running(), None, "KeyA still blocks the next hold");
+        assert!(!fires(&mut d, t + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_key_down_does_not_block_the_quit_hold() {
+        for (key, code) in [(QuitKey::Esc, Some(KeyCode::Escape)), (QuitKey::Q, Some(KeyCode::KeyQ))] {
+            let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
+            let t = base();
+            d.note_key(pk(KeyCode::KeyA), true);
+            // The quit hold is not the control hold: counted keys do not
+            // touch it.
+            assert_eq!(d.on_key(code, true, true, t), None);
+            d.start_quit(key, code, t);
+            assert!(!fires(&mut d, t + Duration::from_secs(2)));
+            assert_eq!(
+                d.on_key(code, false, true, t + Duration::from_secs(2)),
+                Some(LetGo::Quit(key))
+            );
+        }
+    }
+
     #[test]
     fn hold_right_ctrl_fires_once_at_the_hold_time() {
         let mut d = HoldGesture::new(KvmGesture::HoldRightCtrl, 1.0);
