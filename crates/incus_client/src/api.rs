@@ -96,11 +96,12 @@ impl StateAction {
     }
 
     /// Whether a machine with this `status_code` still calls for the
-    /// action. A resume is sent only to a frozen (110) machine; a start to
-    /// none that runs (103), is ready (113) or is frozen.
+    /// action. A resume is sent only to a frozen (110) machine; a start only
+    /// to a stopped (102) one, or one in error (112), where Incus says why
+    /// it cannot start.
     fn wanted_in(self, status_code: u64) -> bool {
         match self {
-            StateAction::Start => !matches!(status_code, 103 | 110 | 113),
+            StateAction::Start => matches!(status_code, 102 | 112),
             StateAction::Unfreeze => status_code == 110,
         }
     }
@@ -333,7 +334,7 @@ impl Server {
     /// action, never repeated, then waits for the server to say how it
     /// went. The machine's state is read first, and nothing is sent when it
     /// no longer calls for the action. A machine that runs or is being
-    /// started already is a success.
+    /// started or resumed already is a success.
     pub async fn change_state(
         &self,
         project: &str,
@@ -380,7 +381,7 @@ impl Server {
             )
             .await?;
         let answer = change_answer(status, &body)?;
-        // An error answer for a machine that is started already.
+        // An error answer for a machine that runs already.
         let Some(answer) = answer else { return Ok(Changed::Done) };
         let operation = answer
             .get("metadata")
@@ -648,7 +649,7 @@ fn console_error(status: u16, body: &[u8]) -> ApiError {
 }
 
 /// Reads one answer of a change: the parsed body of a success, `None` for
-/// an error that says the machine is started already, else the error.
+/// an error that says the machine runs already, else the error.
 fn change_answer(status: u16, body: &[u8]) -> Result<Option<serde_json::Value>, ChangeError> {
     match status {
         401 | 403 => return Err(ChangeError::Refused),

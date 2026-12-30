@@ -10,7 +10,7 @@ route_source: auto
 risk: high
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 review_loop_iteration: 0
 context: ['AGENTS.md', '_bmad-output/plan-t15-start-vm.md']
 ---
@@ -75,15 +75,49 @@ context: ['AGENTS.md', '_bmad-output/plan-t15-start-vm.md']
 ## Implementation Notes
 
 - Planned from the scope the owner agreed to, as relayed by the hub thread; no separate approval stop, as for T15.
+- Built by the thread's own agent (Sonnet), directly.
+- Pictures: all 192 from before the change are unchanged, except 19 with a moving spinner or progress bar, which also differ between two runs of the old code. 64 new "resume" pictures.
 - Incus source (`main`): `cmd/incusd/instance_state.go` maps `unfreeze` to `Instance.Unfreeze`; for a VM (`driver_qemu.go`) that is QMP `cont`, which succeeds on a running VM and cannot reach a stopped one (no monitor). The right needed is that of the start.
 
 ## Plan Change Log
 
 ## Review Triage Log
 
+Lenses: B blind hunter (BMad's adversarial lens), E edge-case hunter, V verification gap, A intent alignment, all on Helium. Verdicts: 0 high, 0 medium, the rest low or false. "patch" rows are fixed on the branch.
+
+| Id | Finding | Verdict | Route | Evidence |
+|---|---|---|---|---|
+| B1 | "already running" and "busy running a start" count as done for a resume too | low | reject | Incus answers neither to `unfreeze` (no operation lock, QMP `cont`); either would only make the source look again |
+| B2 | A start is sent for transitional and unknown status codes | false | patch | a VM reports only stopped, running, ready, frozen or error (`statusCode()`); tightened to 102 and 112 anyway, as it costs nothing |
+| B3 | The PUT is not inside the overall time limit | low | reject | it has the request limit of 10 s; only tests pass a shorter limit |
+| B4 | An error on the state read that says "already running" reads as a protocol error | false | reject | reading an instance never answers that |
+| B5 | The state read does not check `type: sync` | low | reject | pinned server; a missing state code already sends nothing |
+| B6 | "Resuming…" stays while the console opens after nothing was sent | low | reject | a moment, as after a success |
+| B7 | A start error string counted as done is locked in by a test | low | reject | as B1 |
+| B8 | Path, reason and time-limit tests only run a start | low | reject | the code has no branch on the action there |
+| B9 | The fake server ignores the request body | false | reject | the tests assert the body through `puts()` |
+| B10 | No second click after a refused resume; no test for a VM already running | low | patch | both added |
+| B11 | Window tests only use "Start VM"; no overlap check for the wider label | low | reject | no branch on the action but the label, covered by the new-label test; long-reason pictures looked at, no overlap |
+| B12 | Comments and test names still say only "start" | low | patch | reworded |
+| B13 | Docs promise too much for a changed state | false | reject | with B2 the sentence holds; the gap between read and send is covered by Incus (E6) |
+| E1 | As B2 | false | patch | as B2 |
+| E2 | As B4 | false | reject | as B4 |
+| E3 | As B3 | low | reject | as B3 |
+| E4 | As B1 | low | reject | as B1 |
+| E5 | As B6 | low | reject | as B6 |
+| E6 | The VM changes between the read and the PUT | low | reject | needs a change within milliseconds; `unfreeze` cannot reach a stopped VM, and Incus answers a start of a paused one with "already running" and leaves it paused (`isStartableStatusCode`) |
+| E7 | A dropped click leaves a wake that skips one wait | low | reject | one extra console request |
+| E8 | The fake server does not decode the query | false | reject | test names need no encoding |
+| E9 | As B2 | false | patch | as B2 |
+| V1 | The button's label is asserted nowhere | low | patch | asserted |
+| V2 | As B1 | low | reject | as B1 |
+| A1 | A `GET` before the `PUT`, so two requests | low | reject | one change; the read is what "nothing is sent if the state changed" needs |
+| A2 | The button's rectangle does not carry the action | low | reject | a new offer starts the 0.5 s delay again |
+| A3 | Tested layer by layer, not click to server in one test | low | reject | as T15; the real test covers the whole way |
+
 ## Design Notes
 
-- The check before sending is in `incus_client`, next to the PUT, so that no caller can skip it. Start is skipped for a running (103, 113) or frozen (110) VM; resume is sent only for a frozen one (110). A skipped request counts as done: the source asks for the console at once and shows what it finds.
+- The check before sending is in `incus_client`, next to the PUT, so that no caller can skip it. A start is sent only for a stopped (102) VM or one in error (112), a resume only for a frozen one (110). A skipped request counts as done: the source asks for the console at once and shows what it finds.
 - `VmStopped` and `VmPaused` without a VM name stay as the statuses of a session that just ended: no button, as before.
 
 ## Verification

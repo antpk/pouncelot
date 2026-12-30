@@ -7331,7 +7331,7 @@ fn starts(rx: &crossbeam::channel::Receiver<crate::live_apply::CaptureCommand>) 
 const START_BUTTON: egui::Pos2 = egui::pos2(1150.0, 30.0);
 
 #[test]
-fn a_click_on_start_vm_asks_once_for_the_vm_the_status_names() {
+fn a_click_on_the_vm_button_asks_once_for_the_vm_the_status_names() {
     let (mut app, rx) = app_with_start_button();
     // A click elsewhere asks for nothing.
     app.handle_list_click(None, Some(egui::pos2(1300.0, 30.0)));
@@ -7342,7 +7342,7 @@ fn a_click_on_start_vm_asks_once_for_the_vm_the_status_names() {
 }
 
 #[test]
-fn start_vm_takes_nothing_at_once_or_with_something_in_the_way() {
+fn the_vm_button_takes_nothing_at_once_or_with_something_in_the_way() {
     // A button that has only just appeared.
     let (mut app, rx) = app_with_start_button();
     let overlay = app.wm.overlay.as_mut().expect("an overlay");
@@ -7374,7 +7374,7 @@ fn start_vm_takes_nothing_at_once_or_with_something_in_the_way() {
 }
 
 #[test]
-fn start_vm_has_ctrl_enter_and_no_other_key() {
+fn the_vm_button_has_ctrl_enter_and_no_other_key() {
     use winit::keyboard::KeyCode;
     let mods = |shift, ctrl, alt, logo| crate::input::ModifiersState::new(shift, ctrl, alt, logo);
     let ctrl = mods(false, true, false, false);
@@ -7406,7 +7406,7 @@ fn start_vm_has_ctrl_enter_and_no_other_key() {
 }
 
 #[test]
-fn a_start_button_that_comes_back_has_only_just_appeared() {
+fn a_vm_button_that_comes_back_has_only_just_appeared() {
     let (mut app, rx) = app_with_start_button();
     let armed = |app: &WindowAppHandler| {
         let overlay = app.wm.overlay.as_ref().expect("an overlay");

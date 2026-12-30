@@ -376,7 +376,7 @@ fn save_password(running: &TestLoop) {
 /// A "Start VM" or "Resume VM" click goes to the running source, once, and after a switch
 /// to the new one, which decides by the VM's name.
 #[test]
-fn a_start_goes_once_to_the_current_source() {
+fn a_vm_click_goes_once_to_the_current_source() {
     let running = start(vec![desk(), game()], |_| {});
     wait_shown(&running, &[Connecting]);
     settle();

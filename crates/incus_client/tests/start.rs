@@ -189,6 +189,9 @@ fn nothing_is_sent_once_the_vm_is_in_another_state() {
         (103, StateAction::Start),
         (110, StateAction::Start),
         (113, StateAction::Start),
+        (106, StateAction::Start),
+        (107, StateAction::Start),
+        (111, StateAction::Unfreeze),
     ] {
         let fake = fake_with(code, StartMode::Succeed);
         assert_eq!(change(&fake, "desk", action), Ok(Changed::NotSent), "{code} {action:?}");

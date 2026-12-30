@@ -342,14 +342,27 @@ fn a_click_on_an_outdated_button_sends_nothing() {
     for (before, action, now, shown) in [
         (110, VmAction::Resume, 102, "VM is stopped"),
         (102, VmAction::Start, 110, "VM is paused"),
+        // Running already: the console opens and no status is left to show.
+        (110, VmAction::Resume, 103, ""),
+        (102, VmAction::Start, 103, ""),
     ] {
         let fake = FakeIncus::start();
         fake.set_vms(vec![vm("vm1", before)]);
         let mut feed = start(&fake);
         wait_status(&mut feed, |status| status.offered_action().is_some());
         fake.set_vms(vec![vm("vm1", now)]);
+        let asked = console_requests(&fake);
         feed.driver.change_vm("fake/default/vm1", action);
-        wait_status(&mut feed, |status| status.display() == shown);
+        if shown.is_empty() {
+            let began = Instant::now();
+            while console_requests(&fake) == asked {
+                let _ = core_pipeline::capture_and_split_planes(&mut feed.capture);
+                assert!(began.elapsed() < DEADLINE, "the console was not asked for");
+                std::thread::sleep(POLL);
+            }
+        } else {
+            wait_status(&mut feed, |status| status.display() == shown);
+        }
         assert!(fake.puts().is_empty(), "{before} {action:?}");
     }
 }
@@ -367,5 +380,7 @@ fn a_login_that_may_not_resume_says_so_and_offers_nothing() {
     });
     assert_eq!(said.display(), "This Incus login may not resume VMs");
     assert_eq!(said.offered_action(), None);
+    feed.driver.change_vm("fake/default/vm1", VmAction::Resume);
+    std::thread::sleep(Duration::from_millis(200));
     assert_eq!(fake.puts().len(), 1);
 }

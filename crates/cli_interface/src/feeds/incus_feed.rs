@@ -31,7 +31,7 @@ const OWN_END_GRACE: Duration = Duration::from_secs(5);
 /// The same after an opening that failed half way: the server waits this
 /// long for a console it granted and we never joined.
 const HALF_OPEN_GRACE: Duration = Duration::from_secs(12);
-/// How long the reason of a failed start stays before the server is asked
+/// How long the reason of a failed start or resume stays before the server is asked
 /// about the VM again; a server that went away would hide it at once.
 const CHANGE_PROBLEM_HOLD: Duration = Duration::from_secs(10);
 

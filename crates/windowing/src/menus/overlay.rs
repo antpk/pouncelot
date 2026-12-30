@@ -2096,7 +2096,7 @@ impl Overlay {
         let button = self
             .shown_vm_action()
             .map(|action| VmButton::new(p.ctx(), viewport, action, VM_BUTTON_PILL_TEXT_SIZE));
-        // Only a failed start's reason is long enough to need wrapping.
+        // Only a failed start's or resume's reason is long enough to need wrapping.
         let wrap_width = if matches!(status, NetworkFeedStatus::VmActionable { .. }) {
             viewport.width() - 2.0 * (OVERLAY_MARGIN + pill_padding(viewport, NETWORK_PILL_TEXT_SIZE).x)
         } else {

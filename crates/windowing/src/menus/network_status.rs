@@ -327,6 +327,8 @@ mod tests {
     #[test]
     fn start_and_resume_say_their_own_words() {
         use VmAction::{Resume, Start};
+        assert_eq!(Start.button_label(), "Start VM");
+        assert_eq!(Resume.button_label(), "Resume VM");
         let offered = |action, problem| NetworkFeedStatus::VmActionable {
             vm: "r/p/vm".to_string(),
             action,
