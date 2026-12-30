@@ -2104,7 +2104,7 @@ impl AudioPlaybackStream {
             Ok(()) => {
                 // Remember the open so a loss right after counts against
                 // it; there is nothing new to log.
-                let _ = reopener.pause.opened(now);
+                let _ = reopener.pause.opened(Instant::now());
                 OUTPUT_LOOK
             }
             Err(error) => {
@@ -4277,6 +4277,30 @@ mod tests {
             calls.load(Ordering::SeqCst),
             2,
             "the first open plus one blocked try"
+        );
+    }
+
+    /// Dropping a started player, without `stop`, ends the watch thread: the
+    /// thread holds the last copies of the opener, so the channel inside it
+    /// disconnects only once the thread is gone.
+    #[test]
+    fn dropping_a_started_player_ends_the_watch_thread() {
+        let (alive_tx, alive_rx) = std::sync::mpsc::channel::<()>();
+        let alive_tx = Mutex::new(alive_tx);
+        let mut playback = AudioPlaybackStream::with_opener(Arc::new(
+            move |_request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
+                let _keep = &alive_tx;
+                Err(AudioError::NoPlaybackDevice)
+            },
+        ));
+        playback.start().expect("start must succeed without an output");
+
+        drop(playback);
+
+        assert_eq!(
+            alive_rx.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+            "the watch thread must be gone, and the opener with it"
         );
     }
 
