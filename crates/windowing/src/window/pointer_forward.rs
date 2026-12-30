@@ -36,17 +36,13 @@ impl PointerForward {
     /// Queued events about to be appended to the same input can move
     /// egui's pointer somewhere else: a `PointerButton` carries its own
     /// position, and `release_egui_buttons` pushes `PointerMoved` far away.
-    /// When they do, forget what was last forwarded, so the real position
-    /// goes out on the next draw and egui's pointer comes back to it.
+    /// Remember where they leave it, so that the real position goes out on
+    /// the next draw only if it differs.
     pub fn note_queued(&mut self, queued: &[egui::Event]) {
-        let moves_the_pointer = queued.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }
-            )
-        });
-        if moves_the_pointer {
-            self.reset();
+        for event in queued {
+            if let egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } = event {
+                self.last = Some(*pos);
+            }
         }
     }
 
@@ -149,7 +145,7 @@ mod tests {
     /// remembered no more: the real position goes out on the next draw.
     /// Events that carry no position do not forget it.
     #[test]
-    fn queued_events_that_move_the_pointer_are_remembered_no_more() {
+    fn a_queued_event_decides_where_eguis_pointer_is() {
         let mut gate = PointerForward::default();
         let mut events: Vec<egui::Event> = Vec::new();
         let pos = egui::pos2(10.0, 10.0);
@@ -165,13 +161,18 @@ mod tests {
         }]);
         assert!(!gate.forward(pos, &mut events));
 
-        // A button press at its own position: egui's pointer moved there.
-        gate.note_queued(&[egui::Event::PointerButton {
+        // A button press where the pointer rests: nothing moved.
+        let press = |pos| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed: true,
             modifiers: egui::Modifiers::default(),
-        }]);
+        };
+        gate.note_queued(&[press(pos)]);
+        assert!(!gate.forward(pos, &mut events));
+
+        // A press somewhere else: egui's pointer moved there.
+        gate.note_queued(&[press(egui::pos2(20.0, 20.0))]);
         assert!(gate.forward(pos, &mut events));
 
         // The far-away move: same story.
