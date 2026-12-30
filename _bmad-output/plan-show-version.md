@@ -59,7 +59,7 @@ First pass, three lenses on another model (adversarial, edge cases, verification
 - low, patched: `--version | head -n 0` would panic on the closed pipe (release aborts).
 - low, patched: `wants_version` also looked at the program name, unlike the Windows check.
 - low, patched: other systems such as BSD were logged as "Linux".
-- low, deferred: on macOS, `--version` run from inside the app with redirected error output empties `pouncelot.log`; `--help` already does.
+- low, deferred: on macOS, `--version` run from inside the app with redirected error output replaces `pouncelot.log`; `--help` already does.
 - rejected: `--source --version` prints the version. `--help` behaves the same and no source is named like that.
 - false: the first log line is missing at stricter log levels. `pouncelot.log` is written on Windows and macOS only, where a start without a terminal logs at info; a user's own RUST_LOG is their choice.
 - false: the long dash left in the help text breaks on a Windows console. Rust writes console output as Unicode there.
@@ -98,3 +98,9 @@ Status: built
 - Diff read against `baseline_revision` 727f2a4: no Cargo.toml touched, no fixed version number in any test, log line and `--version` output plain ASCII.
 
 **Residual risks.** None known. The version row hides itself when no version is set, so the panel's default look is unchanged.
+
+Second pass (another model, fixed branch).
+
+- low, patched: the two "must not match" cases of `test_wants_version` put their word where the program name is, which is now skipped, so they checked nothing.
+- low, patched: the deferred macOS entry said the log ends up empty; it ends up with the new first line only.
+- rejected: `--help` and `--list-devices` still panic on a closed pipe. Older than this change.

@@ -330,8 +330,8 @@ mod tests {
         assert!(wants_version(&["pouncelot".into(), "--version".into()]));
         assert!(wants_version(&["pouncelot".into(), "-V".into()]));
         // Flags that merely contain "version" or start with "-V" must not trigger it.
-        assert!(!wants_version(&s("--versionx")));
-        assert!(!wants_version(&s("-Vx")));
+        assert!(!wants_version(&["pouncelot".into(), "--versionx".into()]));
+        assert!(!wants_version(&["pouncelot".into(), "-Vx".into()]));
         // The printed text is built from the package version, never a fixed number.
         assert_eq!(version_line(), format!("pouncelot {}", env!("CARGO_PKG_VERSION")));
     }

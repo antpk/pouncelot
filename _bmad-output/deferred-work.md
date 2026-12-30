@@ -7,7 +7,7 @@
   evidence: Unfinished stayed 0 or 1 with the software renderer at 57 draws a second; counting skipped draws on a real GPU while a source is on would settle it.
 
 - source_plan: `_bmad-output/plan-show-version.md`
-  summary: On macOS, `--version` and `--help` run from inside the app with redirected error output empty `pouncelot.log`.
+  summary: On macOS, `--version` and `--help` run from inside the app with redirected error output replace `pouncelot.log` with a new, nearly empty one.
   evidence: `mac_start::prepare` starts a new log for every run from the app and, unlike `windows_start`, does not except the arguments that only answer.
 
 - source_plan: `_bmad-output/plan-show-version.md`
