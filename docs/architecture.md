@@ -46,7 +46,7 @@ The fourteen crates live in `crates/`.
 | `moonlight_sys` | Raw FFI bindings to the vendored `moonlight-common-c` submodule (built via CMake). |
 | `pouncelot-config` | Shared configuration structs, defaults and validation rules. |
 | `pouncelot-types` | Shared `BufferPool`, `FrameHandle` and `PoolBuffer` types. |
-| `remote_input` | Synchronous window-to-driver input channel registry shared by VNC, SPICE and RDP sources. |
+| `remote_input` | Window-to-driver input channel registry that never waits, shared by VNC, SPICE and RDP sources. |
 | `spice_client` | SPICE source driver built on `spice-client-glib` (runs GLib on its own thread). |
 | `rdp_client` | RDP source driver built on the IronRDP crates, one connection per thread. |
 | `vnc_client` | VNC source driver (uses `vnc-rs`) running one connection per thread. |

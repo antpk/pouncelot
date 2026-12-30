@@ -57,7 +57,7 @@ Take the file for your system from the [newest release](https://github.com/antpk
 | System | File | How to start it |
 |---|---|---|
 | Linux (Ubuntu 22.04, Debian 12, Fedora or newer; SteamOS) | `pouncelot-*-x86_64.AppImage` | `chmod +x` the file, then open it. If nothing happens, run it with `--appimage-extract-and-run` |
-| Windows 10 and 11 | `pouncelot-*-windows-x86_64.zip` | Unpack the whole folder, then open `pouncelot.exe` |
+| Windows 11 (Windows 10 should work, but has not been tried) | `pouncelot-*-windows-x86_64.zip` | Unpack the whole folder, then open `pouncelot.exe` |
 | macOS 13 or newer, Apple processor | `pouncelot-*-macos-arm64.zip` | Unpack it and move Pouncelot to Applications, then see below |
 
 The downloads are not signed, so Windows and macOS warn the first time:
