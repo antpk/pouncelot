@@ -3,7 +3,7 @@ title: 'A VM paused while it is watched'
 type: bugfix
 ticket: ''
 created: '2026-12-30'
-status: in-review
+status: built
 baseline_revision: 'a1efc3b779ec5eefe93863f491b88ff4aa717369'
 route: full
 route_source: pinned
@@ -112,6 +112,7 @@ Lenses: B blind hunter (BMad's adversarial lens), E edge-case hunter, V verifica
 | A2 | The plan gave the wrong gaps after failures | low | patch | 10, 20, 40, 60 s |
 | A3 | "VM is paused" shows a moment without the button | low | reject | until the server has answered the next opening |
 | A4 | No one test from the screen to the button | low | reject | as T15; the real test covers the whole way |
+| Q | (Qwen, on the fixed branch; adversarial, edge-case and verification-gap lens files) No new findings | | | |
 
 ## Design Notes
 
