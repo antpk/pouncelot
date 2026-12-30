@@ -3,7 +3,7 @@ title: 'Holding Right Ctrl takes control only when pressed alone (T12d, 6.9)'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: in-review
+status: done
 baseline_revision: '20a44e633f985044b0a202b68bc961d38676161f'
 route: full
 route_source: auto
@@ -58,9 +58,9 @@ context: []
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] Task A: `crates/windowing/src/input/kvm_gesture.rs` -- `keys_down: Vec<PhysicalKey>` (capacity reserved once); `note_key(PhysicalKey, pressed)`; `forget_keys()`; a Right Ctrl press with another key down starts no hold and remembers `blocked: Option<Instant>`; `cancel()` clears `blocked`; a Right Ctrl release at least the hold time after `blocked` empties `keys_down`; unit tests for M1-M6. About 130 lines with tests.
-- [ ] Task B: `window.rs`, `window_tests.rs` -- call `note_key` for every `KeyboardInput` (synthetic and repeats too, before any early return) and in `forward_hook_record` before its early return; `forget_keys()` on focus loss and when `collect_hook_keys` reports lost keys; tests for M4, M7 and the hook path. About 90 lines.
-- [ ] Task C: `docs/configuration.md`, `README.md` -- say Right Ctrl must be held on its own.
+- [x] Task A: `crates/windowing/src/input/kvm_gesture.rs` -- `keys_down: Vec<PhysicalKey>` (capacity reserved once); `note_key(PhysicalKey, pressed)`; `forget_keys()`; a Right Ctrl press with another key down starts no hold and remembers `blocked: Option<Instant>`; `cancel()` clears `blocked`; a Right Ctrl release at least the hold time after `blocked` empties `keys_down`; unit tests for M1-M6. About 130 lines with tests.
+- [x] Task B: `window.rs`, `window_tests.rs` -- call `note_key` for every `KeyboardInput` (synthetic and repeats too, before any early return) and in `forward_hook_record` before its early return; `forget_keys()` on focus loss and when `collect_hook_keys` reports lost keys; tests for M4, M7 and the hook path. About 90 lines.
+- [x] Task C: `docs/configuration.md`, `README.md` -- say Right Ctrl must be held on its own.
 
 **Acceptance Criteria:**
 - WHEN another key is down as Right Ctrl goes down, the system shall not switch control, in both directions.
@@ -68,6 +68,11 @@ context: []
 - WHEN the window loses focus, the system shall count no key as down.
 
 ## Implementation Notes
+
+- Base moved to 20a44e6 (T12b rewrote its commits before its push).
+- Code by Qwen (tasks A, B and the review tests, thinking low); docs and triage by the orchestrating agent.
+- Final checks on ced0de6 (later commits are text only): `ci-local` commands 2314 passed, 0 failed, 59 ignored; `check-windows`, `check-macos`, `scripts/check-source-kinds.sh` and the build without `audio` passed; the new and gesture tests 30 times in a row.
+- Not tried on a real computer.
 
 ## Plan Change Log
 
@@ -92,6 +97,20 @@ Helium (`gemini-helium`), three BMad lenses over the change. A = adversarial, E 
 | V2: no test that the hook path counts keys with a list open | medium | patch (test) | filed evidence |
 | V3, V4, V5, V7: no tests for Right Ctrl in the list, unnamed keys, repeats, late release, quit hold | low | patch (test) | filed evidence |
 | V6: nothing tests the call in the winit event arm | medium | rejected | winit's `KeyEvent` cannot be built in a test; checked by reading |
+
+Qwen (`Qwen4-35B-A3B`), the same three lenses over the fixed branch. No finding needed a code change.
+
+| Finding | Verdict | Route | Evidence |
+|---|---|---|---|
+| Right Ctrl released with the settings open never reaches the hold | false | rejected | Opening them takes a key or mouse press, which ends the block; a press with them open never starts one |
+| A synthetic press with no release blocks for good | false | rejected | winit marks only its own focus gain and loss events as synthetic; injected keys arrive as ordinary ones, and focus loss forgets all |
+| Changing the gesture keeps counted keys | low | rejected | carried (A8) |
+| A new swallowed hook key without a mapping would not be counted | low | rejected | All four swallowed keys are mapped today |
+| The docs do not say that other actions end the recovery hold | low | patch (text) | Said now |
+| Right Ctrl under another physical key name would block itself | false | rejected | Such a press starts no hold at all, as before |
+| A stalled loop can end the recovery hold without forgetting | false | rejected | The key pressed meanwhile really is down |
+| No test for the gates before `on_key` | low | rejected | `KeyEvent` cannot be built; a test seam adds code |
+| No test that counted keys leave 3 x Right Ctrl alone | false | rejected | Its detector is a separate type that never sees the counted keys |
 
 ## Design Notes
 
