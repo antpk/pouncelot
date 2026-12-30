@@ -9,7 +9,7 @@ use core_pipeline::buffer_pool::{FramePool, DEFAULT_POOL_CAPACITY};
 use core_pipeline::VideoCaptureProvider;
 #[cfg(feature = "audio")]
 use core_pipeline::sound_feed::SoundFeed;
-use incus_client::api::{ApiError, StartError};
+use incus_client::api::{ApiError, ChangeError, Changed, StateAction};
 use incus_client::bridge::Bridge;
 use log::{info, warn};
 use pouncelot_config::{SourceKind, SpiceConfig, SpiceIncusConfig, SpiceLoginKind};
@@ -17,7 +17,7 @@ use pouncelot_config::{SourceKind, SpiceConfig, SpiceIncusConfig, SpiceLoginKind
 // sink is gated behind `audio` (row C7), and the sink itself is shared
 // with the RDP driver (T11 C1).
 use spice_client::{Endpoint, SoundSink, SpiceErrorHandle, SpiceProvider, SpiceTarget};
-use windowing::NetworkFeedStatus;
+use windowing::{NetworkFeedStatus, VmAction};
 
 #[cfg(feature = "audio")]
 use crate::driver_feed::sound_sink;
@@ -235,9 +235,9 @@ impl SourceDriver for SpiceDriver {
         self.password_saved = true;
     }
 
-    fn start_vm(&mut self, vm: &str) {
+    fn change_vm(&mut self, vm: &str, action: VmAction) {
         if let Some(Handle::Incus(handle)) = &self.handle {
-            handle.request_start(vm);
+            handle.request_change(vm, action);
         }
     }
 
@@ -292,12 +292,16 @@ pub(crate) fn start_incus(
             .ok_or(ApiError::NotFound)?;
         Ok((dir, found))
     };
-    let start = {
+    let change = {
         let (server, remote, project, instance) =
             (server.clone(), remote.clone(), project.clone(), instance.clone());
-        move || -> Result<(), StartError> {
+        move |action: VmAction| -> Result<Changed, ChangeError> {
             let (dir, found) = server(&remote)?;
-            incus_client::api::start_vm(&dir, &found, &project, &instance)
+            let action = match action {
+                VmAction::Start => StateAction::Start,
+                VmAction::Resume => StateAction::Unfreeze,
+            };
+            incus_client::api::change_vm(&dir, &found, &project, &instance, action)
         }
     };
     let open = move || -> Result<Box<dyn OpenConsole>, ApiError> {
@@ -315,7 +319,7 @@ pub(crate) fn start_incus(
         };
         Box::new(SpiceProvider::connect_with_sound(target, input, sound))
     };
-    IncusProvider::start(vm, open, start, start_screen)
+    IncusProvider::start(vm, open, change, start_screen)
 }
 
 #[cfg(test)]

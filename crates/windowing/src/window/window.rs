@@ -1832,17 +1832,17 @@ impl WindowManager {
         window.set_fullscreen(target);
     }
 
-    /// Ask the capture thread to start the VM the "Start VM" button is
-    /// about. The window only asks: nothing on screen changes until the
-    /// source says that it is starting.
-    fn start_shown_vm(&mut self) -> bool {
-        let vm = self
+    /// Ask the capture thread for what the button beside the VM's status
+    /// says, for the VM it is about. The window only asks: nothing on
+    /// screen changes until the source says that it is acting.
+    fn press_vm_button(&mut self) -> bool {
+        let offered = self
             .overlay
             .as_ref()
-            .and_then(|overlay| overlay.start_vm_armed(Instant::now()))
-            .map(str::to_owned);
-        let Some(vm) = vm else { return false };
-        self.send_capture_command(crate::live_apply::CaptureCommand::StartVm { vm });
+            .and_then(|overlay| overlay.vm_button_armed(Instant::now()))
+            .map(|(vm, action)| (vm.to_owned(), action));
+        let Some((vm, action)) = offered else { return false };
+        self.send_capture_command(crate::live_apply::CaptureCommand::ChangeVm { vm, action });
         true
     }
 
@@ -2876,10 +2876,10 @@ impl WindowManager {
                 Ok(()) if is_switch => self.pending_capture_apply = None,
                 Ok(()) => {}
                 Err(crossbeam_channel::TrySendError::Full(
-                    crate::live_apply::CaptureCommand::StartVm { .. },
+                    crate::live_apply::CaptureCommand::ChangeVm { .. },
                 )) => {
                     // The button stays; another click asks again.
-                    debug!("Capture channel full — StartVm dropped");
+                    debug!("Capture channel full — ChangeVm dropped");
                 }
                 // The keyboard already goes to the new source: the picture
                 // must follow, so a switch is kept and sent later.
@@ -4042,11 +4042,11 @@ impl WindowAppHandler {
         true
     }
 
-    /// Ctrl+Enter presses the "Start VM" button, only while it is drawn,
+    /// Ctrl+Enter presses the "Start VM" or "Resume VM" button, only while it is drawn,
     /// and never while the source is controlled or a list is open. The
     /// caller passes fresh presses only. Returns true when the press was
     /// used.
-    fn start_vm_hotkey(&mut self, code: Option<winit::keyboard::KeyCode>) -> bool {
+    fn vm_button_hotkey(&mut self, code: Option<winit::keyboard::KeyCode>) -> bool {
         use winit::keyboard::KeyCode;
         let mods = self.wm.input_manager.modifiers();
         let pressed = matches!(code, Some(KeyCode::Enter | KeyCode::NumpadEnter))
@@ -4055,13 +4055,13 @@ impl WindowAppHandler {
             && !mods.alt_key()
             && !mods.logo_key();
         if !pressed
-            || self.wm.bar_hits.start_vm.is_none()
+            || self.wm.bar_hits.vm_button.is_none()
             || self.wm.kvm_active_state()
             || self.wm.list_open()
         {
             return false;
         }
-        self.wm.start_shown_vm()
+        self.wm.press_vm_button()
     }
 
     /// The full screen hotkey leg of [`Self::handle_keyboard_input`]: only on
@@ -4157,8 +4157,8 @@ impl WindowAppHandler {
                 }
             }
             Some(BarAction::Fullscreen) => self.wm.toggle_fullscreen(),
-            Some(BarAction::StartVm) => {
-                self.wm.start_shown_vm();
+            Some(BarAction::VmButton) => {
+                self.wm.press_vm_button();
             }
             Some(BarAction::Quit) => {
                 info!("Quit clicked in the top bar - triggering graceful shutdown");
@@ -4558,7 +4558,7 @@ impl WindowAppHandler {
                 }
             }
 
-            if self.start_vm_hotkey(physical_key) {
+            if self.vm_button_hotkey(physical_key) {
                 return;
             }
 
@@ -5565,7 +5565,7 @@ enum BarAction {
     Control,
     Fullscreen,
     Quit,
-    StartVm,
+    VmButton,
 }
 
 /// The parsed full screen key and its name for the top bar. An older binding
@@ -5626,8 +5626,8 @@ fn bar_action_at(hits: &BarHits, pos: egui::Pos2) -> Option<BarAction> {
         Some(BarAction::Fullscreen)
     } else if hit(hits.quit) {
         Some(BarAction::Quit)
-    } else if hit(hits.start_vm) {
-        Some(BarAction::StartVm)
+    } else if hit(hits.vm_button) {
+        Some(BarAction::VmButton)
     } else {
         None
     }

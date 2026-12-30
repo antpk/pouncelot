@@ -744,10 +744,10 @@ pub enum CaptureCommand {
     /// order. `name` is the source's name in the runtime list: that list may
     /// not know the id yet, or know one whose edit was discarded.
     RetrySource { id: String, name: String },
-    /// The user pressed "Start VM" for the Incus VM
+    /// The user pressed "Start VM" or "Resume VM" for the Incus VM
     /// "remote/project/instance". It goes to the current source's driver,
-    /// which starts it only if it is still waiting on that VM.
-    StartVm { vm: String },
+    /// which acts only if it still offers that action for that VM.
+    ChangeVm { vm: String, action: crate::VmAction },
 }
 
 /// What the capture thread does with its running pipeline after an
@@ -822,7 +822,7 @@ pub fn latest_apply(
             CaptureCommand::Switch { feed, seq } => switches.push((pos, feed, seq)),
             CaptureCommand::RetrySource { id, name } => retries.push((id, name)),
             // Taken out of the batch by the capture thread itself.
-            CaptureCommand::StartVm { .. } => {}
+            CaptureCommand::ChangeVm { .. } => {}
             CaptureCommand::ApplySources { epoch, devices, active } => {
                 let keeps = match &best {
                     Some((best_epoch, ..)) => epoch >= *best_epoch,

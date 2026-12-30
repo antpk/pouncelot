@@ -116,7 +116,7 @@ struct State {
 }
 
 /// How the fake answers `PUT …/state` and the wait for its operation. It
-/// serves a start only for a stopped VM it knows.
+/// takes the request for any VM it knows, which runs once the wait says so.
 #[derive(Clone, Debug, Default)]
 pub enum StartMode {
     /// The wait answers success and the VM runs from then on.
@@ -451,6 +451,8 @@ async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, state: Arc<M
         let state = lock(&state);
         if method == "GET" && is_instance_list(&target) {
             (200, instance_list(&state.vms))
+        } else if let Some(found) = (method == "GET").then(|| one_instance(&state.vms, &target)).flatten() {
+            (200, found)
         } else {
             (404, NOT_FOUND.to_owned())
         }
@@ -670,11 +672,28 @@ fn instance_list(vms: &[FakeVm]) -> String {
     .to_string()
 }
 
+/// The answer of `GET /1.0/instances/<name>?project=<p>`; `None` for any
+/// other target and for a VM the server does not have.
+fn one_instance(vms: &[FakeVm], target: &str) -> Option<String> {
+    let (path, query) = target.split_once('?')?;
+    let name = path.strip_prefix("/1.0/instances/")?;
+    let project = query.strip_prefix("project=")?;
+    let vm = vms.iter().find(|vm| vm.name == name && vm.project == project)?;
+    let answer = serde_json::json!({
+        "type": "sync",
+        "status": "Success",
+        "status_code": 200,
+        "metadata": { "name": vm.name, "status_code": vm.status_code },
+    });
+    Some(answer.to_string())
+}
+
 /// The status text Incus uses for a status code.
 fn status_text(status_code: u16) -> &'static str {
     match status_code {
         102 => "Stopped",
         103 => "Running",
+        110 => "Frozen",
         _ => "Unknown",
     }
 }

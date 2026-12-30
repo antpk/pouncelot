@@ -10,7 +10,7 @@ use pouncelot_config::Edge;
 use windowing::network_status::StatusTone;
 use windowing::overlay::ErrorState;
 use windowing::welcome::{WelcomeRemote, WelcomeRemoteKind, WelcomeScreen};
-use windowing::{NetworkFeedStatus as Status, Overlay, StartProblem};
+use windowing::{NetworkFeedStatus as Status, Overlay, ActionProblem, VmAction};
 
 #[path = "support/draw.rs"]
 mod support;
@@ -139,27 +139,32 @@ fn cat_pages() {
     }
 }
 
-/// The "Start VM" button: in the middle box and beside the corner pill, in
+/// The "Start VM" and "Resume VM" buttons: in the middle box and beside the corner pill, in
 /// wide, narrow and small windows and at UI scale 2. Where it is offered it
 /// must be drawn inside the window.
 #[test]
-fn start_vm_pages() {
+fn vm_button_pages() {
     let Some(gpu) = gpu() else { return };
-    let offered = |problem| Status::VmStartable { vm: "r/default/vm".to_string(), problem };
-    let failed = StartProblem::Failed(
+    let offered = |action, problem| Status::VmActionable { vm: "r/default/vm".to_string(), action, problem };
+    let failed = ActionProblem::Failed(
         r#"Failed to start device "gpu": Required GPU device not found on this server"#.to_string(),
     );
-    let states = [
-        ("stopped", offered(None), true),
-        ("starting", Status::VmStarting, false),
-        ("failed", offered(Some(failed)), true),
-        ("server-gone", offered(Some(StartProblem::ServerGone)), true),
-        // As long as a reason gets (the client cuts it at 120 characters).
-        ("long-reason", offered(Some(StartProblem::Failed("no room left ".repeat(9)))), true),
-        ("not-allowed", offered(Some(StartProblem::NotAllowed)), false),
-        ("not-found", offered(Some(StartProblem::NotFound)), false),
-        ("timed-out", offered(Some(StartProblem::TimedOut)), true),
-    ];
+    let states = [(VmAction::Start, "start", "stopped"), (VmAction::Resume, "resume", "paused")]
+        .into_iter()
+        .flat_map(|(action, word, down)| {
+            let states = [
+                (down, offered(action, None), true),
+                (if word == "start" { "starting" } else { "resuming" }, Status::VmActing(action), false),
+                ("failed", offered(action, Some(failed.clone())), true),
+                ("server-gone", offered(action, Some(ActionProblem::ServerGone)), true),
+                // As long as a reason gets (the client cuts it at 120 characters).
+                ("long-reason", offered(action, Some(ActionProblem::Failed("no room left ".repeat(9)))), true),
+                ("not-allowed", offered(action, Some(ActionProblem::NotAllowed)), false),
+                ("not-found", offered(action, Some(ActionProblem::NotFound)), false),
+                ("timed-out", offered(action, Some(ActionProblem::TimedOut)), true),
+            ];
+            states.map(|(name, status, button)| (format!("{word}-{name}"), status, button))
+        });
     let sizes = [
         ([1280u32, 720], 1.0f32, "wide"),
         ([640, 720], 1.0, "narrow"),
@@ -176,8 +181,8 @@ fn start_vm_pages() {
                 let shot = Shot { size, scale, ..Default::default() };
                 let mut hit = None;
                 let place = if picture_shown { "corner" } else { "box" };
-                snapshot(&gpu, &format!("start-{name}-{place}-{suffix}"), &shot, &mut |ctx| {
-                    hit = overlay.render(ctx).start_vm;
+                snapshot(&gpu, &format!("{name}-{place}-{suffix}"), &shot, &mut |ctx| {
+                    hit = overlay.render(ctx).vm_button;
                 });
                 assert_eq!(hit.is_some(), button, "{name} {place} {suffix}");
                 if let Some(hit) = hit {

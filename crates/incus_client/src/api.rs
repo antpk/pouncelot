@@ -5,10 +5,10 @@
 //! list; [`list_all`] lists the machines of every server set up on
 //! this computer (task 1c-2). Every failure is an [`ApiError`] with a
 //! fixed text: no server answer, address or library text ever reaches
-//! an error or a log, except the short reason of a failed start
-//! ([`StartError::Failed`]), which is for the screen only. Only reading
-//! calls and `POST …/console` are made here, and one change:
-//! [`Server::start_vm`].
+//! an error or a log, except the short reason of a failed change
+//! ([`ChangeError::Failed`]), which is for the screen only. Only reading
+//! calls and `POST …/console` are made here, and one kind of change:
+//! [`Server::change_state`], with the actions of [`StateAction`].
 
 use std::path::Path;
 use std::sync::Arc;
@@ -68,9 +68,22 @@ pub enum ApiError {
 
 /// Every change of an instance's state this crate can ask for. The list is
 /// closed on purpose: no caller can name another action.
-#[derive(Clone, Copy)]
-enum StateAction {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateAction {
+    /// Start a stopped machine.
     Start,
+    /// Let a paused machine go on.
+    Unfreeze,
+}
+
+/// How a change that was asked for ended well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Changed {
+    /// The machine has been started or resumed, by this request or already.
+    Done,
+    /// The machine was no longer in the state the action is for: nothing
+    /// was sent.
+    NotSent,
 }
 
 impl StateAction {
@@ -78,28 +91,39 @@ impl StateAction {
     fn body(self) -> &'static str {
         match self {
             StateAction::Start => r#"{"action":"start"}"#,
+            StateAction::Unfreeze => r#"{"action":"unfreeze"}"#,
+        }
+    }
+
+    /// Whether a machine with this `status_code` still calls for the
+    /// action. A resume is sent only to a frozen (110) machine; a start to
+    /// none that runs (103), is ready (113) or is frozen.
+    fn wanted_in(self, status_code: u64) -> bool {
+        match self {
+            StateAction::Start => !matches!(status_code, 103 | 110 | 113),
+            StateAction::Unfreeze => status_code == 110,
         }
     }
 }
 
-/// How long a start may take before this crate stops waiting for it.
-const START_LIMIT: Duration = Duration::from_secs(90);
+/// How long a change of state may take before this crate stops waiting for it.
+const CHANGE_LIMIT: Duration = Duration::from_secs(90);
 
-/// How long one request for the start's operation waits on the server;
+/// How long one request for the change's operation waits on the server;
 /// below [`REQUEST_LIMIT`].
-const START_WAIT_SECS: &str = "5";
+const CHANGE_WAIT_SECS: &str = "5";
 
 /// The shortest time between two such requests, for a server that answers
 /// at once.
-const START_POLL: Duration = Duration::from_millis(500);
+const CHANGE_POLL: Duration = Duration::from_millis(500);
 
-/// The longest reason of a failed start, in characters.
+/// The longest reason of a failed change, in characters.
 const MAX_REASON: usize = 120;
 
-/// Why a virtual machine was not started.
+/// Why a virtual machine was not started or resumed.
 #[derive(Clone, Debug, thiserror::Error, PartialEq)]
-pub enum StartError {
-    /// This login may not start the machine (HTTP 401 or 403).
+pub enum ChangeError {
+    /// This login may not change the machine's state (HTTP 401 or 403).
     #[error("the server refused access")]
     Refused,
     /// No such instance.
@@ -107,23 +131,23 @@ pub enum StartError {
     NotFound,
     /// The server tried and failed. The reason is the server's, made short
     /// and without paths: for the screen, not for a log.
-    #[error("the start failed")]
+    #[error("the request failed")]
     Failed(String),
-    /// The server gave no answer, before or during the start.
+    /// The server gave no answer, before or during the change.
     #[error("the server cannot be reached")]
     ServerGone,
-    /// The start was not over within the time limit.
-    #[error("the start did not finish in time")]
+    /// The change was not over within the time limit.
+    #[error("the request did not finish in time")]
     TimedOut,
 }
 
-impl From<ApiError> for StartError {
-    fn from(error: ApiError) -> StartError {
+impl From<ApiError> for ChangeError {
+    fn from(error: ApiError) -> ChangeError {
         match error {
-            ApiError::Refused => StartError::Refused,
-            ApiError::NotFound => StartError::NotFound,
-            ApiError::Unreachable => StartError::ServerGone,
-            other => StartError::Failed(other.to_string()),
+            ApiError::Refused => ChangeError::Refused,
+            ApiError::NotFound => ChangeError::NotFound,
+            ApiError::Unreachable => ChangeError::ServerGone,
+            other => ChangeError::Failed(other.to_string()),
         }
     }
 }
@@ -305,34 +329,59 @@ impl Server {
         Ok(vms)
     }
 
-    /// Starts one virtual machine: one `PUT …/state` with the action
-    /// `start`, never repeated, then waits for the server to say how it
-    /// went. A machine that runs or is being started already is a success.
-    pub async fn start_vm(&self, project: &str, instance: &str) -> Result<(), StartError> {
-        self.start_vm_within(project, instance, START_LIMIT).await
-    }
-
-    /// [`Server::start_vm`] with another time limit; hidden, for tests only.
-    #[doc(hidden)]
-    pub async fn start_vm_within(
+    /// Starts or resumes one virtual machine: one `PUT …/state` with the
+    /// action, never repeated, then waits for the server to say how it
+    /// went. The machine's state is read first, and nothing is sent when it
+    /// no longer calls for the action. A machine that runs or is being
+    /// started already is a success.
+    pub async fn change_state(
         &self,
         project: &str,
         instance: &str,
+        action: StateAction,
+    ) -> Result<Changed, ChangeError> {
+        self.change_state_within(project, instance, action, CHANGE_LIMIT).await
+    }
+
+    /// [`Server::change_state`] with another time limit; hidden, for tests
+    /// only.
+    #[doc(hidden)]
+    pub async fn change_state_within(
+        &self,
+        project: &str,
+        instance: &str,
+        action: StateAction,
         limit: Duration,
-    ) -> Result<(), StartError> {
+    ) -> Result<Changed, ChangeError> {
         let deadline = tokio::time::Instant::now() + limit;
+        let segments = ["1.0", "instances", instance];
+        let query = [("project", project)];
+        let request = self.request(reqwest::Method::GET, &segments, &query, None, &[]);
+        let (status, body) = tokio::time::timeout_at(deadline, request)
+            .await
+            .map_err(|_| ChangeError::TimedOut)??;
+        // A read has no "done already" answer: an error is an error.
+        let answer = change_answer(status, &body)?.ok_or(ApiError::Protocol)?;
+        let code = answer
+            .get("metadata")
+            .and_then(|metadata| metadata.get("status_code"))
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(ApiError::Protocol)?;
+        if !action.wanted_in(code) {
+            return Ok(Changed::NotSent);
+        }
         let (status, body) = self
             .request(
                 reqwest::Method::PUT,
                 &["1.0", "instances", instance, "state"],
                 &[("project", project)],
-                Some(StateAction::Start.body().to_owned()),
+                Some(action.body().to_owned()),
                 &[("content-type", "application/json")],
             )
             .await?;
-        let answer = start_answer(status, &body)?;
+        let answer = change_answer(status, &body)?;
         // An error answer for a machine that is started already.
-        let Some(answer) = answer else { return Ok(()) };
+        let Some(answer) = answer else { return Ok(Changed::Done) };
         let operation = answer
             .get("metadata")
             .and_then(|metadata| metadata.get("id"))
@@ -343,31 +392,31 @@ impl Server {
         loop {
             let asked = tokio::time::Instant::now();
             if asked >= deadline {
-                return Err(StartError::TimedOut);
+                return Err(ChangeError::TimedOut);
             }
             let segments = ["1.0", "operations", operation.as_str(), "wait"];
-            let query = [("project", project), ("timeout", START_WAIT_SECS)];
+            let query = [("project", project), ("timeout", CHANGE_WAIT_SECS)];
             let request = self.request(reqwest::Method::GET, &segments, &query, None, &[]);
             let (status, body) = tokio::time::timeout_at(deadline, request)
                 .await
-                .map_err(|_| StartError::TimedOut)??;
+                .map_err(|_| ChangeError::TimedOut)??;
             // The operation is gone: the server was restarted meanwhile.
             if status == 404 {
-                return Err(StartError::ServerGone);
+                return Err(ChangeError::ServerGone);
             }
-            let Some(answer) = start_answer(status, &body)? else { return Ok(()) };
+            let Some(answer) = change_answer(status, &body)? else { return Ok(Changed::Done) };
             let metadata = answer.get("metadata").ok_or(ApiError::Protocol)?;
             let code = metadata.get("status_code").and_then(serde_json::Value::as_u64);
             match code.ok_or(ApiError::Protocol)? {
-                200 => return Ok(()),
+                200 => return Ok(Changed::Done),
                 // Below 200 the operation still runs.
                 100..=199 => {}
                 _ => {
                     let reason = metadata.get("err").and_then(serde_json::Value::as_str);
-                    return failed(reason.unwrap_or_default());
+                    return failed(reason.unwrap_or_default()).map(|()| Changed::Done);
                 }
             }
-            tokio::time::sleep_until((asked + START_POLL).min(deadline)).await;
+            tokio::time::sleep_until((asked + CHANGE_POLL).min(deadline)).await;
         }
     }
 
@@ -598,12 +647,12 @@ fn console_error(status: u16, body: &[u8]) -> ApiError {
     }
 }
 
-/// Reads one answer of a start: the parsed body of a success, `None` for
+/// Reads one answer of a change: the parsed body of a success, `None` for
 /// an error that says the machine is started already, else the error.
-fn start_answer(status: u16, body: &[u8]) -> Result<Option<serde_json::Value>, StartError> {
+fn change_answer(status: u16, body: &[u8]) -> Result<Option<serde_json::Value>, ChangeError> {
     match status {
-        401 | 403 => return Err(StartError::Refused),
-        404 => return Err(StartError::NotFound),
+        401 | 403 => return Err(ChangeError::Refused),
+        404 => return Err(ChangeError::NotFound),
         _ => {}
     }
     // The parse error is dropped on purpose: it can quote the body.
@@ -621,14 +670,14 @@ fn start_answer(status: u16, body: &[u8]) -> Result<Option<serde_json::Value>, S
     }
 }
 
-/// What the server's reason for not starting means: success when the
+/// What the server's reason for a failure means: success when the
 /// machine runs or another start of it runs already.
-fn failed(reason: &str) -> Result<(), StartError> {
+fn failed(reason: &str) -> Result<(), ChangeError> {
     let lower = reason.to_lowercase();
     if lower.contains("already running") || lower.contains(r#"busy running a "start""#) {
         return Ok(());
     }
-    Err(StartError::Failed(short_reason(reason)))
+    Err(ChangeError::Failed(short_reason(reason)))
 }
 
 /// The server's reason as one short line for the screen: paths and control
@@ -702,14 +751,20 @@ pub fn list_all(
     Ok(remotes.into_iter().zip(answers).collect())
 }
 
-/// [`Server::start_vm`] as an ordinary function, for a worker thread.
-pub fn start_vm(dir: &Path, remote: &Remote, project: &str, instance: &str) -> Result<(), StartError> {
+/// [`Server::change_state`] as an ordinary function, for a worker thread.
+pub fn change_vm(
+    dir: &Path,
+    remote: &Remote,
+    project: &str,
+    instance: &str,
+    action: StateAction,
+) -> Result<Changed, ChangeError> {
     let server = Server::new(dir, remote)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| StartError::ServerGone)?;
-    runtime.block_on(server.start_vm(project, instance))
+        .map_err(|_| ChangeError::ServerGone)?;
+    runtime.block_on(server.change_state(project, instance, action))
 }
 
 /// Maps a transport failure to the fixed error: a certificate problem

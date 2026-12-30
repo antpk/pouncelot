@@ -1579,12 +1579,12 @@ pub(crate) fn spawn_capture_thread(
                 // the existing switch logic against the (possibly new) list.
                 let cmds: Vec<windowing::live_apply::CaptureCommand> = feed_switch_rx.try_iter().collect();
                 if !cmds.is_empty() {
-                    // A start goes to the source that is current after the
-                    // batch's switches.
-                    let starts: Vec<String> = cmds
+                    // A start or resume goes to the source that is current
+                    // after the batch's switches.
+                    let changes: Vec<(String, windowing::VmAction)> = cmds
                         .iter()
                         .filter_map(|cmd| match cmd {
-                            CaptureCommand::StartVm { vm } => Some(vm.clone()),
+                            CaptureCommand::ChangeVm { vm, action } => Some((vm.clone(), *action)),
                             _ => None,
                         })
                         .collect();
@@ -1750,9 +1750,9 @@ pub(crate) fn spawn_capture_thread(
                             return_history.clear();
                         }
                     }
-                    for vm in starts {
+                    for (vm, action) in changes {
                         if let Some(driver) = &mut current.source.driver {
-                            driver.start_vm(&vm);
+                            driver.change_vm(&vm, action);
                         }
                     }
                     // A password was saved. That changes nothing in the source

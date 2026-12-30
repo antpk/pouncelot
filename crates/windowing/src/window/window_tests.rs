@@ -7301,17 +7301,19 @@ fn focus_loss_between_press_and_release_leaves_no_button_held() {
     assert!(!wm.dismiss_pending[egui::PointerButton::Primary as usize]);
 }
 
+/// The status of a VM that offers this action.
+fn offered(action: crate::VmAction) -> crate::NetworkFeedStatus {
+    crate::NetworkFeedStatus::VmActionable { vm: "r/default/vm".to_string(), action, problem: None }
+}
+
 /// A window that shows a stopped VM with its "Start VM" button, past the
 /// half second the button waits, and the commands it sends.
 fn app_with_start_button() -> (WindowAppHandler, crossbeam::channel::Receiver<crate::live_apply::CaptureCommand>) {
     let mut app = app_with_bar();
     let (tx, rx) = crossbeam::channel::unbounded();
     app.wm.set_feed_switch_tx(tx);
-    app.wm.set_network_status(Some(crate::NetworkFeedStatus::VmStartable {
-        vm: "r/default/vm".to_string(),
-        problem: None,
-    }));
-    app.wm.bar_hits.start_vm = rect(1100.0, 1200.0);
+    app.wm.set_network_status(Some(offered(crate::VmAction::Start)));
+    app.wm.bar_hits.vm_button = rect(1100.0, 1200.0);
     let overlay = app.wm.overlay.as_mut().expect("an overlay");
     overlay.backdate_network_animations(Duration::from_secs(1));
     (app, rx)
@@ -7320,7 +7322,7 @@ fn app_with_start_button() -> (WindowAppHandler, crossbeam::channel::Receiver<cr
 fn starts(rx: &crossbeam::channel::Receiver<crate::live_apply::CaptureCommand>) -> Vec<String> {
     rx.try_iter()
         .filter_map(|command| match command {
-            crate::live_apply::CaptureCommand::StartVm { vm } => Some(vm),
+            crate::live_apply::CaptureCommand::ChangeVm { vm, action } => Some(format!("{action:?} {vm}")),
             _ => None,
         })
         .collect()
@@ -7336,7 +7338,7 @@ fn a_click_on_start_vm_asks_once_for_the_vm_the_status_names() {
     app.handle_list_click(None, None);
     assert!(starts(&rx).is_empty());
     app.handle_list_click(None, Some(START_BUTTON));
-    assert_eq!(starts(&rx), ["r/default/vm"]);
+    assert_eq!(starts(&rx), ["Start r/default/vm"]);
 }
 
 #[test]
@@ -7345,10 +7347,7 @@ fn start_vm_takes_nothing_at_once_or_with_something_in_the_way() {
     let (mut app, rx) = app_with_start_button();
     let overlay = app.wm.overlay.as_mut().expect("an overlay");
     overlay.set_network_status(None);
-    overlay.set_network_status(Some(crate::NetworkFeedStatus::VmStartable {
-        vm: "r/default/vm".to_string(),
-        problem: None,
-    }));
+    overlay.set_network_status(Some(offered(crate::VmAction::Start)));
     app.handle_bar_click(START_BUTTON);
     assert!(starts(&rx).is_empty(), "at once");
 
@@ -7369,7 +7368,7 @@ fn start_vm_takes_nothing_at_once_or_with_something_in_the_way() {
 
     // The status has moved on: the old button's place does nothing.
     let (mut app, rx) = app_with_start_button();
-    app.wm.set_network_status(Some(crate::NetworkFeedStatus::VmStarting));
+    app.wm.set_network_status(Some(crate::NetworkFeedStatus::VmActing(crate::VmAction::Start)));
     app.handle_bar_click(START_BUTTON);
     assert!(starts(&rx).is_empty(), "starting");
 }
@@ -7381,7 +7380,7 @@ fn start_vm_has_ctrl_enter_and_no_other_key() {
     let ctrl = mods(false, true, false, false);
     let press = |app: &mut WindowAppHandler, held, code| {
         app.wm.input_manager.update_modifiers(held);
-        app.start_vm_hotkey(Some(code))
+        app.vm_button_hotkey(Some(code))
     };
 
     let (mut app, rx) = app_with_start_button();
@@ -7401,7 +7400,7 @@ fn start_vm_has_ctrl_enter_and_no_other_key() {
     set_kvm(&mut app.wm, true);
     assert!(!press(&mut app, ctrl, KeyCode::Enter), "during control");
     set_kvm(&mut app.wm, false);
-    app.wm.bar_hits.start_vm = None;
+    app.wm.bar_hits.vm_button = None;
     assert!(!press(&mut app, ctrl, KeyCode::Enter), "no button drawn");
     assert!(starts(&rx).is_empty());
 }
@@ -7411,7 +7410,7 @@ fn a_start_button_that_comes_back_has_only_just_appeared() {
     let (mut app, rx) = app_with_start_button();
     let armed = |app: &WindowAppHandler| {
         let overlay = app.wm.overlay.as_ref().expect("an overlay");
-        overlay.start_vm_armed(Instant::now()).is_some()
+        overlay.vm_button_armed(Instant::now()).is_some()
     };
     assert!(armed(&app));
     set_kvm(&mut app.wm, true);
@@ -7435,4 +7434,28 @@ fn a_start_button_that_comes_back_has_only_just_appeared() {
     app.wm.apply_list_action(crate::feed_menu::ListAction::Close);
     app.wm.sync_top_bar();
     assert!(!armed(&app), "right after the list");
+}
+
+/// The button changes under the pointer, from "Resume VM" to "Start VM" or
+/// back: a click meant for the old one does nothing, and a later click asks
+/// for what the button says then.
+#[test]
+fn a_button_with_a_new_label_has_only_just_appeared() {
+    use crate::VmAction::{Resume, Start};
+    for (old, new) in [(Resume, Start), (Start, Resume)] {
+        let (mut app, rx) = app_with_start_button();
+        let overlay = app.wm.overlay.as_mut().expect("an overlay");
+        overlay.set_network_status(Some(offered(old)));
+        overlay.backdate_network_animations(Duration::from_secs(1));
+        app.handle_bar_click(START_BUTTON);
+        assert_eq!(starts(&rx), [format!("{old:?} r/default/vm")]);
+        let overlay = app.wm.overlay.as_mut().expect("an overlay");
+        overlay.set_network_status(Some(offered(new)));
+        app.handle_bar_click(START_BUTTON);
+        assert!(starts(&rx).is_empty(), "{old:?} to {new:?}");
+        let overlay = app.wm.overlay.as_mut().expect("an overlay");
+        overlay.backdate_network_animations(Duration::from_secs(1));
+        app.handle_bar_click(START_BUTTON);
+        assert_eq!(starts(&rx), [format!("{new:?} r/default/vm")]);
+    }
 }
