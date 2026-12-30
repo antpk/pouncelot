@@ -173,6 +173,10 @@ pub struct SettingsPanel {
     streaming_by_id: Option<String>,
     /// Where the config lives, shown read-only in the Advanced section.
     config_path: Option<std::path::PathBuf>,
+    /// The program version, shown read-only in the Advanced section. Empty
+    /// hides the row. The panel outlives the page, so closing and reopening
+    /// the panel keeps it.
+    version: String,
     /// Explicit "Custom" resolution/FPS state of the card editor, reset
     /// when the selected source changes.
     editor_ui: crate::source_editor::EditorUi,
@@ -465,6 +469,11 @@ impl SettingsPanel {
     /// Tell the panel where the config file lives (Advanced section).
     pub fn set_config_path(&mut self, path: Option<std::path::PathBuf>) {
         self.config_path = path;
+    }
+
+    /// Tell the panel which program version to show (Advanced section).
+    pub fn set_version(&mut self, version: String) {
+        self.version = version;
     }
 
     /// Esc / close button. Closes at once when clean, else asks.
@@ -963,6 +972,7 @@ impl SettingsPanel {
                     s,
                     &mut self.working,
                     self.config_path.as_deref(),
+                    (!self.version.is_empty()).then_some(self.version.as_str()),
                     errors,
                 )
             }
@@ -3780,6 +3790,12 @@ mod tests {
         let mut panel = opened_abc();
         panel.select_section(Section::InputHotkeys);
         check(&mut panel, "Input & hotkeys", "Wait for a lost source");
+
+        // The Advanced page names the program version in its last row.
+        let mut panel = opened_abc();
+        panel.select_section(Section::Advanced);
+        panel.set_version("9.9.9-test".to_string());
+        check(&mut panel, "Advanced", "9.9.9-test");
 
         for tab in AddChooserTab::ALL {
             let mut panel = opened_abc();

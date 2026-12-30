@@ -24,6 +24,7 @@ POUNCELOT_MOCK=1 pouncelot
 | `--duration <N>` | Duration in seconds for `--benchmark` (default: `5.0`) |
 | `pair <host[:port]>` | Pair with a Sunshine/GameStream host (default port `47989`) and exit. Must come first |
 | `-h`, `--help` | Print help text and exit |
+| `-V`, `--version` | Print the program version and exit |
 
 ## Environment Variables
 

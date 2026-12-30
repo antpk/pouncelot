@@ -16,8 +16,15 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 /// The arguments that answer in the terminal instead of opening a window.
-const TERMINAL_ARGS: [&str; 5] =
-    ["--help", "-h", "--list-devices", "--benchmark", "--generate-config"];
+const TERMINAL_ARGS: [&str; 7] = [
+    "--help",
+    "-h",
+    "--version",
+    "-V",
+    "--list-devices",
+    "--benchmark",
+    "--generate-config",
+];
 
 fn answers_in_terminal(args: &[String]) -> bool {
     args.get(1).is_some_and(|arg| arg == "pair")
@@ -93,6 +100,8 @@ mod tests {
         let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
         assert!(answers_in_terminal(&args(&["pouncelot", "pair", "host"])));
         assert!(answers_in_terminal(&args(&["pouncelot", "--help"])));
+        assert!(answers_in_terminal(&args(&["pouncelot", "--version"])));
+        assert!(answers_in_terminal(&args(&["pouncelot", "-V"])));
         assert!(!answers_in_terminal(&args(&["pouncelot"])));
         assert!(!answers_in_terminal(&args(&["pouncelot", "--source", "pair"])));
     }

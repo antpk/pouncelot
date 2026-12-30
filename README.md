@@ -69,7 +69,7 @@ SPICE and Incus virtual machines have sound too; it has been heard once, from a 
 
 So far, capture cards work only on Linux, SPICE is not tested on a real Windows computer, and Incus on Windows has only been tried in a Windows 11 VM.
 
-If something goes wrong, `pouncelot.log` helps. Each start replaces it, so copy it before you open Pouncelot again. It is in `%LOCALAPPDATA%\Pouncelot` on Windows and in `~/Library/Application Support/pouncelot` on macOS.
+If something goes wrong, `pouncelot.log` helps. Its first line names the version and the system, so a bug report can say which build it is about. Each start replaces it, so copy it before you open Pouncelot again. It is in `%LOCALAPPDATA%\Pouncelot` on Windows and in `~/Library/Application Support/pouncelot` on macOS.
 
 ## First steps
 
