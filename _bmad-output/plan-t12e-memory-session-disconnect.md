@@ -10,7 +10,7 @@ route_source: auto
 risk: 'medium'
 review: none
 review_source: pinned
-lenses_ran: []
+lenses_ran: [adversarial, edge-case-hunter, verification-gap]
 review_loop_iteration: 0
 context: []
 followup_review_recommended: false
@@ -168,3 +168,28 @@ Tasks (b) and (c) of T12e implemented on top of task (a) (commit `252008d`), lef
 ## Plan Change Log
 
 ## Review Triage Log
+
+| Lens | Finding | Verdict | Route | Evidence |
+|---|---|---|---|---|
+| edge | The new per-frame `Device::poll` aborts the app when the device is lost | high | patch | wgpu 30 treats a poll error it cannot name as fatal (panic, release aborts), while submit and present ignore a lost device. Fixed: `Instance::poll_all`, which ignores a failing device. |
+| edge, verification-gap | With the device lost and the limit reached, `render()` returns early for good; the comment claiming recovery is wrong | low | reject | The app never recreates a lost device, so nothing could be drawn without the limit either; events and closing do not pass through this path. The wrong comment was removed with the fix above. |
+| edge | A completion callback that is dropped uncalled leaks a slot | low | reject | Only possible when the device itself is gone. |
+| edge | A queued `PointerGone` is not handled by `note_queued` | false | reject | Nothing in the windowing crate queues `PointerGone`. |
+| edge | A NaN pointer position is forwarded on every draw | false | reject | The position is the window system's cursor position divided by a non-zero scale. |
+| edge | `wait_words` has a catch-all arm | low | reject | It only words a log line. |
+| verification-gap | No test observes the Incus waiting line | low | reject | Log line only; a test needs a log capture harness. |
+| verification-gap | Nothing tests that `render()` uses the in-flight limit | medium | defer | `render()` needs a window and a GPU; the limit is unit tested and the wiring is checked by the measurement in the VM. |
+| verification-gap | Nothing tests that `render()` uses `PointerForward` | medium | defer | Same reason; the type is tested against a real egui context. |
+| adversarial | With the device lost and two pictures unfinished, the limit never opens again, with no log line | low | reject | Same as the edge and verification-gap row above: a lost device is never recreated, so nothing can be drawn either way. |
+| adversarial | A completion callback that is dropped uncalled leaks a slot | low | reject | As the edge row above. |
+| adversarial | `Renderer::in_flight` is public and a skipped draw is not logged | low | reject | One caller; the screenshot path waits for its own work. A log or a wrapper adds code for no case seen. |
+| adversarial | A draw skipped at the limit waits for the next 15 ms retry, not for the GPU to finish | low | reject | Only at the limit, which the connected runs never reached; waking from the callback needs new plumbing. |
+| adversarial | A limit of 2 may be reached on healthy GPUs and drop frames | maybe-false | defer | Unfinished stayed 0 or 1 on the software renderer; not counted on a real GPU. Medium if true, unverified. |
+| adversarial | Closing queues behind posted redraws | low | reject | `render()` does not block at the limit, so the queued events drain at once. The order of events is unchanged. |
+| adversarial | A click makes the next draw send the same pointer position again | low | patch | Fixed: `note_queued` remembers the queued position instead of forgetting. |
+| adversarial | The pointer position goes to egui before the queued button events, which can cancel a click | maybe-false | reject | The order is the one before this change; it needs a move between the click and the draw. Low if true. |
+| adversarial | A NaN position is forwarded on every draw | false | reject | As the edge row above. |
+| adversarial | No test runs hover, clicks or tooltips with the forwarding | low | reject | An unchanged position is the only thing skipped, and egui keeps it. |
+| adversarial | No test covers the skipped draw in `render()` | medium | defer | Same as the verification-gap rows above. |
+| adversarial | No log line when a wait ends | low | patch | Fixed: one line when the console opens after a wait. |
+| adversarial | `wait_words` has a catch-all arm | low | reject | As the edge row above. |
