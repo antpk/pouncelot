@@ -122,6 +122,14 @@ Verdicts: 0 high, 0 medium, low patched 13, rejected 12, deferred 0.
 | Box width changes between two states (IA) | low | reject | The text changes, and the box stays centred. |
 | Plan text of task 1 is stale (BH) | low | reject | Plan files are the record of their task. |
 
+### Pass 2 (Qwen, on the fixed branch)
+
+Verdicts: 0 high, 0 medium, 1 low.
+
+| Finding | Verdict | Route | Evidence / action |
+|---|---|---|---|
+| A failed message that also asks for something has no cat, and no test says so | low | patch | It asks the user, so no cat; added to the test of asking pages. |
+
 
 ## Design Notes
 

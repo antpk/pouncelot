@@ -176,6 +176,11 @@ fn pages_that_ask_for_something_keep_their_pill_and_get_no_cat() {
             tone: StatusTone::Waiting,
             request: Some("Unlock it".to_string()),
         },
+        NetworkFeedStatus::Message {
+            text: "The certificate has changed".to_string(),
+            tone: StatusTone::Failed,
+            request: Some("Check it".to_string()),
+        },
     ];
     for status in asking {
         let text = status.display();
