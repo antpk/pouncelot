@@ -377,6 +377,9 @@ impl Opener {
                         _hold: hold,
                     };
                     lock(&self.handle.0).status = None;
+                    if last_wait_status.is_some() {
+                        log::info!("incus {}: console open, no longer waiting", self.vm);
+                    }
                     // With the provider gone, the console is closed here.
                     let _ = tx.send(console);
                     return;
