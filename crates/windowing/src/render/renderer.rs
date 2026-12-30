@@ -6,6 +6,7 @@ use std::fs::File;
 use std::sync::Arc;
 
 use log::{debug, error, info, log_enabled, warn};
+use crate::in_flight::InFlight;
 use crate::window_surface::WindowSurface;
 use wgpu::{
     util::DeviceExt, CompositeAlphaMode, Extent3d, Face, FilterMode, IndexFormat, LoadOp,
@@ -316,6 +317,10 @@ pub struct Renderer {
     /// Currently active YUV conversion settings — used to pick the right pipeline.
     active_matrix: device_manager::YuvColorMatrix,
     active_range: device_manager::YuvColorRange,
+    /// Submitted-but-unfinished pictures, limited so a screen that does not
+    /// pace drawing cannot pile submissions up without limit (T12e).
+    /// A fresh renderer starts at zero.
+    pub in_flight: InFlight,
 }
 
 impl Renderer {
@@ -744,6 +749,7 @@ impl Renderer {
             brightness_offset,
             active_matrix: default_matrix,
             active_range: default_range,
+            in_flight: InFlight::new(),
         }
     }
 

@@ -32,6 +32,8 @@ pub mod trigger_latency;
 pub mod state_saver;
 #[path = "render/renderer.rs"]
 pub mod renderer;
+#[path = "render/in_flight.rs"]
+pub mod in_flight;
 #[path = "window/window_surface.rs"]
 pub mod window_surface;
 #[cfg(target_os = "macos")]

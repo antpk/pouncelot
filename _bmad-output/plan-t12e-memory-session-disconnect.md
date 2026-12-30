@@ -80,7 +80,7 @@ This fits C1 and C7 better than C2, C3 and C5. It does not prove them. In the wg
 
 Approved by the hub thread, which gave the order; each is its own commit.
 
-- [ ] (a) new `crates/windowing/src/render/in_flight.rs`, `renderer.rs`, `window.rs` -- count submitted and finished; with 2 unfinished, `render()` returns before the upload, leaving `frame_dirty` and `new_frame_pending` set; poll the device without blocking first
+- [x] (a) new `crates/windowing/src/render/in_flight.rs`, `renderer.rs`, `window.rs` -- count submitted and finished; with 2 unfinished, `render()` returns before the upload, leaving `frame_dirty` and `new_frame_pending` set; poll the device without blocking first
 - [ ] (b) `window.rs` -- give egui the pointer position only when it changed (and again to a new egui context)
 - [ ] (c) `incus_feed.rs` -- one log line each time the waiting status changes
 
@@ -100,6 +100,25 @@ Limit 2: one being drawn and one queued, matching `desired_maximum_frame_latency
 - in the VM: source off, connected, RDP closed 2-3 min, connected again, close by hand
 
 ## Implementation Notes
+
+**Task (a) implemented 2026-12-30** (branch `fix/memory-session-disconnect`, baseline `6ee7099`; not committed).
+
+Files touched:
+
+- `crates/windowing/src/render/in_flight.rs` (new, 98 lines) — `InFlight` counter: `MAX_IN_FLIGHT = 2`, `may_submit()`, `unfinished()`, `submit()` returning a `Send + 'static` finish closure that owns an `Arc<AtomicUsize>` clone (valid on another thread and after the counter is dropped). Four unit tests in the same file, all passing.
+- `crates/windowing/src/lib.rs` (+2) — `#[path = "render/in_flight.rs"] pub mod in_flight;` next to the renderer declaration.
+- `crates/windowing/src/render/renderer.rs` (+6) — `pub in_flight: InFlight` field on `Renderer`, initialised `InFlight::new()` in `with_config`, so every renderer starts at zero.
+- `crates/windowing/src/window/window.rs` (+22) — in `render()`: after the `frame_dirty` check and before any texture upload, `let _ = renderer.device.poll(wgpu::PollType::Poll);` (never waiting) then `if !renderer.in_flight.may_submit() { return; }`; right after `renderer.queue.submit(...)` in the same function, `renderer.queue.on_submitted_work_done(renderer.in_flight.submit())`.
+
+Decisions and checks:
+
+- The early return sits before the `new_frame_pending` upload block, so a skipped picture writes nothing to the queue and `frame_dirty`/`new_frame_pending` both stay set.
+- **Retry path verified for every bail-out:** `about_to_wait` computes `present_owed = self.frame_dirty` and feeds it into `overlay_redraw_due(..., generation_changed || present_owed || list_open, ...)`. Because `present_owed` is OR-ed into the `generation_changed` argument, `overlay_redraw_due` returns true (throttled to 15 ms via `last_overlay_redraw`) whenever `frame_dirty` is set — including after this new return, and the same holds for the existing acquire Timeout/Occluded/Outdated/Lost bail-outs. `last_overlay_redraw` only advances when a redraw is actually requested or a present succeeds, so the retry cannot be starved. The newest picture is therefore drawn as soon as a slot frees, with no new event from the source.
+- Poll result ignored with `let _ =`: a poll error means the device is gone, and the existing acquire/present paths report and recover from that.
+- `capture_frame_ppm` also submits, but it is the screenshot path, not `render()`; per the story only `render()`'s submit is registered.
+- No new dependencies; no `cargo fmt` run.
+
+Verification run: `make native-check` clean (only the pre-existing `Rejected` dead-code warning in `cli_interface`); `cargo test -p windowing -- --test-threads=1` with `DISPLAY=:99` — 1010 lib + 7 + 4 + 7 + 23 + 3 + 1 tests, all passing, including the four new `in_flight` tests and both overlay render snapshot suites; `make check-windows` and `make check-macos` both finish clean. The in-VM disconnect measurement (source off, RDP closed, close by hand) is still outstanding — it needs the Windows VM.
 
 ## Plan Change Log
 

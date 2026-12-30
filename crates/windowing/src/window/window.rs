@@ -3502,6 +3502,21 @@ impl WindowAppHandler {
                 return;
             }
 
+            // T12e task (a): never let more than MAX_IN_FLIGHT pictures be
+            // submitted and unfinished. Poll WITHOUT waiting so finished
+            // pictures release their slot, then refuse to draw another when
+            // the limit is reached. Nothing is written to the queue for a
+            // skipped picture: frame_dirty and new_frame_pending stay set,
+            // and about_to_wait's present_owed path re-requests a redraw at
+            // the throttled rate until one is drawn, so the newest picture
+            // follows without a new event from the source.
+            // Poll errors mean the device is gone; the acquire/present paths
+            // below already report and recover from that.
+            let _ = renderer.device.poll(wgpu::PollType::Poll);
+            if !renderer.in_flight.may_submit() {
+                return;
+            }
+
             // Update persistent frame texture(s) if new frame available.
             // YUV path: uv_plane non-empty → two-plane upload + GPU-side conversion.
             // RGBA fallback: uv_plane empty → existing single-texture upload.
@@ -3866,6 +3881,12 @@ impl WindowAppHandler {
                 let encode_elapsed = t_encode.elapsed();
                 let t_submit = std::time::Instant::now();
                 renderer.queue.submit(encoders.into_iter());
+
+                // T12e task (a): release this picture's in-flight slot when
+                // the GPU has finished it. The callback runs during a later
+                // device.poll, on the window thread.
+                let work_done = renderer.in_flight.submit();
+                renderer.queue.on_submitted_work_done(work_done);
 
                 // Release textures egui no longer needs AFTER the submit: the
                 // command buffers referencing them may still be in flight.
