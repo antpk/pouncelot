@@ -207,3 +207,7 @@
 - source_plan: `_bmad-output/plan-t13-windows-incus.md`
   summary: Incus servers from the client's system-wide settings are not listed.
   evidence: Found by reading Incus. The client adds the remotes of `/etc/incus/config.yml` (folder set by `INCUS_GLOBAL_CONF`) to the user's own; Pouncelot reads only the user's.
+
+- source_plan: `_bmad-output/plan-t12c-sound-output-reopen.md`
+  summary: On Windows, the thread that reopens the sound output uses cpal's shared device list object and waits for Windows without a time limit.
+  evidence: Not verified either way (review findings E10 and E11). The owner's check over Remote Desktop settles the first; a log with the output lost and no later try would show the second.

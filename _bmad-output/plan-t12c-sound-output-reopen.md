@@ -3,14 +3,14 @@ title: 'T12c: the sound comes back when the sound output was gone'
 type: bugfix
 ticket: ''
 created: '2026-12-29'
-status: ready-for-dev
+status: done
 baseline_revision: '9264ed514ed2a86606a61fdf3d8d384184e10968'
 route: full
 route_source: auto
 risk: medium
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [adversarial, edge-case-hunter, verification-gap]
 review_loop_iteration: 0
 context: []
 ---
@@ -69,11 +69,11 @@ context: []
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] A. `crates/core_pipeline/src/output_watch.rs` (new, `#[cfg(feature = "audio")]`, private) with tests -- two small things without cpal:
+- [x] A. `crates/core_pipeline/src/output_watch.rs` (new, `#[cfg(feature = "audio")]`, private) with tests -- two small things without cpal:
   - `RetryPause`: plain values and `Instant`s passed in; answers how long to wait and whether this loss is to be logged (P1, P7, P8).
   - `OutputWatch`: runs a `FnMut() -> Duration` on a named thread, waits that long between calls, ends at once when stopped or dropped, and waits 1 s at most for the thread (P9, P10).
-- [ ] B. `crates/core_pipeline/src/audio.rs` with tests -- `AudioPlaybackStream` keeps `stream`, `active` and the ring in shared state, opens through one function that tests can replace, and uses A. `AudioPipeline::start` goes on without an output (P1 to P11).
-- [ ] C. `docs/configuration.md`, the initiative file (row T12c, item 5.13, owner check).
+- [x] B. `crates/core_pipeline/src/audio.rs` with tests -- `AudioPlaybackStream` keeps `stream`, `active` and the ring in shared state, opens through one function that tests can replace, and uses A. `AudioPipeline::start` goes on without an output (P1 to P11).
+- [x] C. `docs/configuration.md`, the initiative file (row T12c, item 5.13, owner check).
 
 **Acceptance Criteria:**
 - WHEN the output is lost and one is there again, the player shall play the current source without a restart.
@@ -85,9 +85,46 @@ context: []
 - 2026-12-29: the planning thread approved the fix and its points for the owner; this plan is that list. "Changing the source ends the tries" was one of the points. The player is shared by all sources, so a change of source must not end them: the new source needs the output as well. Only the ring is swapped (P5).
 - There is no volume or mute in the player, and switching sound off needs a restart, so neither needs a rule here.
 
+- 2026-12-30: built by Qwen (low thinking) in five tasks, one behaviour each: A1, A2, B1, B2, B3 (`plan-t12c-task-*.md`). Task B was split in three.
+- A changed default output, a headset pulled or a Remote Desktop connection all reach the player as a stream error on the three systems; only the RDP case was seen on a real computer.
+
 ## Plan Change Log
 
 ## Review Triage Log
+
+Lenses: adversarial (`bmad-review/references/lens-adversarial.md`, Gemini Helium, high), edge-case-hunter (`bmad-build/review-prompts/edge-case-hunter.md`, Gemini Helium, high), verification-gap (`bmad-build/review-prompts/verification-gap.md`, Qwen, medium, after the fixes of the first two, so it read them too). Gemini Helium (medium) read the last one-line fix.
+
+Patched in `ece6d03` and `7557a3c`; `6b89000` only clears clippy warnings in the new code.
+
+Adversarial (A) and edge-case (E) findings:
+
+| # | Finding | Verdict | Route and evidence |
+|---|---|---|---|
+| A1, E9 | A named output device is looked for on a thread where COM was not set up (Windows) | medium | Patched: cpal's `Devices::new` does not set COM up, `default_output_device` does, so it is asked first. |
+| A2 | cpal can panic on Windows while a device disappears, and more calls now run | low | Rejected: the default output, the usual case, takes no property read; the calls are cpal's, the same as at program start. |
+| A3, E4 | The ring can be read between `play` and the emptying after it | low | Patched: emptied right before `play` as well. |
+| A4, E1, E2 | A try that outlives `stop` can write `active` of a later `start` | low | Rejected: no caller starts a stopped player again (`AudioPipeline::start` makes a new one). |
+| A5 | The same for the dead stream it takes out | low | Rejected: same reason. |
+| E3 | A stop just before the opener still opens a device | low | Rejected: the stream is dropped unused; nothing else happens. |
+| A6, E6 | "The sound output is back" even if the stream died while opening | low | Rejected: errors come from the stream's own thread after `play`, so the check would rarely see them; not counting the open would stop the pauses from growing. |
+| A7, E7 | The 10 s count from before a slow open | low | Patched for "worked 10 s" (`opened` gets the time after the open). The quiet window of the handler still starts before the open: at most one extra error line. |
+| A8, E8 | No stream and no watch thread if the thread cannot be started | low | Rejected: not met in practice, and a warning says so. |
+| A9 | The "back" line does not name the device | low | Rejected: the device and format are logged at `debug`. |
+| A10 | "Restart now" while a detached thread holds the device | false | Restart replaces the program; the system closes its devices. |
+| A11, E5 | The dead and the late stream are not paused before the drop, unlike `stop` | low | Patched, with two assertions that failed first. |
+| A12 | The late-stream test does not check that nothing was installed | low | Patched: assertion added. |
+| E10 | cpal's device enumerator is shared across threads in single-threaded COM apartments | maybe-false | Deferred, not verified: cpal itself uses it from its own threads, as its comments say; the owner's RDP check on a Windows computer settles it. |
+| E11 | No time limit on Windows' device activation, so a try could wait for ever | maybe-false | Deferred: Windows always calls the completion handler; passing a limit would also change ALSA's behaviour. `stop` waits 1 s at most either way. |
+
+Verification-gap (V) findings:
+
+| # | Finding | Verdict | Route and evidence |
+|---|---|---|---|
+| V1 | No test drops a started player without `stop` | low | Patched: test added. Its demonstration was not right: `OutputWatch`'s own `Drop` ends the thread too. |
+| V2 | The first open still counts the 10 s from before the open | low | Patched in `start`. |
+| V3 | The handler's quiet window starts before the open | low | Rejected: a reopen takes milliseconds; at most one extra error line. |
+| V4 | `is_active` is true while a slow open runs | low | Rejected: no production code asks during a try; the capture side does the same. |
+| V5 | No test sends `RealtimeDenied` | false | The news rule is older than this change and has its own test. |
 
 ## Design Notes
 
