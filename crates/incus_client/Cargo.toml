@@ -1,6 +1,6 @@
 [package]
 name = "incus_client"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Incus source picker (story 1a): reads the Incus client's config.yml and lists its remotes"
