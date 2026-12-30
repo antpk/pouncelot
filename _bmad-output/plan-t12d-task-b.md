@@ -4,7 +4,7 @@ type: feature
 ticket: ''
 created: '2026-12-30'
 status: built
-baseline_revision: '02b48caf9fdc9f80e3f090c3cf21c51e40e7c10d'
+baseline_revision: 'd9d5312'
 route: oneshot
 route_source: pinned
 risk: medium

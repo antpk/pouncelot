@@ -3,14 +3,14 @@ title: 'Holding Right Ctrl takes control only when pressed alone (T12d, 6.9)'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: in-progress
-baseline_revision: 'acb22d948a6dac438faf1608b111d16934d1355e'
+status: in-review
+baseline_revision: '20a44e633f985044b0a202b68bc961d38676161f'
 route: full
 route_source: auto
 risk: medium # a mistake can lock a person in (cannot leave control) or out
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: ['adversarial', 'edge-case', 'verification-gap']
 review_loop_iteration: 0
 context: []
 ---
@@ -73,6 +73,26 @@ context: []
 
 ## Review Triage Log
 
+Helium (`gemini-helium`), three BMad lenses over the change. A = adversarial, E = edge cases, V = verification gaps. No finding needed a code change.
+
+| Finding | Verdict | Route | Evidence |
+|---|---|---|---|
+| A1/E1: Windows hook key still down when control ends stays counted | low | rejected | Needs a swallowed key held while control ends another way; the second try fixes it; a fix adds branches |
+| A2, A3/E2, E3, E-claims on limits: Wayland and macOS report no keys held at focus gain | low | patch (text) | True; said in docs and Design Notes. Guessing from modifier state risks locking a person out |
+| A4/E4, E11: macOS can drop a key release (IME, flagsChanged) | maybe-false, low | rejected | Would need a real Mac; the second try recovers |
+| A5/E5: hook queue overflow forgets keys just before Right Ctrl | low | rejected | Needs more than 128 key events between two ticks |
+| A6/E6: stale blocked press behind a modal | false | rejected | Every way to open one is a key or mouse press, which ends the block; presses while open never reach `on_key` |
+| A7/E8: a release lost during a top bar drag stays counted | low | rejected | Planned: a drag keeps the keys; the second try recovers |
+| A8/E9: changing the gesture keeps counted keys | low | rejected | They are accurate if releases arrived |
+| A9/E10: key list has no cap | low | rejected | Bounded by the distinct keys of a keyboard |
+| A10: a blocked hold shows nothing | false | rejected | The intent excludes a new notice; docs say how to recover |
+| A11/E7: a swallowed key with an odd scan code is not counted | low | rejected | Such a key is not forwarded to the source today either |
+| A12: two full holds override a key really held | false | rejected | The owner's rule: a full blocked hold forgets the other keys |
+| V1: no test that lost hook keys are forgotten | medium | patch (test) | filed evidence |
+| V2: no test that the hook path counts keys with a list open | medium | patch (test) | filed evidence |
+| V3, V4, V5, V7: no tests for Right Ctrl in the list, unnamed keys, repeats, late release, quit hold | low | patch (test) | filed evidence |
+| V6: nothing tests the call in the winit event arm | medium | rejected | winit's `KeyEvent` cannot be built in a test; checked by reading |
+
 ## Design Notes
 
 Decided by the agent (the owner was asleep):
@@ -83,7 +103,7 @@ Decided by the agent (the owner was asleep):
 - "Full hold" means Right Ctrl was down at least the hold time and nothing else cancelled it.
 - Keys down are forgotten also when the Windows hook says keys may have been lost.
 
-Known limits: on Wayland winit reports no keys already held when the window gets focus, so those are not counted. A key the Windows hook swallowed and released after control ended stays counted until the second try or a focus loss.
+Known limits: on Wayland and macOS winit reports no keys already held when the window gets focus, so those are not counted. A key the Windows hook swallowed and released after control ended stays counted until the second try or a focus loss.
 
 ## Verification
 
