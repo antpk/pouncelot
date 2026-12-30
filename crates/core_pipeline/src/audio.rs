@@ -1758,9 +1758,11 @@ where
         .map_err(AudioError::BuildStreamError)
 }
 
-/// Audio Playback Stream (Story 10.2)
-/// Uses a single shared ring buffer that can be swapped when the active capture device changes.
-pub struct AudioPlaybackStream {
+/// The player's state that outlives one open of the output: the
+/// installed stream, the active flag and the ring the callback reads
+/// (T12c task B1). Shared behind an `Arc` so a reopen thread can reach
+/// it, and never held across a stream drop (plan T9 row R7).
+struct PlaybackShared {
     /// Boxed like the capture stream's, so tests can install a fake
     /// [`RunningStream`] instead of a real sound device.
     stream: Mutex<Option<Box<dyn RunningStream>>>,
@@ -1769,7 +1771,30 @@ pub struct AudioPlaybackStream {
     /// Uses RwLock so the playback callback can read without blocking (single mutex
     /// acquisition instead of two-level lock). Swaps use write lock.
     ring_buffer: Arc<RwLock<Arc<RingBuffer>>>,
-    output_device_name: Option<String>,
+}
+
+/// What one open of the output gets: the ring to play and the error
+/// handler to wire into the stream's callbacks (plan T9 row R7).
+struct OutputRequest {
+    ring_buffer: Arc<RwLock<Arc<RingBuffer>>>,
+    error_handler: Arc<StreamErrorHandler>,
+}
+
+/// Builds a stream AND plays it — the whole open step of the player,
+/// free so the first open, a reopen thread and the tests' fakes all run
+/// the same code (T12c task B1).
+type OpenOutput =
+    Arc<dyn Fn(&OutputRequest) -> Result<Box<dyn RunningStream>, AudioError> + Send + Sync>;
+
+/// Audio Playback Stream (Story 10.2)
+/// Uses a single shared ring buffer that can be swapped when the active capture device changes.
+pub struct AudioPlaybackStream {
+    /// The stream, the active flag and the ring — shared, so a reopen
+    /// thread can reach them (T12c task B1).
+    shared: Arc<PlaybackShared>,
+    /// Opens a stream and plays it: the real device selection for
+    /// `new`, a fake for tests.
+    open: OpenOutput,
 }
 
 /// "Silence in the player": a fresh empty ring, so the playback stream
@@ -1784,13 +1809,33 @@ fn silence_ring() -> Arc<RingBuffer> {
 
 impl AudioPlaybackStream {
     pub fn new(output_device_name: Option<String>) -> Self {
-        // Start with an empty ring buffer (outputs silence until first capture starts)
-        let empty_rb = silence_ring();
-        Self {
+        let shared = Arc::new(PlaybackShared {
+            // Start with an empty ring buffer (outputs silence until
+            // first capture starts).
             stream: Mutex::new(None),
             active: Arc::new(Mutex::new(false)),
-            ring_buffer: Arc::new(RwLock::new(empty_rb)),
-            output_device_name,
+            ring_buffer: Arc::new(RwLock::new(silence_ring())),
+        });
+        // The device name lives in the opener: every open — the first
+        // one or a reopen — selects the same device the same way.
+        let open: OpenOutput = Arc::new(move |request: &OutputRequest| {
+            open_output(output_device_name.as_deref(), request)
+        });
+        Self { shared, open }
+    }
+
+    /// A player whose open step is the given opener, for tests only
+    /// (T12c task B1): the same shared state `new` builds, never a
+    /// sound device.
+    #[cfg(test)]
+    fn with_opener(open: OpenOutput) -> Self {
+        Self {
+            shared: Arc::new(PlaybackShared {
+                stream: Mutex::new(None),
+                active: Arc::new(Mutex::new(false)),
+                ring_buffer: Arc::new(RwLock::new(silence_ring())),
+            }),
+            open,
         }
     }
 
@@ -1798,12 +1843,12 @@ impl AudioPlaybackStream {
     /// Call this when the active audio source changes (e.g., feed switch).
     pub fn set_ring_buffer(&self, ring_buffer: Arc<RingBuffer>) {
         // Write lock for swapping — blocks only other writers, not readers (callbacks)
-        let mut rb = self.ring_buffer.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut rb = self.shared.ring_buffer.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         *rb = ring_buffer;
     }
 
     pub fn start(&mut self) -> Result<(), AudioError> {
-        let is_active = match self.active.lock() {
+        let is_active = match self.shared.active.lock() {
             Ok(g) => *g,
             Err(_) => {
                 warn!("[audio-playback] active mutex poisoned — attempting restart");
@@ -1816,82 +1861,35 @@ impl AudioPlaybackStream {
 
         // Guard against TOCTOU — prevent double streams on same device.
         {
-            let existing = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let existing = self.shared.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if existing.is_some() {
                 warn!("[audio-playback] another thread already started — skipping");
                 return Ok(());
             }
         }
 
-        let host = cpal::default_host();
-        let device = self.select_output_device(&host)?;
-
-        // Every format the device offers becomes an Offer, and the one
-        // rule picks (row F7) — the two hand-rolled loops of the old
-        // find_output_config are gone. The chosen rate lies inside the
-        // offer's range and inside 8000..=192000, so the converter
-        // always accepts the chosen format.
-        let ranges: Vec<cpal::SupportedStreamConfigRange> = device
-            .supported_output_configs()
-            .map_err(|_| AudioError::NoPlaybackDevice)?
-            .collect();
-        let offers = offers_from_ranges(ranges.iter().copied());
-        let chosen = choose_format(&offers, PLAYER_RATE).ok_or(AudioError::NoPlaybackDevice)?;
-        // with_sample_rate panics only for a rate outside the offer's
-        // range; the chosen rate is inside it by construction.
-        let config: cpal::StreamConfig =
-            ranges[chosen.index].with_sample_rate(chosen.rate).into();
-
-        // Clone references for closure capture
-        let ring_buffer = Arc::clone(&self.ring_buffer);
         // Share the active flag with the error callback, throttled and
         // logged like the capture stream's (plan T9 row R7).
-        let error_handler = Arc::new(StreamErrorHandler::new(
-            "audio-playback".to_string(),
-            Arc::clone(&self.active),
-        ));
-        let output_name = self.output_device_name.clone();
-
-        // One arm per PCM type, every one built by the same generic
-        // function (row F11): the macro near the top of this file is
-        // the one list, and the coverage test ties it to every format
-        // choose_format can choose. DSD never reaches here: choose_format
-        // never offers it, and the last arm guards whatever cpal may
-        // name later — an error with clear text, never a panic.
-        open_stream_and_activate(&self.stream, &self.active, || {
-            let stream = with_pcm_type!(
-                offers[chosen.index].sample,
-                S => build_playback_stream::<S>(
-                    &device, config, Arc::clone(&ring_buffer), Arc::clone(&error_handler),
-                ),
-                other => {
-                    error!(
-                        "[audio-playback] output sample format not supported: {other}"
-                    );
-                    return Err(AudioError::NoPlaybackDevice);
-                }
-            )?;
-
-            stream.play().map_err(AudioError::PlayStreamError)?;
-            Ok(Box::new(stream))
-        })?;
-
-        info!(
-            "[audio-playback] started: device={:?}, rate={}Hz, channels={}, sample_type={}",
-            output_name,
-            chosen.rate,
-            offers[chosen.index].channels,
-            offers[chosen.index].sample
-        );
-        Ok(())
+        let request = OutputRequest {
+            ring_buffer: Arc::clone(&self.shared.ring_buffer),
+            error_handler: Arc::new(StreamErrorHandler::new(
+                "audio-playback".to_string(),
+                Arc::clone(&self.shared.active),
+            )),
+        };
+        let open = &self.open;
+        open_stream_and_activate(&self.shared.stream, &self.shared.active, || open(&request))
     }
 
     pub fn stop(&mut self) -> Result<(), AudioError> {
         // Closes the stream whether or not the error callback already
         // cleared `active`, holding no lock while the stream is dropped
         // (plan T9 row R7).
-        let (had_stream, was_active) =
-            close_stream_and_deactivate("audio-playback", &self.stream, &self.active);
+        let (had_stream, was_active) = close_stream_and_deactivate(
+            "audio-playback",
+            &self.shared.stream,
+            &self.shared.active,
+        );
 
         if had_stream || was_active {
             info!("[audio-playback] stopped");
@@ -1900,27 +1898,94 @@ impl AudioPlaybackStream {
     }
 
     pub fn is_active(&self) -> bool {
-        match self.active.lock() {
+        match self.shared.active.lock() {
             Ok(g) => *g,
             Err(_) => false, // poisoned — treat as inactive
         }
     }
+}
 
-    fn select_output_device(&self, host: &cpal::Host) -> Result<cpal::Device, AudioError> {
-        if let Some(ref device_name) = self.output_device_name {
-            if let Ok(device) = find_output_device_by_name(host, device_name) {
-                return Ok(device);
-            }
-            warn!(
-                "[audio-playback] specified device '{}' not found, using default",
-                device_name
+/// The whole open step of the player, free so a reopen thread and the
+/// tests' fakes share exactly this code (T12c task B1): device
+/// selection, format choice, build, `play()` and the "started" line.
+/// `output_device_name` is the name from the config; `None` takes the
+/// system default.
+fn open_output(
+    output_device_name: Option<&str>,
+    request: &OutputRequest,
+) -> Result<Box<dyn RunningStream>, AudioError> {
+    let host = cpal::default_host();
+    let device = select_output_device(&host, output_device_name)?;
+
+    // Every format the device offers becomes an Offer, and the one
+    // rule picks (row F7) — the two hand-rolled loops of the old
+    // find_output_config are gone. The chosen rate lies inside the
+    // offer's range and inside 8000..=192000, so the converter
+    // always accepts the chosen format.
+    let ranges: Vec<cpal::SupportedStreamConfigRange> = device
+        .supported_output_configs()
+        .map_err(|_| AudioError::NoPlaybackDevice)?
+        .collect();
+    let offers = offers_from_ranges(ranges.iter().copied());
+    let chosen = choose_format(&offers, PLAYER_RATE).ok_or(AudioError::NoPlaybackDevice)?;
+    // with_sample_rate panics only for a rate outside the offer's
+    // range; the chosen rate is inside it by construction.
+    let config: cpal::StreamConfig =
+        ranges[chosen.index].with_sample_rate(chosen.rate).into();
+
+    // One arm per PCM type, every one built by the same generic
+    // function (row F11): the macro near the top of this file is
+    // the one list, and the coverage test ties it to every format
+    // choose_format can choose. DSD never reaches here: choose_format
+    // never offers it, and the last arm guards whatever cpal may
+    // name later — an error with clear text, never a panic.
+    let stream = with_pcm_type!(
+        offers[chosen.index].sample,
+        S => build_playback_stream::<S>(
+            &device,
+            config,
+            Arc::clone(&request.ring_buffer),
+            Arc::clone(&request.error_handler),
+        ),
+        other => {
+            error!(
+                "[audio-playback] output sample format not supported: {other}"
             );
+            return Err(AudioError::NoPlaybackDevice);
         }
+    )?;
 
-        host.default_output_device()
-            .ok_or(AudioError::NoPlaybackDevice)
+    stream.play().map_err(AudioError::PlayStreamError)?;
+
+    info!(
+        "[audio-playback] started: device={:?}, rate={}Hz, channels={}, sample_type={}",
+        output_device_name,
+        chosen.rate,
+        offers[chosen.index].channels,
+        offers[chosen.index].sample
+    );
+    Ok(Box::new(stream))
+}
+
+/// The output device the name picks, or the system default when the
+/// name is `None` or not found. Free, so every open — the first one or
+/// a reopen — runs the same code (T12c task B1).
+fn select_output_device(
+    host: &cpal::Host,
+    output_device_name: Option<&str>,
+) -> Result<cpal::Device, AudioError> {
+    if let Some(device_name) = output_device_name {
+        if let Ok(device) = find_output_device_by_name(host, device_name) {
+            return Ok(device);
+        }
+        warn!(
+            "[audio-playback] specified device '{}' not found, using default",
+            device_name
+        );
     }
 
+    host.default_output_device()
+        .ok_or(AudioError::NoPlaybackDevice)
 }
 
 /// Audio Pipeline Manager (Story 10.2)
@@ -2344,6 +2409,7 @@ impl AudioPipeline {
             return;
         };
         let ring = playback
+            .shared
             .ring_buffer
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2788,7 +2854,7 @@ mod tests {
     /// module — tests only).
     fn playback_ring(pipeline: &AudioPipeline) -> Arc<RingBuffer> {
         let playback = pipeline.playback.as_ref().expect("playback installed");
-        Arc::clone(&playback.ring_buffer.read().expect("ring lock"))
+        Arc::clone(&playback.shared.ring_buffer.read().expect("ring lock"))
     }
 
     #[test]
@@ -3169,8 +3235,8 @@ mod tests {
         initial_active: bool,
     ) -> (AudioPlaybackStream, Arc<Mutex<bool>>) {
         let playback = AudioPlaybackStream::new(None);
-        *playback.stream.lock().expect("stream lock") = Some(stream);
-        let active = Arc::clone(&playback.active);
+        *playback.shared.stream.lock().expect("stream lock") = Some(stream);
+        let active = Arc::clone(&playback.shared.active);
         *active.lock().expect("active lock") = initial_active;
         (playback, active)
     }
@@ -3223,7 +3289,7 @@ mod tests {
             .join()
             .expect("error-callback thread must not deadlock");
         }));
-        *playback.stream.lock().expect("stream lock") = Some(Box::new(fake));
+        *playback.shared.stream.lock().expect("stream lock") = Some(Box::new(fake));
 
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -3257,6 +3323,75 @@ mod tests {
         assert!(playback.is_active());
         playback.stop().expect("stop");
         assert!(!playback.is_active(), "a stopped player must answer is_active() = false");
+    }
+
+    // ============================================================
+    // AudioPlaybackStream: shared state and a replaceable opener
+    // (T12c task B1). No sound device: the opener is a fake.
+    // ============================================================
+
+    /// A fake opener starts the player exactly as the real one does:
+    /// active, a stream installed, and the opener got the player's own
+    /// ring — the state a reopen thread will need (T12c).
+    #[test]
+    fn a_fake_opener_starts_the_player_with_its_own_ring() {
+        let seen: Arc<Mutex<Option<Arc<RwLock<Arc<RingBuffer>>>>>> = Arc::new(Mutex::new(None));
+        let seen_clone = Arc::clone(&seen);
+        let mut playback = AudioPlaybackStream::with_opener(Arc::new(
+            move |request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
+                *seen_clone.lock().expect("seen lock") = Some(Arc::clone(&request.ring_buffer));
+                Ok(Box::new(FakeStream::new().0))
+            },
+        ));
+
+        playback.start().expect("start must succeed");
+
+        assert!(playback.is_active(), "the player must be active after start");
+        assert!(
+            playback
+                .shared
+                .stream
+                .lock()
+                .expect("stream lock")
+                .is_some(),
+            "the opened stream must be installed"
+        );
+        let seen = seen
+            .lock()
+            .expect("seen lock")
+            .clone()
+            .expect("the opener must run");
+        assert!(
+            Arc::ptr_eq(&seen, &playback.shared.ring_buffer),
+            "the opener must get the player's own ring"
+        );
+    }
+
+    /// An opener that fails leaves the player exactly as before: not
+    /// active, no stream installed, and start() answers the error.
+    #[test]
+    fn a_failing_opener_leaves_the_player_inactive() {
+        let mut playback = AudioPlaybackStream::with_opener(Arc::new(
+            |_request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
+                Err(AudioError::NoPlaybackDevice)
+            },
+        ));
+
+        let err = playback.start().expect_err("start must answer the opener's error");
+        assert!(matches!(err, AudioError::NoPlaybackDevice));
+        assert!(
+            !playback.is_active(),
+            "a failed open must leave the player inactive"
+        );
+        assert!(
+            playback
+                .shared
+                .stream
+                .lock()
+                .expect("stream lock")
+                .is_none(),
+            "no stream may be installed after a failed open"
+        );
     }
 
     #[test]
@@ -4801,13 +4936,13 @@ mod tests {
         // A known ramp, well inside the i16 range: 8 stereo frames.
         let known: Vec<i16> = (0..16i32).map(|i| (i * 512 - 4096) as i16).collect();
         {
-            let ring = stream.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
+            let ring = stream.shared.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
             ring.write(&known);
         }
         let mut converter = FromPlayer::new(PLAYER_CHANNELS, PLAYER_RATE).expect("limits");
         // Pre-filled: the fill must overwrite every sample.
         let mut output = vec![7i16; 32];
-        play_block(&mut converter, &stream.ring_buffer, &mut output);
+        play_block(&mut converter, &stream.shared.ring_buffer, &mut output);
         // 48 kHz stereo i16 plays the ring bit for bit (row F6), and
         // the silence behind it is the ring's own.
         assert_eq!(&output[..16], &known[..]);
@@ -4818,12 +4953,12 @@ mod tests {
     fn play_block_f32_six_channels_maps_left_right_then_silence() {
         let stream = AudioPlaybackStream::new(None);
         {
-            let ring = stream.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
+            let ring = stream.shared.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
             ring.write(&[16384, -16384, 8192, -8192]);
         }
         let mut converter = FromPlayer::new(6, PLAYER_RATE).expect("limits");
         let mut output = vec![f32::NAN; 12];
-        play_block(&mut converter, &stream.ring_buffer, &mut output);
+        play_block(&mut converter, &stream.shared.ring_buffer, &mut output);
         // Left, right, then the equilibrium (f32 silence is 0).
         assert_eq!(&output[..2], &[0.5, -0.5]);
         assert!(output[2..6].iter().all(|&s| s == 0.0));
@@ -4850,11 +4985,11 @@ mod tests {
         let stream = AudioPlaybackStream::new(None);
         let mut converter = FromPlayer::new(PLAYER_CHANNELS, PLAYER_RATE).expect("limits");
         {
-            let ring = stream.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
+            let ring = stream.shared.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
             ring.write(&[100, 200, 300, 400]);
         }
         let mut output = vec![0i16; 16];
-        play_block(&mut converter, &stream.ring_buffer, &mut output);
+        play_block(&mut converter, &stream.shared.ring_buffer, &mut output);
         assert_eq!(&output[..4], &[100, 200, 300, 400]);
         assert!(output[4..].iter().all(|&s| s == 0));
 
@@ -4865,7 +5000,7 @@ mod tests {
         new_ring.write(&[-100, -200, -300, -400, 500, 600]);
         stream.set_ring_buffer(new_ring);
         let mut output = vec![9i16; 16];
-        play_block(&mut converter, &stream.ring_buffer, &mut output);
+        play_block(&mut converter, &stream.shared.ring_buffer, &mut output);
         assert_eq!(&output[..6], &[-100, -200, -300, -400, 500, 600]);
         assert!(output[6..].iter().all(|&s| s == 0));
     }
@@ -4876,12 +5011,12 @@ mod tests {
         let mut converter = FromPlayer::new(PLAYER_CHANNELS, 44_100).expect("limits");
         // The old ring: a loud constant that must not survive the swap.
         {
-            let ring = stream.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
+            let ring = stream.shared.ring_buffer.read().unwrap_or_else(|p| p.into_inner());
             let old: Vec<i16> = [30000i16, -30000].into_iter().cycle().take(16).collect();
             ring.write(&old);
         }
         let mut output = vec![0i16; 1024];
-        play_block(&mut converter, &stream.ring_buffer, &mut output);
+        play_block(&mut converter, &stream.shared.ring_buffer, &mut output);
 
         // The new ring: a quieter constant, long enough to feed the run.
         let new_ring = Arc::new(RingBuffer::new(200_000));
@@ -4895,7 +5030,7 @@ mod tests {
         // The filter's rounding leaves at most one i16 step.
         let mut block = vec![0i16; 1024];
         for _ in 0..128 {
-            play_block(&mut converter, &stream.ring_buffer, &mut block);
+            play_block(&mut converter, &stream.shared.ring_buffer, &mut block);
         }
         assert!(
             block
