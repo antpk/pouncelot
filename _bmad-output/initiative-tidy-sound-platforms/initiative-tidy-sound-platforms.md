@@ -76,7 +76,7 @@ Decided by the owner on 2026-12-26: every row is one T3 Code thread with its own
 | T12 | `feat/windows-system-keys` | 6.2, 6.5 | Alt+Tab reaches the source and no key ever stays stuck; a lost connection gives the pointer back at once and ends control after the waiting time |
 | T12b | `feat/auto-control` | 6.6 to 6.8 | A source that is marked in the list takes control by itself when the user picks it, and never otherwise; the countdown gives way to "Connecting…"; a click outside closes a list |
 | T12c | `fix/sound-output-reopen` | 5.13 | The sound comes back by itself when the sound output was gone, for example after connecting over RDP |
-| T12d | `feat/right-ctrl-alone` | 6.9 | Holding Right Ctrl takes or leaves control only if no other key was already down. Starts after T12b is merged |
+| T12d | `feat/right-ctrl-alone` | 6.9 | Holding Right Ctrl takes or leaves control only if no other key was already down. Starts after T12b is merged. **Done 2026-12-30; not tried on a real computer** (6.9) |
 | T13 | `feat/windows-incus` | 6.3 | First a check in a Windows VM that SPICE works, then the experiment, whose result the owner sees before the bridge is built. An Incus VM can be watched from Windows, and no other program can use the connection. **Done; tried by the owner on 2026-12-29** (6.3) |
 | T14 | `test/real-machines` | step 1, 6.1 | The README table says what was really tried |
 
@@ -282,7 +282,7 @@ Verify: a tone of known pitch through a test VM; switching sources is silent at 
 - 6.6 Take control automatically when the user picks a source (owner, 2026-12-29: "i'd like to indicate that it should auto connect the controls"). A button per source in the sources list, next to "open in new window", with a shortcut key and the same switch in the source's settings; off by default and remembered. Control starts once the picture is there and the source accepts input. Only a choice by the user starts it: never a start of Pouncelot, never a source that comes back. Watch-only sources have no button. Plan: `plan-t12b-auto-control.md`.
 - 6.7 "Connecting…" after the countdown (owner, 2026-12-29: "when the countdown hits 1s, it actually tries to connect but that message is there for more than 2-3 seconds"). Each new attempt shows that it is connecting, for network sources and capture cards; a clear message such as a wrong password stays.
 - 6.8 A click outside closes the list (owner, 2026-12-29). That click does nothing else; the bar's buttons work at once; the settings page and questions stay as they are.
-- 6.9 Holding Right Ctrl alone (owner, 2026-12-29). Only after T12b is merged.
+- 6.9 Holding Right Ctrl alone (owner, 2026-12-29). Only after T12b is merged. **Done 2026-12-30** (`plan-t12d-right-ctrl-alone.md`); not tried on a real computer.
   - Holding Right Ctrl takes or leaves control only if no other key was already down.
   - If a full hold was blocked for that reason, Pouncelot forgets the other keys when Right Ctrl is let go. So the second try works, and a missed key release cannot lock anyone in.
   - Losing the window's focus forgets them too.

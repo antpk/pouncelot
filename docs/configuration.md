@@ -177,6 +177,8 @@ A source can be marked so that keyboard and mouse control starts by itself when 
 
 Hotkey bindings take an optional single modifier (`Shift`, `Ctrl`/`Control`, `Alt`, `Meta`/`Super`) plus one key name from: `Tab`, `Escape`, `Enter`/`Return`, `Space`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `Backspace`, `F1`–`F12`, `F`. Duplicates fail validation (except the default `fullscreen_key`, which disables itself if taken).
 
+With `hold_right_ctrl`, the hold starts or stops control only if no other key was already down when Right Ctrl went down. If Pouncelot missed a key being let go and still counts it as down, hold Right Ctrl for the full time once without touching anything else, let go and hold it again. On Wayland and macOS, a key that was already held when the window got the focus is not seen.
+
 While you control a source, the pointer comes back as soon as the connection to it is lost, and everything held down there is released once it is reachable again. Control goes on if the source returns within `kvm_lost_timeout_seconds` and you did nothing else meanwhile: switching the source, opening the settings or a list, leaving the window or making the control gesture ends the wait.
 
 On Windows, the Windows keys, Alt+Tab, Alt+Esc and Ctrl+Esc go to the source while you control it and the window has the focus. Ctrl+Alt+Del always stays with this computer, and keys sent by other programs (remote desktop tools, the on-screen keyboard) are not caught.
