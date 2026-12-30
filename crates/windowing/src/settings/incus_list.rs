@@ -77,13 +77,14 @@ pub(crate) fn paint_chooser_row(
 /// the message when there is no list, then the rows and the Refresh button.
 /// Returns what was clicked, if anything. `selected` is the highlighted VM
 /// (remote, project, instance); `added` words the suffix of a VM that is
-/// already a source.
+/// already a source; `list_height` is the list's largest height at scale 1.
 pub fn show(
     ui: &mut egui::Ui,
     s: f32,
     picker: &IncusPicker,
     selected: Option<&(String, String, String)>,
     added: AddedSuffix,
+    list_height: f32,
 ) -> Option<IncusListClick> {
     let mut click = None;
     if picker.is_loading() {
@@ -102,7 +103,7 @@ pub fn show(
     let mut vm_click = None;
     egui::ScrollArea::vertical()
         .id_salt("settings-add-vms")
-        .max_height(300.0 * s)
+        .max_height(list_height * s)
         .show_rows(ui, row_h, picker.rows().len(), |ui, shown| {
             let row_w = ui.available_width();
             for row in &picker.rows()[shown] {

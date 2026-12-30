@@ -2124,6 +2124,7 @@ impl SettingsPanel {
                 &self.incus,
                 selected_vm,
                 AddedSuffix::SourceNumber,
+                300.0,
             ) {
                 action = Some(match click {
                     IncusListClick::SelectVm(remote, project, instance) => {
@@ -3279,6 +3280,34 @@ mod tests {
         assert_eq!((incus.remote.as_str(), incus.instance.as_str()), ("lab", "app"));
         assert_eq!(panel.selected_source(), 3);
         assert!(panel.is_dirty());
+    }
+
+    /// A VM picked on the welcome screen is saved as the settings would
+    /// write it.
+    #[test]
+    fn welcome_and_settings_write_the_same_incus_source() {
+        let mut panel = SettingsPanel::default();
+        panel.open(&AppConfig::default(), Section::Sources);
+        incus_tab(&mut panel);
+        panel.apply_add_chooser_action(select_app());
+        panel.apply_add_chooser_action(AddChooserAction::Add);
+        let mut settings = panel.working().devices[0].clone();
+
+        let mut welcome = crate::welcome::WelcomeScreen::default();
+        welcome.incus_picker =
+            IncusPicker::with_lister(std::sync::Arc::new(crate::incus_picker::fake_listing));
+        welcome.set_remote_kind(crate::welcome::WelcomeRemoteKind::Incus);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !welcome.poll() {
+            assert!(std::time::Instant::now() < end, "no reply");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(welcome.add_incus_vm("lab", "default", "app"));
+        let mut first_run = welcome.build_config(&AppConfig::default()).devices.remove(0);
+
+        // Each source gets an id of its own.
+        assert!(settings.id.take().is_some() && first_run.id.take().is_some());
+        assert_eq!(first_run, settings);
     }
 
     #[test]

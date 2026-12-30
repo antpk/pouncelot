@@ -6,6 +6,7 @@
 //! worker thread via [`crate::source_editor::PickerCache`] — never on the
 //! winit render thread.
 
+use crate::incus_list::{self, AddedSuffix, IncusListClick};
 use crate::incus_picker::{IncusPicker, PickerRow};
 use crate::source_editor::{new_incus_source, new_rdp_source, new_remote_source, new_spice_source, new_vnc_source, PickerCache};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Order, RichText, Sense, Vec2};
@@ -52,10 +53,21 @@ fn default_port_for(kind: WelcomeRemoteKind) -> Option<u16> {
     }
 }
 
+/// The line of an added remote.
+fn remote_row_text(remote: &WelcomeRemote) -> String {
+    let label = remote_kind_label(remote.kind);
+    match &remote.incus {
+        Some(incus) if incus.project == "default" => {
+            format!("{label} {} on {}", incus.instance, incus.remote)
+        }
+        Some(incus) => format!("{label} {} ({}) on {}", incus.instance, incus.project, incus.remote),
+        None => format!("{label} {}:{}", remote.host, remote.port),
+    }
+}
+
 /// The inclusive port range for a kind. GameStream/Sunshine refuses ports
-/// below 6; VNC and SPICE accept any real port (1-65535). Incus has no port
-/// of its own; the range keeps the host/port row compilable until the
-/// drawing task drops the row for it.
+/// below 6; VNC and SPICE accept any real port (1-65535). Incus shows no
+/// port box.
 fn port_range_for(kind: WelcomeRemoteKind) -> (u16, u16) {
     match kind {
         WelcomeRemoteKind::GameStream => (6, 65535),
@@ -75,9 +87,18 @@ const ICON_PNG: &[u8] = include_bytes!("../../../../assets/pouncelot-128.png");
 /// The host box of the row that adds a remote machine.
 const HOST_FIELD: &str = "welcome-host-field";
 
-/// Fixed frame size in points (the panel does not rescale with the window).
+/// Frame size in points (the panel does not rescale with the window, it
+/// only shrinks to fit a window that is smaller).
 const FRAME_W: f32 = 900.0;
 const FRAME_H: f32 = 540.0;
+/// Space between the frame's content and its edge, and around the frame.
+const FRAME_PADDING: i8 = 20;
+const FRAME_MARGIN: f32 = 8.0;
+/// Below this width the footer's hint gets a line of its own.
+const NARROW_FOOTER_W: f32 = 760.0;
+/// Height of the Incus VM list, small enough that the Add button below it
+/// stays in view.
+const VM_LIST_HEIGHT: f32 = 160.0;
 const FRAME_CORNER_RADIUS: u8 = 12;
 const FRAME_FILL: Color32 = Color32::from_black_alpha(240);
 const BACKDROP: Color32 = Color32::from_black_alpha(160);
@@ -160,6 +181,8 @@ pub struct WelcomeScreen {
     port_buf: u16,
     /// The kind selected in the add-remote row (plan 2).
     remote_kind: WelcomeRemoteKind,
+    /// The VM highlighted in the Incus list: remote, project, instance.
+    selected_vm: Option<(String, String, String)>,
     /// The kind the port buffer last followed. Incus has no port, so the
     /// buffer keeps belonging to the kind it had before Incus was picked;
     /// VNC -> Incus -> RDP then gives the same port as VNC -> RDP.
@@ -185,6 +208,7 @@ impl Default for WelcomeScreen {
             host_buf: String::new(),
             port_buf: DEFAULT_GAMESTREAM_PORT,
             remote_kind: WelcomeRemoteKind::default(),
+            selected_vm: None,
             port_owner: WelcomeRemoteKind::default(),
             status: None,
             saving: false,
@@ -215,6 +239,13 @@ impl WelcomeScreen {
     /// Restart device discovery (the "Refresh" button).
     pub fn refresh(&mut self) {
         self.picker.refresh(Vec::new());
+    }
+
+    /// Forget a card discovery in flight, so that a test picture does not
+    /// show this computer's devices.
+    #[cfg(test)]
+    pub(crate) fn refresh_without_cards(&mut self) {
+        self.picker = PickerCache::default();
     }
 
     /// K3: the card-rows counter for the clipboard paste token.
@@ -322,20 +353,7 @@ impl WelcomeScreen {
     /// when the VM is not in the current list or is already a remote; the
     /// list marks it as added either way.
     pub fn add_incus_vm(&mut self, remote: &str, project: &str, instance: &str) -> bool {
-        let listed = self.incus_picker.rows().iter().any(|row| {
-            matches!(row, PickerRow::Vm { remote: r, project: p, instance: i, added_as: None, .. }
-                if r == remote && p == project && i == instance)
-        });
-        if !listed {
-            return false;
-        }
-        let already = self.remotes.iter().any(|added| {
-            added.kind == WelcomeRemoteKind::Incus
-                && added.incus.as_ref().is_some_and(|incus| {
-                    incus.remote == remote && incus.project == project && incus.instance == instance
-                })
-        });
-        if already {
+        if !self.vm_addable(remote, project, instance) {
             return false;
         }
         self.remotes.push(WelcomeRemote {
@@ -355,6 +373,14 @@ impl WelcomeScreen {
         // K3: a new row — a paste in flight belongs to the rows it asked in.
         self.rows_generation = self.rows_generation.wrapping_add(1);
         true
+    }
+
+    /// The VM is in the current list and is not a remote yet.
+    fn vm_addable(&self, remote: &str, project: &str, instance: &str) -> bool {
+        self.incus_picker.rows().iter().any(|row| {
+            matches!(row, PickerRow::Vm { remote: r, project: p, instance: i, added_as: None, .. }
+                if r == remote && p == project && i == instance)
+        })
     }
 
     /// Drop the remote at `index`; out-of-range indices are a no-op.
@@ -498,15 +524,18 @@ impl WelcomeScreen {
                 egui::Frame::new()
                     .fill(FRAME_FILL)
                     .corner_radius(CornerRadius::same(FRAME_CORNER_RADIUS))
-                    .inner_margin(Margin::same(20))
+                    .inner_margin(Margin::same(FRAME_PADDING))
                     .show(ui, |ui| {
-                        // Fixed size: the layout never depends on content.
-                        let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(FRAME_W, FRAME_H),
-                            Sense::hover(),
+                        // The size depends on the window only, never on the
+                        // content.
+                        let edge = 2.0 * (f32::from(FRAME_PADDING) + FRAME_MARGIN);
+                        let size = Vec2::new(
+                            FRAME_W.min(viewport.width() - edge).max(1.0),
+                            FRAME_H.min(viewport.height() - edge).max(1.0),
                         );
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                         // Body on top, footer pinned to the bottom edge.
-                        let footer_h = 64.0;
+                        let footer_h = if size.x < NARROW_FOOTER_W { 96.0 } else { 64.0 };
                         let body_rect = egui::Rect::from_min_max(
                             rect.min,
                             egui::pos2(rect.max.x, rect.max.y - footer_h),
@@ -517,7 +546,10 @@ impl WelcomeScreen {
                         );
                         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
                         body.set_clip_rect(body_rect);
-                        self.render_body(&mut body);
+                        egui::ScrollArea::vertical()
+                            .id_salt("welcome-body")
+                            .auto_shrink([false, false])
+                            .show(&mut body, |ui| self.render_body(ui));
                         let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
                         footer.set_clip_rect(footer_rect);
                         self.render_footer(&mut footer, &mut action);
@@ -580,7 +612,7 @@ impl WelcomeScreen {
                 .max_height(240.0)
                 .show(ui, |ui| {
                     for row in self.rows.iter_mut() {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut row.ticked, "");
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -608,11 +640,11 @@ impl WelcomeScreen {
 
         // ---- Remote PCs ----------------------------------------------
         ui.label(
-            RichText::new("Remote PCs (Sunshine / GameStream, VNC, SPICE)")
+            RichText::new("Remote machines")
                 .strong()
                 .size(18.0),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             crate::settings_sections::combo_box("welcome-remote-kind-combo", 1.0)
                 .selected_text(remote_kind_label(self.remote_kind))
                 .show_ui(ui, |ui| {
@@ -625,6 +657,10 @@ impl WelcomeScreen {
                         }
                     }
                 });
+            // An Incus VM is picked from a list: it has no address to type.
+            if self.remote_kind == WelcomeRemoteKind::Incus {
+                return;
+            }
             ui.add(
                 crate::egui_look::text_field(
                     egui::TextEdit::singleline(&mut self.host_buf)
@@ -639,17 +675,16 @@ impl WelcomeScreen {
                 self.add_remote();
             }
         });
-        let typing = ui.memory(|m| m.has_focus(egui::Id::unique(HOST_FIELD)));
-        crate::settings_sections::host_problem_line(ui, 1.0, &self.host_buf, typing);
+        if self.remote_kind == WelcomeRemoteKind::Incus {
+            self.render_vm_picker(ui);
+        } else {
+            let typing = ui.memory(|m| m.has_focus(egui::Id::unique(HOST_FIELD)));
+            crate::settings_sections::host_problem_line(ui, 1.0, &self.host_buf, typing);
+        }
         let mut remove_index = None;
         for (index, remote) in self.remotes.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "{} {}:{}",
-                    remote_kind_label(remote.kind),
-                    remote.host,
-                    remote.port
-                ));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(remote_row_text(remote));
                 if ui.button("Remove").clicked() {
                     remove_index = Some(index);
                 }
@@ -661,6 +696,35 @@ impl WelcomeScreen {
 
     }
 
+    /// The Incus VM list of the settings and the button that adds the
+    /// highlighted VM. Nothing here waits for a server.
+    fn render_vm_picker(&mut self, ui: &mut egui::Ui) {
+        let click = incus_list::show(
+            ui,
+            1.0,
+            &self.incus_picker,
+            self.selected_vm.as_ref(),
+            AddedSuffix::AlreadyAdded,
+            VM_LIST_HEIGHT,
+        );
+        match click {
+            Some(IncusListClick::SelectVm(remote, project, instance)) => {
+                self.selected_vm = Some((remote, project, instance));
+            }
+            Some(IncusListClick::Refresh) => self.incus_picker.refresh(),
+            None => {}
+        }
+        let can_add = self
+            .selected_vm
+            .as_ref()
+            .is_some_and(|(remote, project, instance)| self.vm_addable(remote, project, instance));
+        if ui.add_enabled(can_add, egui::Button::new("Add")).clicked() {
+            if let Some((remote, project, instance)) = self.selected_vm.take() {
+                self.add_incus_vm(&remote, &project, &instance);
+            }
+        }
+    }
+
     /// Status line and the two buttons, pinned to the bottom of the frame.
     fn render_footer(&mut self, ui: &mut egui::Ui, action: &mut WelcomeAction) {
         crate::settings_sections::apply_form_style(ui, 1.0);
@@ -669,6 +733,13 @@ impl WelcomeScreen {
             ui.label(RichText::new("Saving…"));
         } else if let Some(Err(message)) = self.status.as_ref() {
             ui.colored_label(STATUS_ERROR, message.as_str());
+        }
+        let hint = RichText::new("Skip runs without sources and writes nothing; press F12 later.")
+            .size(16.0)
+            .weak();
+        let narrow = ui.available_width() < NARROW_FOOTER_W;
+        if narrow {
+            ui.label(hint.clone());
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
@@ -680,14 +751,16 @@ impl WelcomeScreen {
             if ui.add_enabled(!self.saving, egui::Button::new("Skip for now")).clicked() {
                 *action = WelcomeAction::Skip;
             }
-            ui.label(
-                RichText::new("Skip runs without sources and writes nothing; press F12 later.")
-                    .size(16.0)
-                    .weak(),
-            );
+            if !narrow {
+                ui.label(hint);
+            }
         });
     }
 }
+
+#[cfg(test)]
+#[path = "welcome_incus_tests.rs"]
+mod incus_tests;
 
 #[cfg(test)]
 mod tests {

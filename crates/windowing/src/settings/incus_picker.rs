@@ -279,6 +279,38 @@ pub(crate) fn fake_listing() -> Listing {
     )])
 }
 
+/// A fake list without any server: nothing is set up.
+#[cfg(test)]
+pub(crate) fn fake_listing_no_servers() -> Listing {
+    Ok(Vec::new())
+}
+
+/// A fake list: the server `lab` answers, but has no virtual machines.
+#[cfg(test)]
+pub(crate) fn fake_listing_no_vms() -> Listing {
+    let mut listing = fake_listing()?;
+    for (_, answer) in &mut listing {
+        *answer = Some(Ok(Vec::new()));
+    }
+    Ok(listing)
+}
+
+/// A fake list: the server `lab` cannot be reached.
+#[cfg(test)]
+pub(crate) fn fake_listing_unreachable() -> Listing {
+    let mut listing = fake_listing()?;
+    for (_, answer) in &mut listing {
+        *answer = Some(Err(ApiError::Unreachable));
+    }
+    Ok(listing)
+}
+
+/// A fake list: the Incus config file is damaged.
+#[cfg(test)]
+pub(crate) fn fake_listing_damaged() -> Listing {
+    Err(FilesError::Damaged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

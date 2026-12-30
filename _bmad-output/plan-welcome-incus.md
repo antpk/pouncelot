@@ -3,12 +3,12 @@ title: 'Welcome screen offers Incus virtual machines'
 type: feature
 ticket: ''
 created: '2026-12-30'
-status: built
+status: in-progress
 baseline_revision: '1ac5e34'
 route: full
 route_source: auto
 risk: medium
-review: none
+review: thorough
 review_source: pinned
 lenses_ran: []
 review_loop_iteration: 0
