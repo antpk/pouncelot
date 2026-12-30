@@ -202,7 +202,8 @@ struct SlotState {
     held_keys: Vec<u32>,
     /// The RFB button mask that may be down (same mark-before-send rule).
     held_mask: u8,
-    /// Every key pressed on the current connection, released since or not.
+    /// The keys that were down when the server last showed that it runs, and
+    /// every key pressed since: what a release may have been lost for.
     touched_keys: Vec<u32>,
     /// The server may have dropped releases of the current connection.
     releases_lost: bool,
@@ -272,10 +273,20 @@ impl InputSlot {
         state.gen
     }
 
+    /// Say that the server of generation `gen` runs, as a new picture shows:
+    /// the releases sent before this arrived. No-op when `gen` is stale.
+    pub fn releases_arrived(&self, gen: u64) {
+        let state = &mut *lock(&self.state);
+        if state.gen == gen {
+            state.touched_keys.clone_from(&state.held_keys);
+        }
+    }
+
     /// Say that the server of generation `gen` took no input for a while, as
     /// a paused virtual machine does: a release sent then is gone, so the
-    /// next connection releases every key of this one and the three mouse
-    /// buttons. No-op when `gen` is stale.
+    /// next connection releases again every key that was down or pressed
+    /// since [`InputSlot::releases_arrived`], and the three mouse buttons.
+    /// No-op when `gen` is stale.
     pub fn releases_may_be_lost(&self, gen: u64) {
         let mut state = lock(&self.state);
         if state.gen == gen {
@@ -871,5 +882,30 @@ mod tests {
         slot.releases_may_be_lost(first);
         let third = slot.begin_connection();
         assert_eq!(slot.held_state(third), Some((vec![], 0)));
+    }
+
+    #[test]
+    fn only_releases_since_the_last_sign_of_life_are_owed_again() {
+        let slot = InputSlot::new();
+        let first = slot.begin_connection();
+        slot.record_key_held(first, 30);
+        slot.clear_key_held(first, 30);
+        slot.record_key_held(first, 31);
+        // A picture: 30 was released for sure, 31 is still down.
+        slot.releases_arrived(first);
+        slot.clear_key_held(first, 31);
+        slot.record_key_held(first, 32);
+        slot.clear_key_held(first, 32);
+        slot.releases_may_be_lost(first);
+        let second = slot.begin_connection();
+        assert_eq!(slot.held_state(second), Some((vec![31, 32], 7)));
+        // Nothing of an earlier connection is kept for a later one.
+        slot.clear_held(second);
+        slot.record_key_held(second, 40);
+        slot.clear_key_held(second, 40);
+        let third = slot.begin_connection();
+        slot.releases_may_be_lost(third);
+        let fourth = slot.begin_connection();
+        assert_eq!(slot.held_state(fourth), Some((vec![], 7)));
     }
 }

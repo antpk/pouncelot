@@ -398,6 +398,27 @@ fn an_end_at_once_opens_again_without_a_countdown() {
     running.stop();
 }
 
+/// The session opened at once cannot open at all: its reason shows and
+/// nothing more is tried.
+#[test]
+fn a_failed_open_at_once_is_shown_and_parks() {
+    let running = start(vec![desk()], |script| {
+        script.end = (false, Some(VmStopped));
+        script.end_at_once = true;
+    });
+    wait_calls(&running, "desk open -", 1);
+    {
+        let mut script = script();
+        script.opens.push_back(Park(LoginRefused));
+        script.video = Video::Ended;
+    }
+    wait_calls(&running, "desk open -", 2);
+    wait("the reason", &running, || shown(&running).contains(&LoginRefused));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(calls("desk open -"), 2);
+    running.stop();
+}
+
 /// A "Start VM" or "Resume VM" click goes to the running source, once, and after a switch
 /// to the new one, which decides by the VM's name.
 #[test]

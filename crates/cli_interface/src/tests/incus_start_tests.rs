@@ -388,7 +388,8 @@ fn a_login_that_may_not_resume_says_so_and_offers_nothing() {
 /// A VM paused while its console is open: nothing on the connection says so,
 /// the state is read once the picture stands. The session ends as paused,
 /// the next one opens at once, and what was pressed is released again there.
-/// The console stays silent, so no picture ever comes. Real waits: about 4 s.
+/// Twice in a row: a pause is no short session, so nothing parks. The console
+/// stays silent; the pictures are reported by hand. Real waits: about 8 s.
 #[test]
 fn a_vm_paused_while_watched_ends_the_session_and_releases_the_keys_again() {
     let fake = FakeIncus::start();
@@ -402,29 +403,39 @@ fn a_vm_paused_while_watched_ends_the_session_and_releases_the_keys_again() {
     let mut feed = TestFeed::start_with(Box::new(driver), &config, &registry);
     let key = config.devices[0].input_slot_key().expect("a slot key");
     let slot = registry.slot_for(&key);
-    let generation = slot.current_gen();
-    // Pressed, and released while the VM was paused: the release is lost.
-    slot.record_key_held(generation, 0x1e);
-    slot.clear_key_held(generation, 0x1e);
 
-    let deadline = Instant::now() + DEADLINE;
-    while console_requests(&fake) == 0 {
-        assert!(Instant::now() < deadline, "no console");
-        assert!(matches!(
-            core_pipeline::capture_and_split_planes(&mut feed.capture),
-            Ok(CaptureOutcome::NoFrameYet)
-        ));
+    for round in 1..=2 {
+        let deadline = Instant::now() + DEADLINE;
+        while console_requests(&fake) < round {
+            assert!(Instant::now() < deadline, "no console");
+            assert!(matches!(
+                core_pipeline::capture_and_split_planes(&mut feed.capture),
+                Ok(CaptureOutcome::NoFrameYet)
+            ));
+        }
+        feed.driver.on_frame(Instant::now());
+        // Pressed, and released while the VM was paused: the release is lost.
+        let generation = slot.current_gen();
+        slot.record_key_held(generation, 0x1e);
+        slot.clear_key_held(generation, 0x1e);
+        fake.set_vms(vec![vm("vm1", 110)]);
+        wait_end_of_stream(&mut feed.capture, "the paused VM");
+
+        let end = feed.driver.ended(Instant::now());
+        assert!(end.at_once && !end.parks, "round {round}");
+        assert_eq!(end.status, Some(NetworkFeedStatus::VmPaused), "round {round}");
+        assert!(fake.requests().iter().any(|(method, target)| {
+            method == "GET" && target.starts_with("/1.0/instances/vm1?")
+        }));
+        assert!(fake.puts().is_empty(), "nothing changes without a click");
+
+        // The old console closes before the next one is asked for.
+        fake.set_vms(vec![vm("vm1", 103)]);
+        let ctx = OpenContext { config: &config, index: 0, input: &registry, app: None };
+        let session = feed.driver.open(&ctx).ok().expect("opens");
+        feed.capture = core_pipeline::VideoCapture::new_with_provider(session.video, session.pool, 30);
+        let held = slot.held_state(slot.current_gen()).expect("the new connection");
+        assert_eq!(held, (vec![0x1e], 7), "round {round}");
+        slot.clear_held(slot.current_gen());
     }
-    fake.set_vms(vec![vm("vm1", 110)]);
-    wait_end_of_stream(&mut feed.capture, "the paused VM");
-
-    let end = feed.driver.ended(Instant::now());
-    assert!(end.at_once && !end.parks);
-    assert_eq!(end.status, Some(NetworkFeedStatus::VmPaused));
-    assert!(fake.puts().is_empty(), "nothing changes without a click");
-
-    let ctx = OpenContext { config: &config, index: 0, input: &registry, app: None };
-    assert!(feed.driver.open(&ctx).is_ok());
-    let held = slot.held_state(slot.current_gen()).expect("the new connection");
-    assert_eq!(held, (vec![0x1e], 7));
 }

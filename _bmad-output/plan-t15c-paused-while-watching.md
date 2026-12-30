@@ -3,14 +3,14 @@ title: 'A VM paused while it is watched'
 type: bugfix
 ticket: ''
 created: '2026-12-30'
-status: in-progress
+status: in-review
 baseline_revision: 'a1efc3b779ec5eefe93863f491b88ff4aa717369'
 route: full
 route_source: pinned
 risk: high
 review: thorough
 review_source: pinned
-lenses_ran: []
+lenses_ran: [blind-hunter, edge-case-hunter, verification-gap, intent-alignment]
 review_loop_iteration: 0
 context: ['AGENTS.md', '_bmad-output/plan-t15b-resume-vm.md']
 ---
@@ -37,7 +37,7 @@ context: ['AGENTS.md', '_bmad-output/plan-t15b-resume-vm.md']
 | P2 | Resumed by button or elsewhere | waiting | picture returns; keys and buttons released first | none |
 | P3 | Quiet desktop | running, no pictures | nothing on screen; one read per 5 s | none |
 | P4 | Pictures arriving | | no reads | none |
-| P5 | State not readable | server away, 403, odd answer | nothing changes; reads 5, 10, 20, 40, 60 s apart | not logged |
+| P5 | State not readable | server away, 403, odd answer | nothing changes; reads 10, 20, 40, 60 s apart | not logged |
 | P6 | VM stops | state stopped | ends as today | none |
 | P7 | Control held | paused | control ends, pointer free; returns if back in time | none |
 | P8 | Source switched during a read | | answer has no effect | none |
@@ -52,7 +52,7 @@ context: ['AGENTS.md', '_bmad-output/plan-t15b-resume-vm.md']
 - `crates/cli_interface/src/feeds/incus_feed.rs` -- `Opener::run` (thread goes on as the watcher), `IncusProvider` end of stream, `IncusHandle`
 - `crates/cli_interface/src/feeds/spice_feed.rs` -- `start_incus` closures; `SpiceDriver::ended`
 - `crates/cli_interface/src/feeds/{source_driver,capture_loop}.rs` -- `SessionEnd`, `end_session`
-- `crates/remote_input/src/lib.rs` -- `InputSlot` held keys; a new connection releases them
+- `crates/remote_input/src/lib.rs` -- `InputSlot` held keys; a new connection releases them, after a pause also those pressed since the last picture
 - `crates/windowing/src/window/window.rs` -- `lose_control`, `poll_control_connection`: unchanged
 
 ## Tasks & Acceptance
@@ -78,6 +78,40 @@ context: ['AGENTS.md', '_bmad-output/plan-t15b-resume-vm.md']
 ## Plan Change Log
 
 ## Review Triage Log
+
+Lenses: B blind hunter (BMad's adversarial lens), E edge-case hunter, V verification gap, A intent alignment, all on Helium. "patch" rows are fixed on the branch.
+
+| Id | Finding | Verdict | Route | Evidence |
+|---|---|---|---|---|
+| B1 | Failed reads keep the slow pace after pictures return | medium | patch | a picture resets the gap |
+| B2 | Each read loads the Incus files and connects anew | low | reject | one read in 5 s, on its own thread; reuse needs state and its own reload rules |
+| B3 | Releasing every key ever pressed can overflow the VM's short keyboard queue | medium | patch | only keys down at the last picture or pressed since are released |
+| B4 | `at_once` with `parks`; failed reopen not logged | false | reject | a paused end is a retry, never a park; the status shows the reason |
+| B5 | "Connecting…" from our own closing console replaces "VM is paused" | false | reject | Incus refuses a frozen machine before it looks at consoles |
+| B6 | A picture that arrives as the pause is found | low | reject | the session opens again; nothing is lost |
+| B7 | The pause hides a parking error of the same moment | low | reject | the next opening finds it again |
+| B8 | `next_frame` and `next_frame_raw_nv12` count no picture | false | reject | the SPICE screen gives RGBA only |
+| B9 | `incus_input` not reset on open | low | patch | reset |
+| B10 | A read that runs when the source is dropped lives up to 10 s | low | reject | read only, on a detached thread; its answer is ignored |
+| B11 | The read reuses the parser of the change requests | low | reject | the same answers; nothing is logged |
+| B12 | A queued click wake counts as a tick | low | patch | drained before watching |
+| B13 | Timing tests; cap and reset untested | low | patch | the pace is a function with its own test; the read counts only have safe bounds |
+| B14 | End-to-end test does not look for the read or repeat; failed reopen untested | low | patch | both added |
+| E1 | As B1 | medium | patch | as B1 |
+| E2 | A screen that changes less often than every 3 s is read | false | reject | it stands still in between; at most one read in 5 s, nothing shows |
+| E3 | Source switched before the pause was found: a release can stay lost | low | reject | needs a pause, a release and a switch within about 5 s; would need releases for every switch |
+| E4 | As B3 | medium | patch | as B3 |
+| E5 | As B5 | false | reject | as B5 |
+| E6 | As B4 | false | reject | as B4 |
+| E7 | An unreadable `config.yml` logs a warning at every read | medium | patch | the read's lookup is silent |
+| V1 | Repeated pauses untested | low | patch | two rounds with pictures |
+| V2 | Cap and reset of the pace untested | low | patch | as B13 |
+| V3 | Failed reopen untested | low | patch | test added |
+| V4 | Forgetting old keys on a normal reconnect untested | low | patch | test added |
+| A1 | A read can run before the first picture | low | reject | a paused VM is paused also then |
+| A2 | The plan gave the wrong gaps after failures | low | patch | 10, 20, 40, 60 s |
+| A3 | "VM is paused" shows a moment without the button | low | reject | until the server has answered the next opening |
+| A4 | No one test from the screen to the button | low | reject | as T15; the real test covers the whole way |
 
 ## Design Notes
 

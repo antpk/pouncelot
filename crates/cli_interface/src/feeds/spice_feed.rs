@@ -100,6 +100,7 @@ impl SourceDriver for SpiceDriver {
         self.password_saved = false;
         self.waiting = None;
         self.pictured = false;
+        self.incus_input = None;
         #[cfg(feature = "audio")]
         {
             // A re-open starts a new session: the old sound is gone.
@@ -172,6 +173,9 @@ impl SourceDriver for SpiceDriver {
 
     fn on_frame(&mut self, now: Instant) -> News {
         self.pictured = true;
+        if let Some((slot, generation)) = &self.incus_input {
+            slot.releases_arrived(*generation);
+        }
         News { settled: self.timeline.frame(now) == SessionNews::Settled, status: None }
     }
 
@@ -293,13 +297,18 @@ pub(crate) fn start_incus(
     let host = format!("{instance} on {remote}");
     // The client's folder and this source's server in it, read anew for each
     // call.
-    let server = move |remote: &str| -> Result<(PathBuf, incus_client::files::Remote), ApiError> {
+    // `say` is false for the state reads, which leave no line in the log.
+    let server = move |remote: &str,
+                       say: bool|
+          -> Result<(PathBuf, incus_client::files::Remote), ApiError> {
         let dir = incus_dir
             .clone()
             .or_else(incus_client::files::default_config_dir)
             .ok_or(ApiError::NotFound)?;
         let remotes = incus_client::files::read_remotes(&dir).map_err(|error| {
-            warn!("{error}");
+            if say {
+                warn!("{error}");
+            }
             ApiError::Files(incus_client::tls::TlsFilesError::Damaged("config.yml"))
         })?;
         let found = remotes
@@ -313,7 +322,7 @@ pub(crate) fn start_incus(
         let (server, remote, project, instance) =
             (server.clone(), remote.clone(), project.clone(), instance.clone());
         move |action: VmAction| -> Result<Changed, ChangeError> {
-            let (dir, found) = server(&remote)?;
+            let (dir, found) = server(&remote, true)?;
             let action = match action {
                 VmAction::Start => StateAction::Start,
                 VmAction::Resume => StateAction::Unfreeze,
@@ -325,12 +334,12 @@ pub(crate) fn start_incus(
         let (server, remote, project, instance) =
             (server.clone(), remote.clone(), project.clone(), instance.clone());
         move || -> Result<bool, ChangeError> {
-            let (dir, found) = server(&remote)?;
+            let (dir, found) = server(&remote, false)?;
             incus_client::api::vm_is_paused(&dir, &found, &project, &instance)
         }
     };
     let open = move || -> Result<Box<dyn OpenConsole>, ApiError> {
-        let (dir, found) = server(&remote)?;
+        let (dir, found) = server(&remote, true)?;
         let bridge = Bridge::open(&dir, &found, &project, &instance)?;
         Ok(Box::new(bridge))
     };

@@ -622,12 +622,16 @@ impl Opener {
         let mut still = Duration::ZERO;
         let mut since_read = READ_EVERY;
         let mut gap = READ_EVERY;
+        // A click that came as the console opened must not count as a tick.
+        while wakes.try_recv() == Ok(()) {}
         while self.sleep(wakes, WATCH_TICK) {
             since_read = since_read.saturating_add(WATCH_TICK);
             let pictures = lock(&self.handle.0).pictures;
             if pictures != seen {
                 seen = pictures;
                 still = Duration::ZERO;
+                // Failed reads before this picture slow nothing down any more.
+                gap = READ_EVERY;
                 continue;
             }
             still = still.saturating_add(WATCH_TICK);
@@ -647,12 +651,22 @@ impl Opener {
                         log::info!("incus {}: the virtual machine was paused", self.vm);
                         return;
                     }
-                    gap = READ_EVERY;
+                    gap = next_gap(gap, true);
                 }
-                Ok(false) => gap = READ_EVERY,
-                Err(_) => gap = gap.saturating_mul(2).min(READ_SLOWEST),
+                Ok(false) => gap = next_gap(gap, true),
+                Err(_) => gap = next_gap(gap, false),
             }
         }
+    }
+}
+
+/// The least time until the next read of the state, after one that was
+/// `answered` or not.
+fn next_gap(gap: Duration, answered: bool) -> Duration {
+    if answered {
+        READ_EVERY
+    } else {
+        gap.saturating_mul(2).min(READ_SLOWEST)
     }
 }
 
@@ -1327,6 +1341,16 @@ mod tests {
         assert_eq!(handle.last_error_text(), Some(ApiError::Paused.to_string()));
         thread::sleep(Duration::from_millis(400));
         assert_eq!(*lock(&reads), 1, "nothing more to read");
+    }
+
+    #[test]
+    fn failed_reads_come_ever_less_often_up_to_a_minute() {
+        let mut gap = READ_EVERY;
+        for seconds in [10, 20, 40, 60, 60] {
+            gap = next_gap(gap, false);
+            assert_eq!(gap, Duration::from_secs(seconds));
+        }
+        assert_eq!(next_gap(gap, true), READ_EVERY);
     }
 
     #[test]
