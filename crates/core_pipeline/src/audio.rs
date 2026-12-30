@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::output_watch::{OutputWatch, RetryPause};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use log::{debug, error, info, warn};
@@ -1786,6 +1788,141 @@ struct OutputRequest {
 type OpenOutput =
     Arc<dyn Fn(&OutputRequest) -> Result<Box<dyn RunningStream>, AudioError> + Send + Sync>;
 
+/// How often the watch thread looks at the output while all is well
+/// (T12c task B2).
+const OUTPUT_LOOK: Duration = Duration::from_millis(500);
+
+/// The request one open of the output gets: the player's ring and a fresh
+/// error handler wired to the shared `active` flag. One helper for the
+/// first open and every reopen, so both wire the stream the same way
+/// (T12c task B2).
+fn playback_request(shared: &PlaybackShared) -> OutputRequest {
+    OutputRequest {
+        ring_buffer: Arc::clone(&shared.ring_buffer),
+        error_handler: Arc::new(StreamErrorHandler::new(
+            "audio-playback".to_string(),
+            Arc::clone(&shared.active),
+        )),
+    }
+}
+
+/// The reopen side of the player (T12c task B2): one step per look of the
+/// watch thread. `step` finds the output lost or back and answers how long
+/// to wait until the next look. The lock order is always `stream` then
+/// `active`, and no lock is ever held across a stream drop: dropping joins
+/// cpal's thread, which may be waiting for `active`.
+struct Reopener {
+    shared: Arc<PlaybackShared>,
+    open: OpenOutput,
+    /// Set by [`AudioPlaybackStream::stop`] under the `stream` lock; once
+    /// set, nothing is opened or installed again, even mid-try.
+    stopped: Arc<AtomicBool>,
+    pause: RetryPause,
+    /// True while the output is lost and the tries go on.
+    waiting: bool,
+}
+
+impl Reopener {
+    /// One look. Answers how long the watch thread should wait until the
+    /// next look: [`OUTPUT_LOOK`] while all is well, the growing pause
+    /// while the output is missing. `now` is passed in, so tests drive the
+    /// pauses without ever waiting.
+    fn step(&mut self, now: Instant) -> Duration {
+        if self.stopped.load(Ordering::SeqCst) {
+            return OUTPUT_LOOK;
+        }
+        if !self.waiting {
+            let active = {
+                let a = self
+                    .shared
+                    .active
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *a
+            };
+            if active {
+                return OUTPUT_LOOK;
+            }
+            // The output is lost: the pause grows from where it was, the
+            // dead stream is taken out of the shared state in a statement
+            // of its own — the guard is released there — and only then
+            // dropped with no lock held. The next look tries the opener.
+            let loss = self.pause.lost(now);
+            let dead = self
+                .shared
+                .stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            drop(dead);
+            self.waiting = true;
+            return loss.wait;
+        }
+
+        // Waiting: mark the try active before the opener runs — its error
+        // callback can fire as soon as the stream exists, and a device
+        // that fails at once must stay marked inactive — then open with no
+        // lock held.
+        {
+            let _stream = self
+                .shared
+                .stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.stopped.load(Ordering::SeqCst) {
+                return OUTPUT_LOOK;
+            }
+            *self
+                .shared
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        }
+        let request = playback_request(&self.shared);
+        let open = &self.open;
+        match open(&request) {
+            Ok(opened) => {
+                let mut stream = self
+                    .shared
+                    .stream
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self.stopped.load(Ordering::SeqCst) {
+                    // Stopped while the opener ran: release the lock,
+                    // mark the player inactive and drop the late stream —
+                    // it is never installed.
+                    drop(stream);
+                    *self
+                        .shared
+                        .active
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+                    drop(opened);
+                    return OUTPUT_LOOK;
+                }
+                *stream = Some(opened);
+                drop(stream);
+                self.waiting = false;
+                if self.pause.opened(now) {
+                    info!("[audio-playback] the sound output is back");
+                }
+                OUTPUT_LOOK
+            }
+            Err(error) => {
+                *self
+                    .shared
+                    .active
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+                debug!(
+                    "[audio-playback] the sound output is not there yet: {error}; trying again"
+                );
+                self.pause.failed()
+            }
+        }
+    }
+}
+
 /// Audio Playback Stream (Story 10.2)
 /// Uses a single shared ring buffer that can be swapped when the active capture device changes.
 pub struct AudioPlaybackStream {
@@ -1795,6 +1932,13 @@ pub struct AudioPlaybackStream {
     /// Opens a stream and plays it: the real device selection for
     /// `new`, a fake for tests.
     open: OpenOutput,
+    /// The watch thread that opens the output again when it was lost
+    /// (T12c task B2); `None` until [`Self::start`] has spawned it.
+    watch: Option<OutputWatch>,
+    /// Set by [`Self::stop`] under the `stream` lock, fresh per start:
+    /// once set, the watch thread opens and installs nothing again, even
+    /// mid-try.
+    stopped: Arc<AtomicBool>,
 }
 
 /// "Silence in the player": a fresh empty ring, so the playback stream
@@ -1821,7 +1965,12 @@ impl AudioPlaybackStream {
         let open: OpenOutput = Arc::new(move |request: &OutputRequest| {
             open_output(output_device_name.as_deref(), request)
         });
-        Self { shared, open }
+        Self {
+            shared,
+            open,
+            watch: None,
+            stopped: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// A player whose open step is the given opener, for tests only
@@ -1836,6 +1985,8 @@ impl AudioPlaybackStream {
                 ring_buffer: Arc::new(RwLock::new(silence_ring())),
             }),
             open,
+            watch: None,
+            stopped: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1848,6 +1999,11 @@ impl AudioPlaybackStream {
     }
 
     pub fn start(&mut self) -> Result<(), AudioError> {
+        if self.watch.is_some() {
+            // Already started: the watch thread keeps the output open for
+            // the player's whole life (T12c task B2).
+            return Ok(());
+        }
         let is_active = match self.shared.active.lock() {
             Ok(g) => *g,
             Err(_) => {
@@ -1868,20 +2024,68 @@ impl AudioPlaybackStream {
             }
         }
 
-        // Share the active flag with the error callback, throttled and
-        // logged like the capture stream's (plan T9 row R7).
-        let request = OutputRequest {
-            ring_buffer: Arc::clone(&self.shared.ring_buffer),
-            error_handler: Arc::new(StreamErrorHandler::new(
-                "audio-playback".to_string(),
-                Arc::clone(&self.shared.active),
-            )),
-        };
+        // A fresh `stopped` flag belongs to this run; the watch thread
+        // checks it under the `stream` lock before every try.
+        self.stopped = Arc::new(AtomicBool::new(false));
+
+        // The first open runs here, as before; from then on the watch
+        // thread owns the output. The request comes from the same helper
+        // the reopener uses, so both wire the stream the same way.
+        let request = playback_request(&self.shared);
         let open = &self.open;
-        open_stream_and_activate(&self.shared.stream, &self.shared.active, || open(&request))
+        let now = Instant::now();
+        let first =
+            open_stream_and_activate(&self.shared.stream, &self.shared.active, || open(&request));
+        let mut reopener = Reopener {
+            shared: Arc::clone(&self.shared),
+            open: Arc::clone(&self.open),
+            stopped: Arc::clone(&self.stopped),
+            pause: RetryPause::new(),
+            waiting: false,
+        };
+        let first_wait = match first {
+            Ok(()) => {
+                // Remember the open so a loss right after counts against
+                // it; there is nothing new to log.
+                let _ = reopener.pause.opened(now);
+                OUTPUT_LOOK
+            }
+            Err(error) => {
+                // No output at program start is not fatal: the pipeline
+                // goes on to start the captures, and the tries go on.
+                // One warning, then the pause takes over.
+                warn!("[audio-playback] no sound output: {error}; trying again");
+                let loss = reopener.pause.lost(now);
+                reopener.waiting = true;
+                loss.wait
+            }
+        };
+        match OutputWatch::spawn(
+            "sound-output",
+            first_wait,
+            move || reopener.step(Instant::now()),
+        ) {
+            Ok(watch) => self.watch = Some(watch),
+            Err(error) => {
+                // Without the thread the output is opened once, as before
+                // T12c; the player keeps running.
+                warn!("[audio-playback] cannot watch the sound output: {error}");
+            }
+        }
+        Ok(())
     }
 
     pub fn stop(&mut self) -> Result<(), AudioError> {
+        // Set the stop flag under the `stream` lock, so a try that is
+        // opening installs nothing.
+        {
+            let _stream =
+                self.shared
+                    .stream
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.stopped.store(true, Ordering::SeqCst);
+        }
         // Closes the stream whether or not the error callback already
         // cleared `active`, holding no lock while the stream is dropped
         // (plan T9 row R7).
@@ -1894,6 +2098,12 @@ impl AudioPlaybackStream {
         if had_stream || was_active {
             info!("[audio-playback] stopped");
         }
+        // End the watch thread: it waits at most 1 s for a try that is
+        // under way, and any stream that opens late is dropped, never
+        // installed.
+        if let Some(mut watch) = self.watch.take() {
+            watch.stop();
+        }
         Ok(())
     }
 
@@ -1902,6 +2112,14 @@ impl AudioPlaybackStream {
             Ok(g) => *g,
             Err(_) => false, // poisoned — treat as inactive
         }
+    }
+}
+
+impl Drop for AudioPlaybackStream {
+    /// A dropped player opens nothing again: the same path as `stop` —
+    /// the flag, the close and the end of the watch thread.
+    fn drop(&mut self) {
+        let _ = self.stop();
     }
 }
 
@@ -3367,8 +3585,9 @@ mod tests {
         );
     }
 
-    /// An opener that fails leaves the player exactly as before: not
-    /// active, no stream installed, and start() answers the error.
+    /// An opener that fails leaves the player inactive with no stream
+    /// installed, and start() still answers Ok: the pipeline must go on and
+    /// start the captures, and the watch thread keeps trying (P6).
     #[test]
     fn a_failing_opener_leaves_the_player_inactive() {
         let mut playback = AudioPlaybackStream::with_opener(Arc::new(
@@ -3377,8 +3596,7 @@ mod tests {
             },
         ));
 
-        let err = playback.start().expect_err("start must answer the opener's error");
-        assert!(matches!(err, AudioError::NoPlaybackDevice));
+        playback.start().expect("start must succeed without an output");
         assert!(
             !playback.is_active(),
             "a failed open must leave the player inactive"
@@ -3392,6 +3610,419 @@ mod tests {
                 .is_none(),
             "no stream may be installed after a failed open"
         );
+    }
+
+    // ============================================================
+    // AudioPlaybackStream: the output is opened again by itself
+    // (T12c task B2). No sound device: fake openers and FakeStream
+    // only, and Reopener::step is driven by hand with made-up times.
+    // No test sleeps and none depends on lucky timing.
+    // ============================================================
+
+    /// A player built with the given opener, plus a `Reopener` wired to the
+    /// same shared state and a fresh `stopped` flag. Tests drive `step` by
+    /// hand and call `set_ring_buffer` on the player they keep.
+    fn reopener_with_opener(
+        open: OpenOutput,
+    ) -> (AudioPlaybackStream, Reopener, Arc<AtomicBool>) {
+        let playback = AudioPlaybackStream::with_opener(open);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let reopener = Reopener {
+            shared: Arc::clone(&playback.shared),
+            open: Arc::clone(&playback.open),
+            stopped: Arc::clone(&stopped),
+            pause: RetryPause::new(),
+            waiting: false,
+        };
+        (playback, reopener, stopped)
+    }
+
+    /// Marks the installed output dead exactly as the error callback does:
+    /// a real error clears `active`; the stream stays installed until the
+    /// reopener drops it.
+    fn mark_output_lost(playback: &AudioPlaybackStream) {
+        let handler = StreamErrorHandler::new(
+            "audio-playback".to_string(),
+            Arc::clone(&playback.shared.active),
+        );
+        handler.on_error(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+    }
+
+    /// P1/P2/P7: a lost output is dropped and the opener is not called yet;
+    /// the failing tries then wait 1 s, 2 s, 4 s, 4 s ... after the first
+    /// 500 ms.
+    #[test]
+    fn a_lost_output_is_dropped_and_the_tries_wait_longer_and_longer() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_seen = Arc::clone(&opens);
+        let (playback, mut reopener, _stopped) = reopener_with_opener(Arc::new(
+            move |_request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
+                opens_seen.fetch_add(1, Ordering::SeqCst);
+                Err(AudioError::NoPlaybackDevice)
+            },
+        ));
+        let (fake, dropped, _pauses) = FakeStream::new();
+        *playback.shared.stream.lock().expect("stream lock") = Some(Box::new(fake));
+        *playback.shared.active.lock().expect("active lock") = true;
+        mark_output_lost(&playback);
+        assert!(!playback.is_active(), "the error callback must clear active");
+
+        let t0 = std::time::Instant::now();
+        // The first step finds the output lost: it drops the dead stream
+        // and does not call the opener yet.
+        assert_eq!(reopener.step(t0), Duration::from_millis(500));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the dead stream must be dropped"
+        );
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            0,
+            "the first step must not call the opener"
+        );
+
+        // Every later step tries the opener once; the waits grow.
+        assert_eq!(
+            reopener.step(t0 + Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            reopener.step(t0 + Duration::from_secs(2)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            reopener.step(t0 + Duration::from_secs(4)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            reopener.step(t0 + Duration::from_secs(8)),
+            Duration::from_secs(4),
+            "4 s for ever"
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 4, "each waiting step tries once");
+    }
+
+    /// P3/P5: a later successful try installs the stream and the player is
+    /// active; the opener gets the player's current ring, also after
+    /// `set_ring_buffer` swapped it during the tries.
+    #[test]
+    fn a_later_successful_try_installs_the_stream_with_the_current_ring() {
+        let seen: Arc<Mutex<Option<Arc<RwLock<Arc<RingBuffer>>>>>> = Arc::new(Mutex::new(None));
+        let tries = Arc::new(AtomicUsize::new(0));
+        let seen_seen = Arc::clone(&seen);
+        let tries_seen = Arc::clone(&tries);
+        let (playback, mut reopener, _stopped) = reopener_with_opener(Arc::new(
+            move |request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
+                *seen_seen.lock().expect("seen lock") = Some(Arc::clone(&request.ring_buffer));
+                if tries_seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(AudioError::NoPlaybackDevice)
+                } else {
+                    Ok(Box::new(FakeStream::new().0))
+                }
+            },
+        ));
+        let (fake, _dropped, _pauses) = FakeStream::new();
+        *playback.shared.stream.lock().expect("stream lock") = Some(Box::new(fake));
+        *playback.shared.active.lock().expect("active lock") = true;
+        mark_output_lost(&playback);
+
+        let t0 = std::time::Instant::now();
+        assert_eq!(reopener.step(t0), Duration::from_millis(500));
+        // The source changes while there is no output (P5).
+        let new_ring = Arc::new(RingBuffer::new(960));
+        playback.set_ring_buffer(Arc::clone(&new_ring));
+
+        // The first try fails; the wait grows to 1 s.
+        assert_eq!(
+            reopener.step(t0 + Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        // The next try succeeds and installs the stream.
+        assert_eq!(
+            reopener.step(t0 + Duration::from_secs(2)),
+            Duration::from_millis(500),
+            "a successful try looks again in 500 ms"
+        );
+        assert!(playback.is_active(), "the player must be active after the reopen");
+        assert!(
+            playback
+                .shared
+                .stream
+                .lock()
+                .expect("stream lock")
+                .is_some(),
+            "the opened stream must be installed"
+        );
+        let seen = seen
+            .lock()
+            .expect("seen lock")
+            .clone()
+            .expect("the opener must run");
+        assert!(
+            Arc::ptr_eq(&seen, &playback.shared.ring_buffer),
+            "the opener must get the player's current ring"
+        );
+        let ring = playback.shared.ring_buffer.read().expect("ring lock");
+        assert!(
+            Arc::ptr_eq(&ring, &new_ring),
+            "the player must hold the ring swapped in during the tries"
+        );
+    }
+
+    /// The dead stream must be dropped with no lock held: its `on_drop`
+    /// takes both locks — exactly as a cpal stream's worker thread waits
+    /// for `active` while the stream is dropped — and would fail if the
+    /// reopener held either across the drop.
+    #[test]
+    fn the_dead_stream_is_dropped_with_no_lock_held() {
+        let check_ran = Arc::new(AtomicBool::new(false));
+        let check_passed = Arc::new(AtomicBool::new(false));
+        let (playback, mut reopener, _stopped) = reopener_with_opener(Arc::new(
+            |_request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
+                Err(AudioError::NoPlaybackDevice)
+            },
+        ));
+        let shared = Arc::clone(&playback.shared);
+        let ran_seen = Arc::clone(&check_ran);
+        let passed_seen = Arc::clone(&check_passed);
+        let mut fake = FakeStream::new().0;
+        fake.on_drop = Some(Arc::new(move || {
+            let stream_free = shared.stream.try_lock().is_ok();
+            let active_free = shared.active.try_lock().is_ok();
+            ran_seen.store(true, Ordering::SeqCst);
+            passed_seen.store(stream_free && active_free, Ordering::SeqCst);
+        }));
+        *playback.shared.stream.lock().expect("stream lock") = Some(Box::new(fake));
+        *playback.shared.active.lock().expect("active lock") = true;
+        mark_output_lost(&playback);
+
+        reopener.step(std::time::Instant::now());
+
+        assert!(
+            check_ran.load(Ordering::SeqCst),
+            "the dead stream's on_drop must run"
+        );
+        assert!(
+            check_passed.load(Ordering::SeqCst),
+            "both locks must be free while the stream is dropped"
+        );
+    }
+
+    /// P10: `stopped` set while the opener runs — the fake opener itself
+    /// does what `stop` does — so the stream it returns is dropped, not
+    /// installed, and the player stays inactive. After `stopped`, no step
+    /// ever calls the opener again.
+    #[test]
+    fn a_stream_that_opens_after_stop_is_dropped_not_installed() {
+        // The channel endpoints are not `Sync`, so the opener (which must
+        // be) captures them behind mutexes; the test holds the other ends.
+        let (late_tx, late_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let late_tx = Mutex::new(late_tx);
+        let release_rx = Mutex::new(release_rx);
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_seen = Arc::clone(&opens);
+        let (playback, mut reopener, stopped) = reopener_with_opener(Arc::new(
+            move |_request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
+                let n = opens_seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // The first try runs while the opener is stopped by
+                    // the test below; report the try, wait for the stop.
+                    late_tx.lock().expect("late lock").send(()).expect("late send");
+                    let _ = release_rx.lock().expect("release lock").recv_timeout(Duration::from_secs(5));
+                }
+                Ok(Box::new(FakeStream::new().0))
+            },
+        ));
+        let (fake, _dropped, _pauses) = FakeStream::new();
+        *playback.shared.stream.lock().expect("stream lock") = Some(Box::new(fake));
+        *playback.shared.active.lock().expect("active lock") = true;
+        mark_output_lost(&playback);
+
+        let t0 = std::time::Instant::now();
+        assert_eq!(reopener.step(t0), Duration::from_millis(500));
+
+        // Run one step on its own thread: it calls the opener, which
+        // blocks until the test has set `stopped` the way `stop` does.
+        let reopener = Arc::new(Mutex::new(reopener));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let step_reopener = Arc::clone(&reopener);
+        std::thread::spawn(move || {
+            let wait = step_reopener.lock().expect("reopener lock").step(t0 + Duration::from_secs(1));
+            let _ = done_tx.send(wait);
+        });
+
+        late_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the opener must be reached");
+        // What `stop` does: the flag under the `stream` lock.
+        {
+            let _s = playback.shared.stream.lock().expect("stream lock");
+            stopped.store(true, Ordering::SeqCst);
+        }
+        release_tx.send(()).expect("release the opener");
+
+        let wait = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the step must finish");
+        assert_eq!(wait, Duration::from_millis(500), "the stopped step looks again");
+        assert!(
+            !playback.is_active(),
+            "the player must stay inactive after a stopped reopen"
+        );
+        assert!(
+            playback
+                .shared
+                .stream
+                .lock()
+                .expect("stream lock")
+                .is_none(),
+            "the late stream must not be installed"
+        );
+
+        // After `stopped`, no step calls the opener again.
+        reopener.lock().expect("reopener lock").step(t0 + Duration::from_secs(2));
+        reopener.lock().expect("reopener lock").step(t0 + Duration::from_secs(4));
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "only the first try ran");
+    }
+
+    /// P11: news — an underrun, a changed route, a refused priority — is not
+    /// a dead stream: the stream stays, no step opens anything again.
+    #[test]
+    fn news_leaves_the_stream_alone() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_seen = Arc::clone(&opens);
+        let (playback, mut reopener, _stopped) = reopener_with_opener(Arc::new(
+            move |_request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
+                opens_seen.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(FakeStream::new().0))
+            },
+        ));
+        let (fake, dropped, _pauses) = FakeStream::new();
+        *playback.shared.stream.lock().expect("stream lock") = Some(Box::new(fake));
+        *playback.shared.active.lock().expect("active lock") = true;
+        let handler = StreamErrorHandler::new(
+            "audio-playback".to_string(),
+            Arc::clone(&playback.shared.active),
+        );
+        for kind in [cpal::ErrorKind::Xrun, cpal::ErrorKind::DeviceChanged] {
+            handler.on_error(cpal::Error::new(kind));
+        }
+        assert!(playback.is_active(), "news must not deactivate the player");
+
+        let t0 = std::time::Instant::now();
+        for i in 0..3 {
+            assert_eq!(
+                reopener.step(t0 + Duration::from_millis(500 * (i as u64 + 1))),
+                Duration::from_millis(500),
+                "while the output plays the thread only looks"
+            );
+        }
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the stream must stay installed"
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "nothing may be opened");
+    }
+
+    /// P10 with the real `start`/`stop`: the watch thread is inside the
+    /// opener when `stop` runs; `stop` returns in under 5 s, and the stream
+    /// the opener returns late is dropped, not installed.
+    #[test]
+    fn stop_during_a_reopen_wait_is_short_and_drops_the_late_stream() {
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_seen = Arc::clone(&calls);
+        // The channel endpoints are not `Sync`, so the opener (which must
+        // be) captures them behind mutexes; the test holds the other ends.
+        let inside = Mutex::new(inside_tx);
+        let release_rx = Mutex::new(release_rx);
+        // The drop signal travels in a mutex too: an `on_drop` hook must be
+        // `Send + Sync`, and a plain `Sender` is not `Sync`.
+        let dropped_tx = Arc::new(Mutex::new(dropped_tx));
+        let mut playback = AudioPlaybackStream::with_opener(Arc::new(
+            move |_request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
+                let n = calls_seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // The first open succeeds; the watch thread starts.
+                    return Ok(Box::new(FakeStream::new().0));
+                }
+                // Every later try reports that it is inside, then blocks
+                // until the test releases it.
+                inside.lock().expect("inside lock").send(()).expect("inside send");
+                let _ = release_rx
+                    .lock()
+                    .expect("release lock")
+                    .recv_timeout(Duration::from_secs(5));
+                // The stream a late try returns signals when it is
+                // dropped, so the test can see it was dropped, not
+                // installed.
+                let mut fake = FakeStream::new().0;
+                let on_drop_tx = Arc::clone(&dropped_tx);
+                fake.on_drop = Some(Arc::new(move || {
+                    let _ = on_drop_tx.lock().expect("dropped lock").send(());
+                }));
+                Ok(Box::new(fake))
+            },
+        ));
+
+        playback.start().expect("start must succeed");
+        assert!(playback.is_active(), "the first open must install a stream");
+
+        // Make the output lost: the watch thread takes the dead stream and
+        // tries again — the second call blocks inside the opener.
+        mark_output_lost(&playback);
+
+        inside_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the watch thread must reach the opener");
+
+        let start = std::time::Instant::now();
+        playback.stop().expect("stop must succeed");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stop took far too long: {elapsed:?}"
+        );
+
+        // Release the blocked opener: its stream must be dropped, not
+        // installed, and the watch thread must end.
+        release_tx.send(()).expect("release the opener");
+        dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the late stream must be dropped");
+        assert!(
+            !playback.is_active(),
+            "the player must stay inactive after stop"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the first open plus one blocked try"
+        );
+    }
+
+    /// start() twice makes only one open: the watch of the first start is
+    /// kept, and the second start changes nothing.
+    #[test]
+    fn starting_twice_opens_only_once() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_seen = Arc::clone(&opens);
+        let mut playback = AudioPlaybackStream::with_opener(Arc::new(
+            move |_request: &OutputRequest| -> Result<Box<dyn RunningStream>, AudioError> {
+                opens_seen.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(FakeStream::new().0))
+            },
+        ));
+
+        playback.start().expect("first start");
+        playback.start().expect("second start must be a no-op");
+        playback.start().expect("third start must be a no-op");
+
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "only one open may happen");
+        assert!(playback.is_active());
     }
 
     #[test]

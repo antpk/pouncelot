@@ -49,9 +49,7 @@ pub use sound_event::{SoundEvent, SoundSink};
 
 #[cfg(feature = "audio")]
 pub mod audio;
-// Nothing uses this yet; the task that wires the sound output reopen does.
 #[cfg(feature = "audio")]
-#[allow(dead_code)]
 mod output_watch;
 #[cfg(feature = "audio")]
 pub mod sound_lookup;
