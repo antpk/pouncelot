@@ -10,7 +10,7 @@ route_source: auto
 risk: high
 review: full
 review_source: pinned
-lenses_ran: []
+lenses_ran: ['adversarial', 'edge-case', 'verification-gap']
 review_loop_iteration: 0
 context: ['AGENTS.md', '_bmad-output/initiative-tidy-sound-platforms/initiative-tidy-sound-platforms.md']
 ---
@@ -116,6 +116,29 @@ Residual risks: tasks B–I are not implemented; the behaviour (wish, UI, save p
 ## Plan Change Log
 
 ## Review Triage Log
+
+Helium (`gemini-helium`), three lenses over `origin/main...HEAD`. A = adversarial, E = edge cases, V = verification gaps. Fixes are in d85437c, written by the orchestrating agent.
+
+| Finding | Verdict | Evidence and route |
+|---|---|---|
+| A1, E2: a failed switch's number lands on a card that returns by itself | medium, patch | `pending_switch` outlived the failed open; cleared there and on a new list, and a capture problem now ends the wish |
+| A2: the setting switched off from outside does not end the wish | medium, patch | `apply_saved_config` cancels |
+| A7, V2: pairing, certificate and login questions do not end the wish | medium, patch | `needs_the_user` |
+| A9: a rejected restart of the shown source leaves the wish | low, patch | `on_switch_rejected` cancels |
+| V1: a plain switch to the shown source leaves the wish | low, patch | `switch_feed` cancels; `pick_feed` arms after it |
+| E7: turning off a quoted or spaced key is reported as saved | medium, patch | the unchanged text is verified too |
+| V3, V4, V5: thin tests (switch beside a new list, key on the dash line, held button) | low, patch | tests added or tightened |
+| A5, A6: releases of the picking key or Alt+Tab reach the source | false | every sink drops a release of a key it never pressed (`remote_sink.rs`, `gamestream_sink.rs` `key_up`; the CH9329 sink only releases all) |
+| E4: repeats of the held picking key are forwarded | false | `handle_keyboard_input` returns on `event.repeat` |
+| A3: a re-pick trusts the live picture | false | intended (Design Note 5); a stopped picture does not count |
+| A8: a late `Streaming` of the old source opens the gate | false | a frame of the new switch is still required, and only the new source sends it |
+| A10: side buttons do not close a list | false | 6.8 names left, right and middle |
+| A11, E12: two sources with one name | false | config validation requires unique names |
+| E5, E6: hold and swallow flags after a used-up press or focus loss | false | the consumed button is never told to the gesture; a fresh press clears the flag |
+| A4, E1: a switch folded into a full channel loses its number | low, reject | control does not start (safe side); needs a new command field |
+| E3: a press held on the bar when the pick arrives | low, reject | the press itself already ran before the wish exists; no input reaches the source |
+| A12, E8-E11, E13-E15: odd YAML layouts, dead writer thread, missing fingerprint, save without lock | low, reject | each fails safe or cannot happen in everyday use (release builds abort on panic) |
+| V6: `window_event` wiring has no test | low, reject | winit events cannot be built; checked by reading |
 
 ## Design Notes
 
