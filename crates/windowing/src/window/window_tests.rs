@@ -2886,6 +2886,67 @@ fn another_key_press_during_the_hold_does_not_toggle() {
     assert!(sink.take().is_empty());
 }
 
+// T12d: a key already down blocks a Right Ctrl hold, in both directions.
+#[test]
+fn a_key_already_down_blocks_the_right_ctrl_hold_in_both_directions() {
+    // Off -> on: a key down first keeps control off.
+    let (mut wm, _sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    wm.focused = true;
+    let t = Instant::now();
+    wm.hold_gesture.note_key(winit::keyboard::PhysicalKey::Code(KeyCode::KeyA), true);
+    press_right_ctrl(&mut wm, t);
+    assert!(!hold_fires(&mut wm, t + HOLD), "blocked by the key down first");
+    assert_eq!(wm.kvm_state(), KvmState::Passive);
+
+    // On -> off: a key down first keeps control on.
+    let (mut wm, _sink) = wm_with_fake_sink();
+    wm.focused = true; // wm_with_fake_sink leaves control on.
+    let t = Instant::now();
+    wm.hold_gesture.note_key(winit::keyboard::PhysicalKey::Code(KeyCode::KeyA), true);
+    press_right_ctrl(&mut wm, t);
+    assert!(!hold_fires(&mut wm, t + HOLD), "blocked by the key down first");
+    assert_eq!(wm.kvm_state(), KvmState::Active);
+}
+
+// T12d (M4): a full blocked hold forgets a lost key release, so the next
+// Right Ctrl hold switches.
+#[test]
+fn a_full_blocked_hold_forgets_a_lost_key_release() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    wm.focused = true;
+    let t = Instant::now();
+    // The key's release was lost: it stays counted.
+    wm.hold_gesture.note_key(winit::keyboard::PhysicalKey::Code(KeyCode::KeyA), true);
+    // Right Ctrl is blocked while the key is down.
+    press_right_ctrl(&mut wm, t);
+    assert!(!hold_fires(&mut wm, t + HOLD));
+    // Holding Right Ctrl a full hold time, then releasing, forgets the key.
+    wm.hold_gesture
+        .on_key(Some(KeyCode::ControlRight), false, wm.hold_may_start(), t + HOLD);
+    // The next Right Ctrl hold switches.
+    press_right_ctrl(&mut wm, t + HOLD);
+    assert!(hold_fires(&mut wm, t + HOLD + HOLD));
+    assert_eq!(wm.kvm_state(), KvmState::Active);
+}
+
+// T12d (M7): losing focus forgets a counted key, so the next hold switches.
+#[test]
+fn losing_focus_forgets_a_counted_key() {
+    let (mut wm, _sink) = wm_with_fake_sink();
+    set_kvm(&mut wm, false);
+    wm.focused = true;
+    let t = Instant::now();
+    wm.hold_gesture.note_key(winit::keyboard::PhysicalKey::Code(KeyCode::KeyA), true);
+    // Focus loss forgets the key (set_focused calls forget_keys).
+    wm.set_focused(false);
+    wm.set_focused(true);
+    press_right_ctrl(&mut wm, t);
+    assert!(hold_fires(&mut wm, t + HOLD));
+    assert_eq!(wm.kvm_state(), KvmState::Active);
+}
+
 #[test]
 fn focus_loss_during_the_hold_does_not_toggle() {
     let (mut wm, sink) = wm_with_fake_sink();
@@ -6031,6 +6092,28 @@ fn a_disengaged_inhibitor_is_never_asked_to_collect() {
     wm.forward_hook_keys_before(0x38, true);
     wm.forward_hook_keys_idle(Instant::now());
     assert_eq!(hook.0.borrow().collect_calls, 0);
+}
+
+// T12d: a key the Windows hook swallowed is counted by the hook path and
+// blocks a Right Ctrl hold; its release record unblocks it.
+#[test]
+fn a_swallowed_hook_key_blocks_and_its_release_unblocks() {
+    let (mut wm, _sink, hook) = wm_with_hook_backend();
+    let t = Instant::now();
+    // The hook swallowed a Windows key down; winit never sees it, but the
+    // hook path counts it.
+    hook.0.borrow_mut().scripted = vec![hook_rec(0xE05B, true, true)];
+    wm.forward_hook_keys_idle(Instant::now());
+    // Right Ctrl is now blocked by the swallowed key.
+    press_right_ctrl(&mut wm, t);
+    assert!(!hold_fires(&mut wm, t + HOLD));
+    assert_eq!(wm.kvm_state(), KvmState::Active, "control did not switch");
+    // The hook's release record unblocks it.
+    hook.0.borrow_mut().scripted = vec![hook_rec(0xE05B, false, true)];
+    wm.forward_hook_keys_idle(Instant::now());
+    press_right_ctrl(&mut wm, t + HOLD);
+    assert!(hold_fires(&mut wm, t + HOLD + HOLD));
+    assert_eq!(wm.kvm_state(), KvmState::Passive, "control switched");
 }
 
 // ============================================================
