@@ -17,7 +17,7 @@ The capture thread and the main thread are joined by a channel with room for one
 
 ## The path of a picture
 
-![GameStream, NV12 and YUYV become separate brightness and colour and a shader turns them into RGB. VNC, SPICE, Incus and other card formats arrive as RGBA.](../assets/diagram-picture.svg)
+![GameStream, NV12 and YUYV become separate brightness and colour and a shader turns them into RGB. VNC, SPICE, Incus, RDP and other card formats arrive as RGBA.](../assets/diagram-picture.svg)
 
 - **VNC, SPICE, Incus and RDP** deliver RGBA8 pictures directly (`next_frame_rgba`).
 - **GameStream and NV12 cards** deliver Y and UV planes. **YUYV cards** are split into the same planes without `swscale`. The WGSL fragment shader turns both into RGB.

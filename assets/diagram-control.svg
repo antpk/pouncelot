@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 610" role="img" aria-labelledby="t d">
 <title id="t">The path of a key press</title>
-<desc id="d">Your keys go from the window to an input sink and from there, depending on the source, through the CH9329 worker, the VNC thread, the SPICE thread or moonlight-common-c to the other computer.</desc>
+<desc id="d">Your keys go from the window to an input sink and from there, depending on the source, through the CH9329 worker, the VNC, SPICE or RDP thread or moonlight-common-c to the other computer.</desc>
 <style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans",Helvetica,Arial,sans-serif;fill:#E2E8F0}
 .bg{fill:#0F172A}.panel{fill:#162032;stroke:#2B3A52}.card{fill:#1E293B;stroke:#334155}.tick{fill:#2DD4BF}.tick2{fill:#FBBF24}.tick3{fill:#38BDF8}
 .win{fill:#0B1220}.edge{fill:none;stroke:#2DD4BF;stroke-width:2}.bar{fill:#1E293B}.pill{fill:#0F172A;stroke:#FBBF24;stroke-width:1.5}
@@ -86,11 +86,11 @@
 <rect x="640" y="288" width="262" height="58" rx="12" class="card"/>
 <rect x="640" y="300" width="5" height="34" rx="2" class="tick2"/>
 <text x="658" y="313" class="h3" text-anchor="start">RemoteSink</text>
-<text x="658" y="333" class="sub" text-anchor="start">SPICE thread, sends key positions</text>
+<text x="658" y="333" class="sub" text-anchor="start">SPICE or RDP thread, key positions</text>
 <path d="M572 262 C602.0 262 602.0 317.0 632 317.0" class="inp" marker-end="url(#inp)"/>
 <path d="M902 317.0 H952" class="inp" marker-end="url(#inp)"/>
 <rect x="960" y="288" width="212" height="58" rx="12" class="card"/>
-<text x="978" y="322.0" class="sub" text-anchor="start">a virtual machine</text>
+<text x="978" y="322.0" class="sub" text-anchor="start">a VM or a Windows PC</text>
 <rect x="640" y="370" width="262" height="58" rx="12" class="card"/>
 <rect x="640" y="382" width="5" height="34" rx="2" class="tick2"/>
 <text x="658" y="395" class="h3" text-anchor="start">GameStreamSink</text>

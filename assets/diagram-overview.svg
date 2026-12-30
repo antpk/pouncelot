@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" role="img" aria-labelledby="t d">
 <title id="t">From another computer to your window</title>
-<desc id="d">Pictures from a capture card, VNC, GameStream, SPICE or Incus go to the capture thread, which hands the newest one to the window. Keyboard and mouse go from the window back to the source.</desc>
+<desc id="d">Pictures from a capture card, VNC, GameStream, SPICE, Incus or Windows Remote Desktop go to the capture thread, which hands the newest one to the window. Keyboard and mouse go from the window back to the source.</desc>
 <style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans",Helvetica,Arial,sans-serif;fill:#E2E8F0}
 .bg{fill:#0F172A}.panel{fill:#162032;stroke:#2B3A52}.card{fill:#1E293B;stroke:#334155}.tick{fill:#2DD4BF}.tick2{fill:#FBBF24}.tick3{fill:#38BDF8}
 .win{fill:#0B1220}.edge{fill:none;stroke:#2DD4BF;stroke-width:2}.bar{fill:#1E293B}.pill{fill:#0F172A;stroke:#FBBF24;stroke-width:1.5}
@@ -17,26 +17,31 @@
 <text x="482" y="118" class="lab" text-anchor="start">CAPTURE THREAD</text>
 <rect x="876" y="84" width="296" height="472" rx="20" class="panel"/>
 <text x="896" y="118" class="lab" text-anchor="start">WINDOW</text>
-<rect x="48" y="136" width="280" height="86" rx="14" class="card"/>
-<rect x="48" y="154" width="5" height="50" rx="2" class="tick"/>
-<text x="72" y="174" class="h2" text-anchor="start">Capture card</text>
-<text x="72" y="198" class="sub" text-anchor="start">picture over USB, Linux only</text>
-<path d="M328 179 C400 179 390 300 454 300" class="pic" marker-end="url(#pic)"/>
-<rect x="48" y="238" width="280" height="86" rx="14" class="card"/>
-<rect x="48" y="256" width="5" height="50" rx="2" class="tick"/>
-<text x="72" y="276" class="h2" text-anchor="start">VNC</text>
-<text x="72" y="300" class="sub" text-anchor="start">and a Mac’s Screen Sharing</text>
-<path d="M328 281 C400 281 390 300 454 300" class="pic"/>
-<rect x="48" y="340" width="280" height="86" rx="14" class="card"/>
-<rect x="48" y="358" width="5" height="50" rx="2" class="tick"/>
-<text x="72" y="378" class="h2" text-anchor="start">GameStream</text>
-<text x="72" y="402" class="sub" text-anchor="start">a PC that runs Sunshine</text>
-<path d="M328 383 C400 383 390 300 454 300" class="pic"/>
-<rect x="48" y="442" width="280" height="86" rx="14" class="card"/>
-<rect x="48" y="460" width="5" height="50" rx="2" class="tick"/>
-<text x="72" y="480" class="h2" text-anchor="start">SPICE and Incus</text>
-<text x="72" y="504" class="sub" text-anchor="start">virtual machines</text>
-<path d="M328 485 C400 485 390 300 454 300" class="pic"/>
+<rect x="48" y="134" width="280" height="72" rx="14" class="card"/>
+<rect x="48" y="149" width="5" height="42" rx="2" class="tick"/>
+<text x="72" y="165" class="h2" text-anchor="start">Capture card</text>
+<text x="72" y="189" class="sub" text-anchor="start">picture over USB, Linux only</text>
+<path d="M328 170 C400 170 390 300 454 300" class="pic" marker-end="url(#pic)"/>
+<rect x="48" y="217" width="280" height="72" rx="14" class="card"/>
+<rect x="48" y="232" width="5" height="42" rx="2" class="tick"/>
+<text x="72" y="248" class="h2" text-anchor="start">VNC</text>
+<text x="72" y="272" class="sub" text-anchor="start">and a Mac’s Screen Sharing</text>
+<path d="M328 253 C400 253 390 300 454 300" class="pic"/>
+<rect x="48" y="300" width="280" height="72" rx="14" class="card"/>
+<rect x="48" y="315" width="5" height="42" rx="2" class="tick"/>
+<text x="72" y="331" class="h2" text-anchor="start">GameStream</text>
+<text x="72" y="355" class="sub" text-anchor="start">a PC that runs Sunshine</text>
+<path d="M328 336 C400 336 390 300 454 300" class="pic"/>
+<rect x="48" y="383" width="280" height="72" rx="14" class="card"/>
+<rect x="48" y="398" width="5" height="42" rx="2" class="tick"/>
+<text x="72" y="414" class="h2" text-anchor="start">SPICE and Incus</text>
+<text x="72" y="438" class="sub" text-anchor="start">virtual machines</text>
+<path d="M328 419 C400 419 390 300 454 300" class="pic"/>
+<rect x="48" y="466" width="280" height="72" rx="14" class="card"/>
+<rect x="48" y="481" width="5" height="42" rx="2" class="tick"/>
+<text x="72" y="497" class="h2" text-anchor="start">RDP</text>
+<text x="72" y="521" class="sub" text-anchor="start">Windows Remote Desktop</text>
+<path d="M328 502 C400 502 390 300 454 300" class="pic"/>
 <svg x="482" y="136" width="84" height="84" viewBox="0 0 128 128">
 
 <defs><path id="link-lh" d="M10 8 Q22 6 46 33 Q64 28 82 33 Q106 6 118 8 Q120 40 106 60 Q104 92 64 99 Q24 92 22 60 Q8 40 10 8Z"/><clipPath id="link-lc"><use href="#link-lh"/></clipPath><clipPath id="link-t"><rect width="128" height="128" rx="28"/></clipPath><g id="link-lf"><use href="#link-lh" fill="#8A7458"/><g clip-path="url(#link-lc)">
