@@ -94,7 +94,7 @@ context: []
 
 Lenses: adversarial (`bmad-review/references/lens-adversarial.md`, Gemini Helium, high), edge-case-hunter (`bmad-build/review-prompts/edge-case-hunter.md`, Gemini Helium, high), verification-gap (`bmad-build/review-prompts/verification-gap.md`, Qwen, medium, after the fixes of the first two, so it read them too). Gemini Helium (medium) read the last one-line fix.
 
-Patched in `ece6d03` and `7557a3c`; `6b89000` only clears clippy warnings in the new code.
+Patched in `fe81ccb` and `b6949ae`; `556cfdb` only clears clippy warnings in the new code.
 
 Adversarial (A) and edge-case (E) findings:
 
