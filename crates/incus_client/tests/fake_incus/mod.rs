@@ -107,6 +107,31 @@ struct State {
     control_notify: Arc<Notify>,
     /// The body of the last POST, for the tests.
     last_post_body: String,
+    /// What a start does.
+    start: StartMode,
+    /// The VM the last start was for.
+    starting: Option<(String, String)>,
+    /// Target and body of every PUT read so far.
+    puts: Vec<(String, String)>,
+}
+
+/// How the fake answers `PUT …/state` and the wait for its operation. It
+/// serves a start only for a stopped VM it knows.
+#[derive(Clone, Debug, Default)]
+pub enum StartMode {
+    /// The wait answers success and the VM runs from then on.
+    #[default]
+    Succeed,
+    /// The wait answers a failed operation with this reason.
+    Fail(String),
+    /// The wait answers that the operation still runs.
+    Pending,
+    /// The connection of the wait closes without an answer.
+    Vanish,
+    /// The server no longer knows the operation, as after its restart.
+    Forget,
+    /// The PUT itself is answered with this status and error text.
+    Refuse(u16, String),
 }
 
 /// A fake Incus server: a config folder in `dir` that
@@ -149,6 +174,9 @@ impl FakeIncus {
             closing: AtomicBool::new(false),
             control_notify: Arc::new(Notify::new()),
             last_post_body: String::new(),
+            start: StartMode::default(),
+            starting: None,
+            puts: Vec::new(),
         }));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -207,6 +235,16 @@ impl FakeIncus {
         let state = lock(&self.state);
         state.closing.store(true, Ordering::SeqCst);
         state.control_notify.notify_one();
+    }
+
+    /// Sets what a start does from now on.
+    pub fn set_start(&self, mode: StartMode) {
+        lock(&self.state).start = mode;
+    }
+
+    /// Target and body of every PUT the server read.
+    pub fn puts(&self) -> Vec<(String, String)> {
+        lock(&self.state).puts.clone()
     }
 
     /// The body of the last POST the server read.
@@ -375,6 +413,40 @@ async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, state: Arc<M
         serve_websocket(tls, &state, &target, &headers).await;
         return;
     }
+    if method == "PUT" {
+        let (status, answer) = answer_put(&state, &target, &body);
+        let _ = write_simple(&mut tls, status, &answer).await;
+        return;
+    }
+    if method == "GET" && target.starts_with("/1.0/operations/start-op/wait?") {
+        let mode = lock(&state).start.clone();
+        let (code, error) = match mode {
+            StartMode::Vanish => return,
+            StartMode::Forget => {
+                let answer = r#"{"type":"error","error":"Operation not found","error_code":404}"#;
+                let _ = write_simple(&mut tls, 404, answer).await;
+                return;
+            }
+            StartMode::Pending => (103, String::new()),
+            StartMode::Fail(reason) => (400, reason),
+            StartMode::Succeed | StartMode::Refuse(..) => {
+                let mut state = lock(&state);
+                if let Some((name, project)) = state.starting.take() {
+                    for vm in state.vms.iter_mut().filter(|vm| vm.name == name && vm.project == project) {
+                        vm.status_code = 103;
+                    }
+                }
+                (200, String::new())
+            }
+        };
+        let done = serde_json::json!({
+            "type": "sync",
+            "status_code": 200,
+            "metadata": { "id": "start-op", "status_code": code, "err": error },
+        });
+        let _ = write_simple(&mut tls, 200, &done.to_string()).await;
+        return;
+    }
     let (status, body) = {
         let state = lock(&state);
         if method == "GET" && is_instance_list(&target) {
@@ -384,6 +456,36 @@ async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, state: Arc<M
         }
     };
     let _ = write_simple(&mut tls, status, &body).await;
+}
+
+/// `PUT /1.0/instances/<name>/state`: records it, then answers as the
+/// start mode says.
+fn answer_put(state: &Mutex<State>, target: &str, body: &[u8]) -> (u16, String) {
+    let mut state = lock(state);
+    state.puts.push((target.to_owned(), String::from_utf8_lossy(body).into_owned()));
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let name = path
+        .strip_prefix("/1.0/instances/")
+        .and_then(|rest| rest.strip_suffix("/state"));
+    let project = query.strip_prefix("project=").unwrap_or("default").to_owned();
+    let Some(name) = name.map(str::to_owned) else {
+        return (404, NOT_FOUND.to_owned());
+    };
+    if let StartMode::Refuse(status, text) = &state.start {
+        return (*status, error_answer(*status, text));
+    }
+    if !state.vms.iter().any(|vm| vm.name == name && vm.project == project) {
+        return (404, error_answer(404, "Instance not found"));
+    }
+    state.starting = Some((name, project));
+    let created = serde_json::json!({
+        "type": "async",
+        "status": "Operation created",
+        "status_code": 100,
+        "operation": "/1.0/operations/start-op",
+        "metadata": { "id": "start-op", "status_code": 103 },
+    });
+    (202, created.to_string())
 }
 
 /// Writes one short answer with a body, then closes the connection.

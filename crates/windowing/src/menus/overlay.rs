@@ -266,6 +266,8 @@ fn paint_caret(p: &egui::Painter, center: Pos2, size: f32, color: Color32) {
 // source has none of — nothing was refused, the credential is missing —
 // so it shares the NotPaired orange); STATUS_RED is the hard-failure
 // colour (story 10: the SPICE park states S5/S6, S10, S11 join them).
+/// Fill of the "Start VM" button.
+const START_BUTTON_FILL: Color32 = Color32::from_rgb(38, 92, 170);
 const STATUS_BLUE: Color32 = Color32::from_rgb(120, 180, 255);
 const STATUS_ORANGE: Color32 = Color32::from_rgb(255, 140, 60);
 const STATUS_RED: Color32 = Color32::from_rgb(255, 90, 90);
@@ -277,8 +279,11 @@ fn network_status_color(status: &NetworkFeedStatus) -> Color32 {
         NetworkFeedStatus::Connecting
         | NetworkFeedStatus::NoPicture
         | NetworkFeedStatus::VmStopped
+        | NetworkFeedStatus::VmStartable { problem: None, .. }
+        | NetworkFeedStatus::VmStarting
         | NetworkFeedStatus::VmPaused
         | NetworkFeedStatus::ConsoleInUse => STATUS_BLUE,
+        NetworkFeedStatus::VmStartable { problem: Some(_), .. } => STATUS_RED,
         NetworkFeedStatus::Reconnecting { .. } => Color32::from_rgb(255, 190, 80),
         NetworkFeedStatus::NotPaired { .. } | NetworkFeedStatus::PasswordNeeded => {
             STATUS_ORANGE
@@ -313,9 +318,12 @@ fn network_status_cat(status: &NetworkFeedStatus) -> Option<Cat> {
         NetworkFeedStatus::Connecting
         | NetworkFeedStatus::Reconnecting { .. }
         | NetworkFeedStatus::VmStopped
+        | NetworkFeedStatus::VmStartable { problem: None, .. }
+        | NetworkFeedStatus::VmStarting
         | NetworkFeedStatus::VmPaused
         | NetworkFeedStatus::ConsoleInUse
         | NetworkFeedStatus::NoPicture => Some(Cat::Link),
+        NetworkFeedStatus::VmStartable { problem: Some(_), .. } => Some(Cat::Emma),
         NetworkFeedStatus::HostUnreachable
         | NetworkFeedStatus::StreamFailed { .. }
         | NetworkFeedStatus::ScreenBusy
@@ -392,6 +400,9 @@ pub struct BarHits {
     pub fullscreen: Option<Rect>,
     /// "Quit" at the far right: closes the app.
     pub quit: Option<Rect>,
+    /// "Start VM" beside a stopped VM's status: not on the bar, and drawn
+    /// whether the bar is or not.
+    pub start_vm: Option<Rect>,
 }
 
 impl BarHits {
@@ -662,6 +673,12 @@ pub struct Overlay {
     /// not-live → not-live changes, so the spinner keeps rotating smoothly
     /// across a fresh reconnect countdown.
     network_pill_since: Option<Instant>,
+    /// Since when the status offers the start of this VM; `None` while it
+    /// offers none. The button takes no click or key before
+    /// [`START_ARM_DELAY`] has passed.
+    start_offered: Option<(String, Instant)>,
+    /// True while the source is controlled: no "Start VM" button then.
+    control_active: bool,
 }
 
 impl Default for Overlay {
@@ -706,6 +723,8 @@ impl Default for Overlay {
             network_status: None,
             dim_fade: None,
             network_pill_since: None,
+            start_offered: None,
+            control_active: false,
         }
     }
 }
@@ -776,6 +795,11 @@ impl Overlay {
 
     pub fn set_network_status(&mut self, status: Option<NetworkFeedStatus>) {
         if self.network_status != status {
+            let offered = status.as_ref().and_then(NetworkFeedStatus::startable_vm);
+            // The same VM still offered keeps its time.
+            if self.start_offered.as_ref().map(|(vm, _)| vm.as_str()) != offered {
+                self.start_offered = offered.map(|vm| (vm.to_owned(), Instant::now()));
+            }
             let was_visible = self.visible_network_status().is_some();
             self.network_status = status;
             let now = Instant::now();
@@ -822,6 +846,9 @@ impl Overlay {
             fade.start = fade.start.checked_sub(d).unwrap_or_else(Instant::now);
         }
         if let Some(since) = &mut self.network_pill_since {
+            *since = since.checked_sub(d).unwrap_or_else(Instant::now);
+        }
+        if let Some((_, since)) = &mut self.start_offered {
             *since = since.checked_sub(d).unwrap_or_else(Instant::now);
         }
     }
@@ -944,6 +971,39 @@ impl Overlay {
         }
     }
 
+    /// Set whether the source is controlled right now.
+    pub fn set_control_active(&mut self, active: bool) {
+        if self.control_active != active {
+            self.control_active = active;
+            if !active {
+                self.rearm_start_button();
+            }
+            self.state_generation += 1;
+        }
+    }
+
+    /// A button that comes back into view has only just appeared.
+    fn rearm_start_button(&mut self) {
+        if let Some((_, since)) = &mut self.start_offered {
+            *since = Instant::now();
+        }
+    }
+
+    /// Whether the "Start VM" button belongs on screen.
+    fn start_button_shown(&self) -> bool {
+        // The bar is pinned exactly while a list is open.
+        self.start_offered.is_some() && !self.control_active && !self.modal_open && !self.bar_pinned
+    }
+
+    /// The VM a click or key on the "Start VM" button starts: the one the
+    /// status is about, once the button has been there long enough to be
+    /// meant.
+    pub fn start_vm_armed(&self, now: Instant) -> Option<&str> {
+        let (vm, since) = self.start_offered.as_ref()?;
+        (now.saturating_duration_since(*since) >= START_ARM_DELAY && self.start_button_shown())
+            .then_some(vm.as_str())
+    }
+
     /// Ask for the notice that says what the source allows, after a switch or
     /// when the first picture appears.
     pub fn show_source_notice(&mut self) {
@@ -1014,6 +1074,9 @@ impl Overlay {
     pub fn set_modal_open(&mut self, modal_open: bool) {
         if self.modal_open != modal_open {
             self.modal_open = modal_open;
+            if !modal_open {
+                self.rearm_start_button();
+            }
             self.state_generation += 1;
         }
     }
@@ -1114,6 +1177,7 @@ impl Overlay {
             self.bar_pinned = pinned;
             self.state_generation += 1;
             if !pinned {
+                self.rearm_start_button();
                 self.show_osd();
             }
         }
@@ -1293,7 +1357,9 @@ impl Overlay {
             .map(|s| {
                 matches!(
                     s,
-                    NetworkFeedStatus::Connecting | NetworkFeedStatus::Reconnecting { .. }
+                    NetworkFeedStatus::Connecting
+                        | NetworkFeedStatus::Reconnecting { .. }
+                        | NetworkFeedStatus::VmStarting
                 )
             })
             .unwrap_or(false)
@@ -1330,10 +1396,11 @@ impl Overlay {
         self.render_error_overlay(&p, viewport, !centre_taken && !capture_problem_shown);
         // One place for the status at a time: the box, or the corner pill.
         let boxed = self.boxed_status(centre_taken);
+        let mut start_vm = None;
         // The "Feed N" flash has the middle for its half second: the box
         // comes after it, and the pill stays away meanwhile.
         if let Some((status, cat)) = boxed.filter(|_| !self.has_feed_flash()) {
-            self.render_status_box(&p, viewport, status, cat);
+            start_vm = self.render_status_box(&p, viewport, status, cat);
         }
         if self.no_sources && !centre_taken {
             self.render_no_sources(&p, viewport);
@@ -1360,12 +1427,18 @@ impl Overlay {
             self.render_feed_flash(&p, viewport);
         }
         self.render_pulse(&p, viewport);
-        let hits = self.render_top_bar(&p, viewport);
+        let mut hits = self.render_top_bar(&p, viewport);
         self.render_toggle_indicator(&p, viewport);
-        self.render_kvm_status_pill(&p, viewport, boxed.is_some());
+        // The network pill comes first: with its button above it, it is
+        // taller, and the KVM pill sits on top of both.
+        let mut pill_height = None;
         if boxed.is_none() {
-            self.render_network_status_pill(&p, viewport);
+            let (button, height) = self.render_network_status_pill(&p, viewport);
+            start_vm = button;
+            pill_height = height;
         }
+        self.render_kvm_status_pill(&p, viewport, boxed.is_some(), pill_height);
+        hits.start_vm = start_vm;
         self.render_source_notice(&p, viewport);
         self.telemetry.render(&p);
 
@@ -1436,7 +1509,7 @@ impl Overlay {
     /// A panel in the middle of the window: the cat, if there is one and
     /// room for it, above the spinner and text. The cat is small while a
     /// picture is behind the panel. Without room the cat is left out and the
-    /// text stays.
+    /// text stays. A button goes under the text; its rectangle is returned.
     fn paint_message_box(
         &self,
         p: &egui::Painter,
@@ -1445,7 +1518,7 @@ impl Overlay {
         color: Color32,
         cat: Option<Cat>,
         extras: BoxExtras,
-    ) {
+    ) -> Option<Rect> {
         let s = ui_scale(viewport);
         let pad = 26.0 * s;
         let alpha = extras.alpha;
@@ -1454,13 +1527,18 @@ impl Overlay {
         let row = Vec2::new(galley.size().x + spinner_room, galley.size().y);
         let side = if self.picture_shown { CAT_SMALL } else { CAT_BIG } * s;
         let gap = 12.0 * s;
+        // What the button adds under the text.
+        let (button_width, below) = extras
+            .button
+            .as_ref()
+            .map_or((0.0, 0.0), |button| (button.size.x, button.size.y + 1.5 * gap));
         let texture = cat.and_then(|cat| cat.texture(p.ctx())).filter(|_| {
-            side + gap + row.y + 2.0 * pad <= viewport.height() / 2.0
+            side + gap + row.y + below + 2.0 * pad <= viewport.height() / 2.0
                 && row.x.max(side) + 2.0 * pad <= viewport.width()
         });
         let content = match texture {
-            Some(_) => Vec2::new(row.x.max(side), side + gap + row.y),
-            None => row,
+            Some(_) => Vec2::new(row.x.max(side).max(button_width), side + gap + row.y + below),
+            None => Vec2::new(row.x.max(button_width), row.y + below),
         };
         let panel = Rect::from_center_size(viewport.center(), content + Vec2::splat(2.0 * pad));
         p.rect(panel, OVERLAY_CORNER_RADIUS, with_alpha(OVERLAY_PANEL_FILL, alpha), Stroke::NONE, StrokeKind::Middle);
@@ -1473,7 +1551,7 @@ impl Overlay {
                 with_alpha(Color32::WHITE, alpha),
             );
         }
-        let row_min = Pos2::new(panel.center().x - row.x / 2.0, panel.max.y - pad - row.y);
+        let row_min = Pos2::new(panel.center().x - row.x / 2.0, panel.max.y - pad - below - row.y);
         if let Some(since) = extras.spinner_since {
             let center = row_min + Vec2::new(spinner_side / 2.0, row.y / 2.0);
             paint_spinner(p, center, s, with_alpha(color, alpha), spinner_phase(since));
@@ -1481,6 +1559,9 @@ impl Overlay {
         // A centred galley's own rect starts left of its draw position.
         let galley_pos = row_min + Vec2::new(spinner_room, 0.0) - galley.rect.min.to_vec2();
         p.galley(galley_pos, galley, with_alpha(color, alpha));
+        let button = extras.button?;
+        let min = Pos2::new(panel.center().x - button.size.x / 2.0, panel.max.y - pad - button.size.y);
+        Some(button.paint(p, min, alpha))
     }
 
     /// The status that gets the box in the middle, with its cat: only while
@@ -1502,11 +1583,17 @@ impl Overlay {
 
     /// The box in the middle with the bigger cat, for a source that shows no
     /// picture.
-    fn render_status_box(&self, p: &egui::Painter, viewport: Rect, status: &NetworkFeedStatus, cat: Cat) {
+    fn render_status_box(
+        &self,
+        p: &egui::Painter,
+        viewport: Rect,
+        status: &NetworkFeedStatus,
+        cat: Cat,
+    ) -> Option<Rect> {
         let now = Instant::now();
         let alpha = pill_entrance_alpha(self.network_pill_since, now);
         if alpha <= 0.0 {
-            return;
+            return None;
         }
         let s = ui_scale(viewport);
         let color = network_status_color(status);
@@ -1520,8 +1607,11 @@ impl Overlay {
         let extras = BoxExtras {
             alpha,
             spinner_since: self.spinner_visible().then(|| self.network_pill_since.unwrap_or(now)),
+            button: self
+                .start_button_shown()
+                .then(|| StartButton::new(p.ctx(), viewport, START_BOX_TEXT_SIZE)),
         };
-        self.paint_message_box(p, viewport, galley, color, Some(cat), extras);
+        self.paint_message_box(p, viewport, galley, color, Some(cat), extras)
     }
 
     /// Centred panel telling the user how to add a source. Persistent (no
@@ -1954,7 +2044,13 @@ impl Overlay {
     /// or an "Err..." message from window.rs), so problems stay visible. Other
     /// statuses ("Connected", "See-only") are not problems — drawing them here
     /// would leave the pill on screen permanently on see-only targets.
-    fn render_kvm_status_pill(&self, p: &egui::Painter, viewport: Rect, status_is_boxed: bool) {
+    fn render_kvm_status_pill(
+        &self,
+        p: &egui::Painter,
+        viewport: Rect,
+        status_is_boxed: bool,
+        network_height: Option<f32>,
+    ) {
         if self.bar_visible() {
             return;
         }
@@ -1965,8 +2061,10 @@ impl Overlay {
         // network status pill when it is showing (story 5.1).
         let mut bottom_offset = self.telemetry_offset(p.ctx(), viewport);
         if let Some(net_status) = self.visible_network_status().filter(|_| !status_is_boxed) {
-            bottom_offset += pill_size(p.ctx(), viewport, &net_status.display(), NETWORK_PILL_TEXT_SIZE).y
-                + PILL_GAP * ui_scale(viewport);
+            let height = network_height.unwrap_or_else(|| {
+                pill_size(p.ctx(), viewport, &net_status.display(), NETWORK_PILL_TEXT_SIZE).y
+            });
+            bottom_offset += height + PILL_GAP * ui_scale(viewport);
         }
         paint_status_pill(p, viewport, status, kvm_status_color(status), bottom_offset, PILL_TEXT_SIZE);
     }
@@ -1975,17 +2073,30 @@ impl Overlay {
     /// (story 5.1): "Connecting…", a reconnect countdown, or a
     /// pairing / reachability error. `None` (V4L2 and mock feeds) renders
     /// nothing, and so does a healthy "Streaming" state (see `visible_network_status`).
-    fn render_network_status_pill(&self, p: &egui::Painter, viewport: Rect) {
+    ///
+    /// A stopped VM's pill has its button beside it, or above it when the
+    /// window is too narrow. Returns the button's rectangle, and the height
+    /// of both when it differs from the plain pill's.
+    fn render_network_status_pill(&self, p: &egui::Painter, viewport: Rect) -> (Option<Rect>, Option<f32>) {
         let Some(status) = self.visible_network_status() else {
-            return;
+            return (None, None);
         };
         let now = Instant::now();
         let entrance = pill_entrance_alpha(self.network_pill_since, now);
         if entrance <= 0.0 {
-            return;
+            return (None, None);
         }
         let offset = self.telemetry_offset(p.ctx(), viewport);
-        paint_network_pill(
+        let button = self
+            .start_button_shown()
+            .then(|| StartButton::new(p.ctx(), viewport, START_PILL_TEXT_SIZE));
+        // Only a failed start's reason is long enough to need wrapping.
+        let wrap_width = if matches!(status, NetworkFeedStatus::VmStartable { .. }) {
+            viewport.width() - 2.0 * (OVERLAY_MARGIN + pill_padding(viewport, NETWORK_PILL_TEXT_SIZE).x)
+        } else {
+            f32::INFINITY
+        };
+        let pill = paint_network_pill(
             p,
             viewport,
             &status.display(),
@@ -1996,7 +2107,22 @@ impl Overlay {
             entrance,
             self.network_pill_since.unwrap_or(now),
             network_status_cat(status),
+            wrap_width,
         );
+        let Some(button) = button else {
+            let height = matches!(status, NetworkFeedStatus::VmStartable { .. }).then(|| pill.height());
+            return (None, height);
+        };
+        let gap = PILL_GAP * ui_scale(viewport);
+        let beside = Pos2::new(pill.max.x + gap, pill.center().y - button.size.y / 2.0);
+        let (min, height) = if beside.x + button.size.x <= viewport.max.x - OVERLAY_MARGIN {
+            // The button is centred on the pill and may stand above it.
+            (beside, pill.height().max((pill.height() + button.size.y) / 2.0))
+        } else {
+            let above = Pos2::new(pill.min.x, pill.min.y - gap - button.size.y);
+            (above, pill.height() + gap + button.size.y)
+        };
+        (Some(button.paint(p, min, entrance)), Some(height))
     }
 
     /// How far the bottom-left pills move up to clear the telemetry strip.
@@ -2208,10 +2334,14 @@ fn paint_network_pill(
     entrance: f32,
     pill_since: Instant,
     cat: Option<Cat>,
-) {
+    wrap_width: f32,
+) -> Rect {
     let s = ui_scale(viewport);
     let font = FontId::proportional(text_size * s);
-    let galley = layout_text(p.ctx(), text, font, with_alpha(color, entrance));
+    let job = egui::text::LayoutJob::simple(text.to_owned(), font, with_alpha(color, entrance), wrap_width.max(0.0));
+    let galley = p.ctx().fonts_mut(|f| f.layout_job(job));
+    // A wrapped text takes no cat and gets corners, not round ends.
+    let wrapped = wrap_width.is_finite() && galley.rows.len() > 1;
     let pad = pill_padding(viewport, text_size);
     let spinner_room = if spinner {
         2.0 * (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s + PILL_GAP * s
@@ -2222,7 +2352,7 @@ fn paint_network_pill(
     // the pill when the picture loaded AND the wider pill fits (the pill
     // starts at the left margin, so it must not reach the right margin).
     let height = galley.size().y + 2.0 * pad.y;
-    let cat_texture = cat.and_then(|cat| cat.texture(p.ctx()));
+    let cat_texture = cat.filter(|_| !wrapped).and_then(|cat| cat.texture(p.ctx()));
     let cat_room = (0.15 + 0.75 + 0.18) * height;
     let with_cat = cat_texture.is_some()
         && cat_room + spinner_room + galley.size().x + pad.x <= viewport.width() - 2.0 * OVERLAY_MARGIN;
@@ -2235,7 +2365,11 @@ fn paint_network_pill(
         Pos2::new(viewport.min.x + OVERLAY_MARGIN, bottom - size.y + slide),
         size,
     );
-    p.rect(pill, size.y / 2.0, with_alpha(OVERLAY_PANEL_FILL, entrance), Stroke::NONE, StrokeKind::Middle);
+    if wrapped {
+        p.rect(pill, OVERLAY_CORNER_RADIUS, with_alpha(OVERLAY_PANEL_FILL, entrance), Stroke::NONE, StrokeKind::Middle);
+    } else {
+        p.rect(pill, size.y / 2.0, with_alpha(OVERLAY_PANEL_FILL, entrance), Stroke::NONE, StrokeKind::Middle);
+    }
     if let Some(texture) = cat_texture.filter(|_| with_cat) {
         let side = 0.75 * size.y;
         let cat_rect = Rect::from_min_size(
@@ -2255,6 +2389,66 @@ fn paint_network_pill(
         let center = Pos2::new(pill.min.x + left + (SPINNER_RING_RADIUS + SPINNER_DOT_RADIUS) * s, pill.center().y);
         paint_spinner(p, center, s, with_alpha(color, entrance), spinner_phase(pill_since));
     }
+    pill
+}
+
+/// How long a "Start VM" button is on screen before it takes a click or key,
+/// so that a click meant for what was there before starts nothing.
+const START_ARM_DELAY: Duration = Duration::from_millis(500);
+
+/// The key that presses "Start VM", as written on the button.
+const START_KEY_HINT: &str = "Ctrl+Enter";
+
+/// Text sizes of the "Start VM" button, at scale 1.0: in the middle box and
+/// beside the corner pill.
+const START_BOX_TEXT_SIZE: f32 = 30.0;
+const START_PILL_TEXT_SIZE: f32 = 24.0;
+
+/// The "Start VM" button, laid out: its label and its key hint.
+struct StartButton {
+    label: std::sync::Arc<egui::Galley>,
+    hint: std::sync::Arc<egui::Galley>,
+    pad: Vec2,
+    gap: f32,
+    size: Vec2,
+}
+
+impl StartButton {
+    fn new(ctx: &egui::Context, viewport: Rect, text_size: f32) -> Self {
+        let s = ui_scale(viewport);
+        let label = layout_text(ctx, "Start VM", FontId::proportional(text_size * s), Color32::WHITE);
+        let hint = layout_text(
+            ctx,
+            START_KEY_HINT,
+            FontId::proportional(PILL_TEXT_SIZE * s),
+            Color32::from_white_alpha(190),
+        );
+        let pad = Vec2::new(16.0, 6.0) * s;
+        let gap = 12.0 * s;
+        let size = Vec2::new(
+            label.size().x + gap + hint.size().x + 2.0 * pad.x,
+            label.size().y.max(hint.size().y) + 2.0 * pad.y,
+        );
+        Self { label, hint, pad, gap, size }
+    }
+
+    /// Paints the button with its top left corner at `min`.
+    fn paint(self, p: &egui::Painter, min: Pos2, alpha: f32) -> Rect {
+        let rect = Rect::from_min_size(min, self.size);
+        p.rect(
+            rect,
+            OVERLAY_CORNER_RADIUS,
+            with_alpha(START_BUTTON_FILL, alpha),
+            Stroke::new(1.0, with_alpha(STATUS_BLUE, alpha)),
+            StrokeKind::Inside,
+        );
+        let y = |galley: &egui::Galley| rect.center().y - galley.size().y / 2.0;
+        let label_at = Pos2::new(rect.min.x + self.pad.x, y(&self.label));
+        let hint_at = Pos2::new(label_at.x + self.label.size().x + self.gap, y(&self.hint));
+        p.galley(label_at, self.label, with_alpha(Color32::WHITE, alpha));
+        p.galley(hint_at, self.hint, with_alpha(Color32::WHITE, alpha));
+        rect
+    }
 }
 
 /// What the spinner takes left of the text in a middle box.
@@ -2273,11 +2467,13 @@ struct BoxExtras {
     alpha: f32,
     /// When the spinner left of the text started; `None` draws none.
     spinner_since: Option<Instant>,
+    /// The button under the text.
+    button: Option<StartButton>,
 }
 
 impl Default for BoxExtras {
     fn default() -> Self {
-        Self { alpha: 1.0, spinner_since: None }
+        Self { alpha: 1.0, spinner_since: None, button: None }
     }
 }
 

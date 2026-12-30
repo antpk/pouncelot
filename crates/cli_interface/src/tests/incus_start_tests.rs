@@ -62,7 +62,9 @@ fn a_stopped_vm_is_waited_for_and_asked_about_again() {
     let mut shown = None;
     let mut settled = false;
     let deadline = Instant::now() + DEADLINE;
-    while console_requests(&fake) < 2 || shown != Some(NetworkFeedStatus::VmStopped) {
+    while console_requests(&fake) < 2
+        || shown.as_ref().and_then(NetworkFeedStatus::startable_vm) != Some("fake/default/vm1")
+    {
         assert!(matches!(
             core_pipeline::capture_and_split_planes(&mut feed.capture),
             Ok(CaptureOutcome::NoFrameYet)
@@ -224,4 +226,83 @@ fn a_real_screen_over_ready_sockets() {
             assert!(Instant::now() < deadline, "no picture");
         }
     });
+}
+
+/// Waits until the source says something that `wanted` accepts.
+fn wait_status(feed: &mut TestFeed, wanted: impl Fn(&NetworkFeedStatus) -> bool) -> NetworkFeedStatus {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        assert!(matches!(
+            core_pipeline::capture_and_split_planes(&mut feed.capture),
+            Ok(CaptureOutcome::NoFrameYet)
+        ));
+        if let Some(status) = feed.idle().status.filter(|status| wanted(status)) {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "never said");
+        std::thread::sleep(POLL);
+    }
+}
+
+/// The whole path: nothing is changed unasked, one ask starts exactly this
+/// VM, and the console is asked for at once when it runs.
+#[test]
+fn a_stopped_vm_is_started_by_one_ask() {
+    let fake = FakeIncus::start();
+    fake.set_vms(vec![vm("vm1", 102), vm("vm2", 102)]);
+    let mut feed = start(&fake);
+    let offered = wait_status(&mut feed, |status| status.startable_vm().is_some());
+    assert_eq!(offered.startable_vm(), Some("fake/default/vm1"));
+    assert!(fake.puts().is_empty(), "started unasked");
+    feed.driver.start_vm("fake/default/vm2");
+    feed.driver.start_vm("fake/default/vm1");
+    let asked = console_requests(&fake);
+    let began = Instant::now();
+    while console_requests(&fake) == asked {
+        let _ = core_pipeline::capture_and_split_planes(&mut feed.capture);
+        assert!(began.elapsed() < DEADLINE, "the console was not asked for");
+        std::thread::sleep(POLL);
+    }
+    assert_eq!(
+        fake.puts(),
+        [("/1.0/instances/vm1/state?project=default".to_string(), r#"{"action":"start"}"#.to_string())]
+    );
+}
+
+#[test]
+fn a_login_that_may_not_start_says_so_and_offers_nothing() {
+    let fake = FakeIncus::start();
+    fake.set_vms(vec![vm("vm1", 102)]);
+    fake.set_start(fake_incus::StartMode::Refuse(403, "Certificate is restricted".into()));
+    let mut feed = start(&fake);
+    wait_status(&mut feed, |status| status.startable_vm().is_some());
+    feed.driver.start_vm("fake/default/vm1");
+    let said = wait_status(&mut feed, |status| {
+        matches!(status, NetworkFeedStatus::VmStartable { problem: Some(_), .. })
+    });
+    assert_eq!(said.display(), "This Incus login may not start VMs");
+    assert_eq!(said.startable_vm(), None);
+    feed.driver.start_vm("fake/default/vm1");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(fake.puts().len(), 1);
+}
+
+/// A source that is left, as on a switch or new settings, sends nothing and
+/// opens nothing more.
+#[test]
+fn a_source_that_is_left_takes_no_answer_with_it() {
+    let fake = FakeIncus::start();
+    fake.set_vms(vec![vm("vm1", 102)]);
+    fake.set_start(fake_incus::StartMode::Pending);
+    let mut feed = start(&fake);
+    wait_status(&mut feed, |status| status.startable_vm().is_some());
+    feed.driver.start_vm("fake/default/vm1");
+    let began = Instant::now();
+    while fake.puts().is_empty() {
+        assert!(began.elapsed() < DEADLINE, "never sent");
+        std::thread::sleep(POLL);
+    }
+    let left = Instant::now();
+    drop(feed);
+    assert!(left.elapsed() < Duration::from_millis(500), "the capture thread would wait");
 }

@@ -129,6 +129,10 @@ pub(crate) trait SourceDriver {
     /// session may be failing with the old one right now.
     fn password_saved(&mut self) {}
 
+    /// The user asked to start the VM "remote/project/instance". Only a
+    /// session that waits for that very VM to be started does anything.
+    fn start_vm(&mut self, _vm: &str) {}
+
     /// Ends the session before another source is opened. Only needed where
     /// two sessions cannot exist side by side.
     fn stop(&mut self) {}
