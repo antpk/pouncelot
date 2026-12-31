@@ -37,9 +37,9 @@ make submodules
 | `make native-build` | Runs `cargo build --all` on the host (`target/host/`) |
 | `make native-release` | Runs `cargo build --release` on the host (`target/host/`) |
 | `make check-windows` | Compiles and links everything for Windows (tests included, not run) via `scripts/cargo-windows.sh` |
-| `make windows-zip` | Builds `pouncelot-0.2.0-windows-x86_64.zip` on Linux |
+| `make windows-zip` | Builds `pouncelot-0.2.1-windows-x86_64.zip` on Linux |
 | `make check-macos` | Checks the four pure-Rust crates for `x86_64-apple-darwin` and `aarch64-apple-darwin` |
-| `make appimage` | Builds `pouncelot-0.2.0-x86_64.AppImage` in the repo root |
+| `make appimage` | Builds `pouncelot-0.2.1-x86_64.AppImage` in the repo root |
 | `make dist` | Alias for `make appimage` |
 | `make release` | Runs `cargo clean --release` then `cargo build --release` in the container |
 | `make release-noclean` | Runs `cargo build --release` in the container without cleaning first |
@@ -48,9 +48,9 @@ make submodules
 
 ## Packaging Outputs
 
-- **Linux AppImage:** `bash scripts/install-appimage-tools.sh --local && make appimage` → `pouncelot-0.2.0-x86_64.AppImage` in the repo root.
-- **Windows zip (from Linux):** `make windows-zip` → `pouncelot-0.2.0-windows-x86_64.zip` in the repo root.
-- **macOS app (on a Mac):** `scripts/build-macos-app.sh` → `~/pouncelot-dev/Pouncelot.app` (ad-hoc signed; add `--test` for a faster build that keeps settings, log and Incus config under `$POUNCELOT_DEV/app-home`). GitHub's "Build downloads" workflow packs it as `pouncelot-0.2.0-macos-arm64.zip`.
+- **Linux AppImage:** `bash scripts/install-appimage-tools.sh --local && make appimage` → `pouncelot-0.2.1-x86_64.AppImage` in the repo root.
+- **Windows zip (from Linux):** `make windows-zip` → `pouncelot-0.2.1-windows-x86_64.zip` in the repo root.
+- **macOS app (on a Mac):** `scripts/build-macos-app.sh` → `~/pouncelot-dev/Pouncelot.app` (ad-hoc signed; add `--test` for a faster build that keeps settings, log and Incus config under `$POUNCELOT_DEV/app-home`). GitHub's "Build downloads" workflow packs it as `pouncelot-0.2.1-macos-arm64.zip`.
 
 ## Development
 

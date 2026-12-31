@@ -1,6 +1,6 @@
 [package]
 name = "gamestream_client"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Safe Rust GameStream client: persistent identity, mTLS HTTP with strict per-host certificate pinning, host API (serverinfo/applist)"

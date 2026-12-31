@@ -55,7 +55,7 @@ Common fields:
 | `enabled` | bool | `true` | `false` hides the source from `F2`, number keys and cycling while keeping its settings |
 | `kvm` | object | none | Input forwarding settings (omitted = view-only) |
 | `auto_control` | bool | `false` | **Take control when I pick this source** in the settings; see [Taking control on a pick](#taking-control-on-a-pick). Applies without a restart |
-| `audio_enabled` | bool | none (treated as `true`) | Sound on or off for this source (capture cards, GameStream, SPICE, Incus and RDP). A change needs a restart. A GameStream host is asked for the same stream either way, and Pouncelot drops the sound when it arrives, so what the host's own speakers do does not change |
+| `audio_enabled` | bool | none (treated as `true`) | Sound on or off for this source (capture cards, GameStream, SPICE, Incus and RDP); **Enable audio** in the settings of capture cards and GameStream sources. A change needs a restart. A GameStream host is asked for the same stream either way, and Pouncelot drops the sound when it arrives, so what the host's own speakers do does not change |
 
 **Capture card (`by_id`, Linux only):**
 

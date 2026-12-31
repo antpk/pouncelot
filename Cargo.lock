@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "cli_interface"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "core_pipeline",
  "crossbeam",
@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "core_pipeline"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cpal",
  "ffmpeg-next",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "device_manager"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "apple-native-keyring-store",
  "dirs",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "gamestream_client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "core_pipeline",
  "crossbeam",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "incus_client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures-util",
  "log",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "input_forwarder"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -3224,7 +3224,7 @@ dependencies = [
 
 [[package]]
 name = "moonlight_sys"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bindgen",
  "cmake",
@@ -4384,7 +4384,7 @@ dependencies = [
 
 [[package]]
 name = "pouncelot-config"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dirs",
  "rand 0.10.5",
@@ -4394,7 +4394,7 @@ dependencies = [
 
 [[package]]
 name = "pouncelot-types"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ffmpeg-next",
  "log",
@@ -4632,7 +4632,7 @@ dependencies = [
 
 [[package]]
 name = "rdp_client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "core_pipeline",
  "crossbeam",
@@ -4741,7 +4741,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "remote_input"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "log",
  "tokio",
@@ -5435,7 +5435,7 @@ dependencies = [
 
 [[package]]
 name = "spice_client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "core_pipeline",
  "crossbeam",
@@ -6250,7 +6250,7 @@ dependencies = [
 
 [[package]]
 name = "vnc_client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "core_pipeline",
  "crossbeam",
@@ -6713,7 +6713,7 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windowing"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arboard",
  "bytemuck",

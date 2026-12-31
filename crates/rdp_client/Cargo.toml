@@ -1,6 +1,6 @@
 [package]
 name = "rdp_client"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "RDP driver (epic 11, story 11.2): one connection per driver thread, kept screen image, exposed as a VideoCaptureProvider"

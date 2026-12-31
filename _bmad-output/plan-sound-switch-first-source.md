@@ -70,7 +70,7 @@ context: ['{project-root}/AGENTS.md']
 ## Implementation Notes
 
 - The job message says to drive the build and report after review, so checkpoint 1 was not asked separately.
-- Checked on the final code: source-kinds script, clippy and all tests (2403 passed, 59 ignored), build without `audio`, the new tests 30 times, `check-windows`, `check-macos`. Not tried: a real Sunshine host, and whether anything is heard.
+- Checked on the final code: source-kinds script, clippy and all tests (2403 passed, 59 ignored), build without `audio`, the new tests 30 times, `check-windows`, `check-macos`. Not tried then: a real Sunshine host, and whether anything is heard. Tried later by the owner with a real Sunshine host: switched off it is silent after a restart, switched on the sound is back.
 
 ## Plan Change Log
 
